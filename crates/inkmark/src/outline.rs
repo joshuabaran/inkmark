@@ -6,21 +6,27 @@ use inkmark_buffer::Document;
 use inkmark_parse::{Heading, ParseOutput};
 use inkmark_view::theme;
 
-/// Heading rows kept until the parse revision changes.
+/// Heading rows kept until the active tab or parse revision changes.
 #[derive(Default)]
 pub(crate) struct Outline {
     rows: Vec<Heading>,
-    revision: Option<u64>,
+    key: Option<(u64, u64)>,
 }
 
 impl Outline {
-    /// Rebuilds the rows when `revision` is not the one they were built from.
-    pub(crate) fn refresh(&mut self, revision: u64, doc: &Document, out: &ParseOutput) {
-        if self.revision == Some(revision) {
+    /// Rebuilds the rows when `(tab_id, revision)` is not the one they were built from.
+    pub(crate) fn refresh(
+        &mut self,
+        tab_id: u64,
+        revision: u64,
+        doc: &Document,
+        out: &ParseOutput,
+    ) {
+        if self.key == Some((tab_id, revision)) {
             return;
         }
         self.rows = inkmark_parse::headings(doc, out);
-        self.revision = Some(revision);
+        self.key = Some((tab_id, revision));
     }
 
     pub(crate) fn rows(&self) -> &[Heading] {
@@ -30,7 +36,7 @@ impl Outline {
     /// Drops the rows when no document is open.
     pub(crate) fn clear(&mut self) {
         self.rows.clear();
-        self.revision = None;
+        self.key = None;
     }
 }
 
@@ -171,4 +177,29 @@ fn elide(
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');
     ui.painter().layout_job(job)
+}
+
+#[cfg(test)]
+mod tests {
+    use inkmark_parse::{GfmParser, MarkdownParser};
+
+    use super::*;
+
+    #[test]
+    fn refresh_rebuilds_when_tab_id_changes_at_same_revision() {
+        let long = Document::from_text("# First\n\nBody text.\n\n## Deep heading\n");
+        let short = Document::from_text("# Short\n");
+        let long_out = GfmParser.parse(&long.slice(0..long.len()));
+        let short_out = GfmParser.parse(&short.slice(0..short.len()));
+
+        let mut outline = Outline::default();
+        outline.refresh(1, 2, &long, &long_out);
+        assert_eq!(outline.rows().len(), 2);
+        assert_eq!(outline.rows()[1].text, "Deep heading");
+
+        // Same parse revision (2), different tab ID (2): must rebuild.
+        outline.refresh(2, 2, &short, &short_out);
+        assert_eq!(outline.rows().len(), 1);
+        assert_eq!(outline.rows()[0].text, "Short");
+    }
 }

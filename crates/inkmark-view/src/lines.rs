@@ -219,8 +219,7 @@ impl LineIndex {
             let full = notches * speed;
             delta += full;
             self.wheel_credit = (self.wheel_credit + full.abs() - smooth.abs()).max(0.0);
-        }
-        if self.wheel_credit > 0.0 {
+        } else if self.wheel_credit > 0.0 {
             self.wheel_credit = (self.wheel_credit - smooth.abs()).max(0.0);
         } else {
             delta += smooth;
@@ -364,5 +363,89 @@ pub(crate) fn keep_focus(ui: &Ui, id: Id, response: &egui::Response) {
     if response.is_pointer_button_down_on() || response.clicked() || response.drag_stopped() {
         ui.memory_mut(|m| m.request_focus(id));
         lock_focus(ui, id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_wheel(
+        ctx: &egui::Context,
+        lines: &mut LineIndex,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> f32 {
+        let mut delta = 0.0;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                delta = lines.wheel_y(ui);
+            },
+        );
+        out.textures_delta.clear();
+        delta
+    }
+
+    #[test]
+    fn wheel_notch_does_not_double_subtract_smooth_scroll_delta() {
+        // CRO-222: one line notch must scroll by exactly line_scroll_speed across
+        // the notch frame and any trailing smoothed frames, never up to 2x.
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| {
+            options.input_options.line_scroll_speed = 100.0;
+        });
+        let mut lines = LineIndex::new();
+        // Prime time so egui computes a deterministic dt on the notch frame.
+        let _ = run_wheel(&ctx, &mut lines, 0.0, vec![]);
+
+        // Case 1: large dt where egui delivers smooth == full on the notch frame.
+        let notch = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut total = run_wheel(&ctx, &mut lines, 1.0, vec![notch.clone()]);
+        for step in 1..=10 {
+            total += run_wheel(&ctx, &mut lines, 1.0 + step as f64 * 0.016, vec![]);
+        }
+        assert!(
+            (total - (-100.0)).abs() < 1e-3,
+            "expected -100.0 for one notch (large dt), got {total}"
+        );
+
+        // Case 2: normal 60 Hz frame where egui spreads smooth across several frames.
+        let mut total = run_wheel(&ctx, &mut lines, 2.0, vec![]);
+        total += run_wheel(&ctx, &mut lines, 2.016, vec![notch]);
+        for step in 2..=30 {
+            total += run_wheel(&ctx, &mut lines, 2.0 + step as f64 * 0.016, vec![]);
+        }
+        assert!(
+            (total - (-100.0)).abs() < 1e-3,
+            "expected -100.0 for one notch (60 Hz), got {total}"
+        );
+
+        // Case 3: trackpad point events still pass through unchanged.
+        let point = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -12.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut trackpad_total = run_wheel(&ctx, &mut lines, 3.0, vec![point]);
+        for step in 1..=20 {
+            trackpad_total += run_wheel(&ctx, &mut lines, 3.0 + step as f64 * 0.016, vec![]);
+        }
+        assert!(
+            (trackpad_total - (-12.0)).abs() < 0.5,
+            "expected ~-12.0 for trackpad delta, got {trackpad_total}"
+        );
     }
 }

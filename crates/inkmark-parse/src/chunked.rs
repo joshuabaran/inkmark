@@ -88,7 +88,7 @@ impl<T: Ranged> Chunked<T> {
     pub(crate) fn iter_from(&self, at: usize) -> impl Iterator<Item = T> + '_ {
         let first = self
             .chunks
-            .partition_point(|c| c.base <= at)
+            .partition_point(|c| c.base < at)
             .saturating_sub(1);
         self.chunks[first..]
             .iter()
@@ -162,7 +162,7 @@ impl<T: Ranged> Chunked<T> {
     pub(crate) fn edit_region(&mut self, region: Range<usize>, edit: impl FnOnce(&mut Vec<T>)) {
         let first = self
             .chunks
-            .partition_point(|c| c.base <= region.start)
+            .partition_point(|c| c.base < region.start)
             .saturating_sub(1);
         let last = self
             .chunks
@@ -263,5 +263,38 @@ mod tests {
         assert_eq!(all.len(), 1991);
         assert_eq!(all[600], R(600..610));
         assert_eq!(all[601], R(610..611));
+    }
+
+    #[test]
+    fn iter_from_and_edit_region_include_shared_start_across_chunk_boundary() {
+        // Fill chunk 0 with 511 earlier items plus a parent item starting at 1000.
+        // Chunk 1 starts with child items at the exact same offset 1000 (`base == 1000`).
+        let mut items: Vec<R> = (0..CHUNK - 1).map(|i| R(i..i + 1)).collect();
+        items.push(R(1000..1200)); // index 511 (last item in chunk 0)
+        items.push(R(1000..1050)); // index 512 (first item in chunk 1, base == 1000)
+        items.push(R(1000..1020)); // index 513 (also at 1000)
+        items.push(R(1050..1100));
+        let mut chunked = Chunked::from_vec(items);
+
+        let at_1000: Vec<R> = chunked
+            .iter_from(1000)
+            .filter(|r| r.0.start == 1000)
+            .collect();
+        assert_eq!(
+            at_1000,
+            vec![R(1000..1200), R(1000..1050), R(1000..1020)],
+            "must include parent at end of chunk 0 and children at start of chunk 1"
+        );
+
+        // edit_region starting at 1000 must also reach the parent in chunk 0.
+        chunked.edit_region(1000..1200, |v| {
+            v.retain(|r| !(1000..1200).contains(&r.0.start));
+            v.push(R(1000..1150));
+        });
+        let remaining_1000: Vec<R> = chunked
+            .iter()
+            .filter(|r| (1000..1200).contains(&r.0.start))
+            .collect();
+        assert_eq!(remaining_1000, vec![R(1000..1150)]);
     }
 }

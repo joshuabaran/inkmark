@@ -1536,12 +1536,12 @@ impl App {
     /// Runs a portal dialog on a thread so the UI keeps drawing. Open, Save
     /// As and Open Folder share one channel; a second dialog waits.
     fn spawn_dialog(&mut self, kind: DialogKind) {
+        if self.dialog.is_some() {
+            return;
+        }
         #[cfg(test)]
         if let Some(hook) = &self.dialog_hook {
             let _ = hook.send(kind.clone());
-            return;
-        }
-        if self.dialog.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -1582,11 +1582,11 @@ impl App {
     }
 
     fn poll_dialog(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.dialog else { return };
+        let Some(rx) = self.dialog.take() else { return };
         match rx.try_recv() {
             Err(TryRecvError::Empty) => {
+                self.dialog = Some(rx);
                 ctx.request_repaint_after(Duration::from_millis(100));
-                return;
             }
             // Edits may have been made while the dialog was up.
             Ok(DialogResult::Open(Some(path))) => self.request_open(path),
@@ -1604,10 +1604,10 @@ impl App {
             Ok(DialogResult::MoveTo(path, Some(dir))) => self.move_entry(path, dir),
             Ok(DialogResult::Folder(None) | DialogResult::MoveTo(_, None)) => {}
             Err(TryRecvError::Disconnected) => {
+                self.after_save = None;
                 self.error = Some("The file dialog failed. Is xdg-desktop-portal running?".into());
             }
         }
-        self.dialog = None;
     }
 
     /// Save As finished. The tab that opened the picker may have been
@@ -3735,7 +3735,7 @@ impl App {
                 // outline is borrowed beside the document.
                 let tab = &self.tabs[self.active];
                 self.outline
-                    .refresh(tab.parse.revision(), &tab.doc, tab.parse.output());
+                    .refresh(tab.id, tab.parse.revision(), &tab.doc, tab.parse.output());
             }
             let caret = self
                 .tabs
@@ -3987,8 +3987,7 @@ impl App {
             }
             _ => {
                 self.commit(here, travel);
-                let len = self.tab().doc.len();
-                self.jump_to(place.offset.min(len));
+                self.jump_to(place.offset);
             }
         }
     }
@@ -4099,8 +4098,8 @@ impl App {
     }
 
     fn jump_to_in(&mut self, index: usize, offset: usize) {
-        let caret = inkmark_buffer::Selection::caret(offset);
         let tab = &mut self.tabs[index];
+        let caret = inkmark_buffer::Selection::caret(clamp_offset(&tab.doc, offset));
         tab.code.set_selection(caret);
         tab.live.set_selection(caret);
     }
@@ -4141,8 +4140,7 @@ impl App {
                 self.jump_to_anchor_in(index, &anchor);
             }
             Jump::Offset(offset) => {
-                let len = self.tabs[index].doc.len();
-                self.jump_to_in(index, offset.min(len));
+                self.jump_to_in(index, offset);
             }
             Jump::Select { range, text } => {
                 // Field borrow, so `search` and the document are borrowed together.
@@ -10704,5 +10702,118 @@ mod tests {
             delay > std::time::Duration::from_millis(100),
             "a background tab asked for a frame now ({delay:?})"
         );
+    }
+
+    #[test]
+    fn switching_tabs_with_matching_parse_revision_refreshes_outline_and_clamps_jumps() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed.md");
+        let long = dir.path().join("long.md");
+        let short = dir.path().join("short.md");
+        fs::write(&seed, "# Seed\n").unwrap();
+        fs::write(&long, "# Long\n\nBody paragraph.\n\n## Deep heading\n").unwrap();
+        fs::write(&short, "# Short\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(seed));
+        run.app.open_tab(long, true);
+        run.settle();
+        run.frame(vec![]);
+        let long_rev = run.app.tab().parse.revision();
+        assert_eq!(run.app.outline.rows().len(), 2);
+
+        run.app.open_tab(short, true);
+        run.settle();
+        run.frame(vec![]);
+        assert_eq!(run.app.tab().parse.revision(), long_rev);
+        assert_eq!(run.app.outline.rows().len(), 1);
+        assert_eq!(run.app.outline.rows()[0].text, "Short");
+
+        // Jumping past EOF must clamp without panicking on status_ui.
+        run.app.jump_to(999);
+        assert_eq!(
+            run.app.selection(),
+            Selection::caret(run.app.tab().doc.len())
+        );
+        run.frame(vec![]);
+    }
+
+    #[test]
+    fn travel_and_pending_jump_clamp_mid_utf8_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utf8.md");
+        fs::write(&path, "aé\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(path.clone()));
+        run.settle();
+        // Byte 2 sits in the middle of 'é' (1..3).
+        assert!(!run.app.tab().doc.is_char_boundary(2));
+        let clamped = clamp_offset(&run.app.tab().doc, 2);
+
+        // Direct travel in the active tab must clamp to a valid char boundary.
+        run.app.travel(Travel::Back(Place {
+            path: Some(path.clone()),
+            offset: 2,
+        }));
+        let head = run.app.selection().head;
+        assert!(run.app.tab().doc.is_char_boundary(head));
+        assert_eq!(head, clamped);
+        run.frame(vec![]);
+
+        // Pending Jump::Offset after settling must also clamp to a valid char boundary.
+        let tab_id = run.app.tab().id;
+        run.app.pending_jump = Some(PendingJump {
+            tab: tab_id,
+            path,
+            jump: Jump::Offset(2),
+        });
+        run.app.apply_pending_jump();
+        let head = run.app.selection().head;
+        assert!(run.app.tab().doc.is_char_boundary(head));
+        assert_eq!(head, clamped);
+        run.frame(vec![]);
+    }
+
+    #[test]
+    fn save_all_on_window_close_prompts_second_untitled_tab_and_disconnect_clears_after_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app(dir.path(), None);
+        type_into(&mut app, "first\n");
+        let first_id = app.tab().id;
+        app.push_tab(Document::default());
+        type_into(&mut app, "second\n");
+        let second_id = app.tab().id;
+        assert_ne!(first_id, second_id);
+
+        let (hook, kinds) = mpsc::channel();
+        app.dialog_hook = Some(hook);
+        app.after_save = Some(AfterSave::Window);
+
+        // Saving the first untitled tab through poll_dialog must clear self.dialog
+        // before finish_save_as runs, so SaveAs for the second untitled tab is spawned.
+        let first_path = dir.path().join("first.md");
+        let (tx1, rx1) = mpsc::channel();
+        app.dialog = Some(rx1);
+        tx1.send(DialogResult::SaveAs(first_id, Some(first_path.clone())))
+            .unwrap();
+        app.poll_dialog(&ctx);
+        assert_eq!(fs::read_to_string(&first_path).unwrap(), "first\n");
+        assert_eq!(kinds.try_recv().unwrap(), DialogKind::SaveAs(second_id));
+        assert!(app.dialog.is_none());
+        assert!(matches!(app.after_save, Some(AfterSave::Window)));
+
+        // An empty channel keeps the dialog and after_save intact.
+        let (tx2, rx2) = mpsc::channel::<DialogResult>();
+        app.dialog = Some(rx2);
+        app.poll_dialog(&ctx);
+        assert!(app.dialog.is_some());
+        assert!(matches!(app.after_save, Some(AfterSave::Window)));
+
+        // A disconnected dialog channel clears both dialog and after_save.
+        drop(tx2);
+        app.poll_dialog(&ctx);
+        assert!(app.dialog.is_none());
+        assert!(app.after_save.is_none());
+        assert!(app.error.is_some());
     }
 }
