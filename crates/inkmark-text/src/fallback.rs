@@ -879,33 +879,43 @@ mod tests {
 
     #[test]
     fn page_index_finds_face_outside_script_and_common_lists() {
-        let host = FontSystem::new();
-        let mut db = fontdb::Database::new();
-        // Load a single installed face whose family is not in PlatformFallback's
-        // common or script lists, and set primaries to a non-existent family so
-        // lookup must reach the lazy page index.
-        let face_id = host
+        let mut host = FontSystem::new();
+        // Find an installed normal single-face font whose family names are all
+        // outside PlatformFallback's common list (and not an emoji font) and
+        // that covers at least one non-ASCII Latin character (Latin has no
+        // script fallback, so lookup must reach the lazy page index).
+        // Sort candidates by family name so host `read_dir` order cannot make
+        // the test flaky across runs.
+        let mut candidates: Vec<(fontdb::ID, Vec<String>)> = host
             .db()
             .faces()
-            .find(|face| {
-                face.style == fontdb::Style::Normal
+            .filter(|face| {
+                face.index == 0
+                    && face.style == fontdb::Style::Normal
                     && face.weight == Weight::NORMAL
-                    && face.families.iter().any(|(name, _)| {
+                    && !face.families.is_empty()
+                    && face.families.iter().all(|(name, _)| {
                         !PlatformFallback.common_fallback().contains(&name.as_str())
                             && !name.contains("Emoji")
                     })
             })
-            .expect("host has at least one non-common font")
-            .id;
-        let expected_family = host
-            .db()
-            .face(face_id)
-            .unwrap()
-            .families
-            .first()
-            .unwrap()
-            .0
-            .clone();
+            .map(|face| {
+                (
+                    face.id,
+                    face.families.iter().map(|(n, _)| n.clone()).collect(),
+                )
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.1.cmp(&b.1));
+        let (face_id, expected_families, covered_ch) = candidates
+            .into_iter()
+            .find_map(|(id, families)| {
+                let ch = ('\u{00C0}'..='\u{024F}').find(|&c| font_covers(&mut host, id, c))?;
+                Some((id, families, ch))
+            })
+            .expect("host has at least one non-common font covering Latin-1/Extended");
+
+        let mut db = fontdb::Database::new();
         let bytes = host
             .db()
             .with_face_data(face_id, |data, _| data.to_vec())
@@ -915,18 +925,17 @@ mod tests {
         db.set_monospace_family("__nonexistent_primary__");
 
         let mut fs = FontSystem::new_with_locale_and_db("en-US".into(), db);
-        let loaded_id = fs.db().faces().next().unwrap().id;
-        // Find a non-ASCII Latin character covered by this face (Latin has no
-        // script fallback, and the face isn't in common_fallback).
-        let covered_ch = ('\u{00C0}'..='\u{024F}')
-            .find(|&c| font_covers(&mut fs, loaded_id, c))
-            .expect("font covers at least one Latin-1/Extended character");
-
         let mut resolver = FallbackResolver::default();
         assert!(resolver.page_index.is_none());
         let got = resolver.resolve_char(&mut fs, false, false, covered_ch);
         assert!(resolver.page_index.is_some(), "page_index should be built");
-        assert_eq!(got, FallbackMatch::Family(Arc::from(expected_family)));
+        match got {
+            FallbackMatch::Family(fam) => assert!(
+                expected_families.iter().any(|f| f.as_str() == fam.as_ref()),
+                "unexpected family {fam:?}, expected one of {expected_families:?}"
+            ),
+            other => panic!("expected Family match via page_index, got {other:?}"),
+        }
     }
 
     #[test]
