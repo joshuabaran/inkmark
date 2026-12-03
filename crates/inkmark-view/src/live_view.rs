@@ -419,6 +419,8 @@ impl LiveView {
     pub fn reset(&mut self) {
         self.lines.reset();
         self.remeasure.clear();
+        self.checkboxes.clear();
+        self.table_visit = None;
         self.selection = Selection::default();
         self.preferred_x = None;
         // A leftover reveal would scroll the new text to the caret and drop
@@ -548,6 +550,7 @@ impl LiveView {
         pos: ScrollPos,
         width: f32,
     ) {
+        self.checkboxes.clear();
         if pos.line >= self.lines.heights.len() {
             return;
         }
@@ -607,6 +610,7 @@ impl LiveView {
         let rewrapped = self.text.begin_frame(config_for(available), ppp);
         if rewrapped {
             self.lines.invalidate();
+            self.checkboxes.clear();
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, self.theme.background);
@@ -639,8 +643,13 @@ impl LiveView {
         }
 
         // A click on a task checkbox toggles it (a one-byte source patch)
-        // instead of moving the caret.
-        let pointer = ui.input(|i| i.pointer.interact_pos());
+        // instead of moving the caret. Gate on `response.hovered()` so clicks
+        // on overlays above the pane never toggle underlying checkboxes, and
+        // verify the target bytes are still a task box marker.
+        let pointer = response
+            .hovered()
+            .then(|| ui.input(|i| i.pointer.interact_pos()))
+            .flatten();
         let on_box = pointer.and_then(|p| {
             self.checkboxes
                 .iter()
@@ -651,21 +660,35 @@ impl LiveView {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         let mut box_clicked = false;
-        if let Some((_, at, checked)) = on_box
+        if let Some((_, at, _)) = on_box
             && ui.input(|i| i.pointer.primary_pressed())
         {
-            let edit = Edit::replace(at + 1..at + 2, if checked { " " } else { "x" });
-            if doc
-                .apply(vec![edit], self.selection, self.selection, EditKind::Other)
-                .is_ok()
+            let replacement = if at + 3 <= doc.len()
+                && doc.is_char_boundary(at)
+                && doc.is_char_boundary(at + 3)
             {
-                self.after_edit(doc);
-                self.reveal_caret = 0;
-                if let Some(wait) = state.update(doc) {
-                    ui.ctx().request_repaint_after(wait);
+                match doc.slice(at..at + 3).as_ref() {
+                    "[ ]" => Some("x"),
+                    "[x]" | "[X]" => Some(" "),
+                    _ => None,
                 }
+            } else {
+                None
+            };
+            if let Some(ch) = replacement {
+                let edit = Edit::replace(at + 1..at + 2, ch);
+                if doc
+                    .apply(vec![edit], self.selection, self.selection, EditKind::Other)
+                    .is_ok()
+                {
+                    self.after_edit(doc);
+                    self.reveal_caret = 0;
+                    if let Some(wait) = state.update(doc) {
+                        ui.ctx().request_repaint_after(wait);
+                    }
+                }
+                box_clicked = true;
             }
-            box_clicked = true;
         }
 
         if self.focused {
@@ -743,8 +766,12 @@ impl LiveView {
         // A selection set from outside is already in current offsets.
         let map_selection = map_selection && !std::mem::take(&mut self.selection_current);
         match self.lines.sync(doc, |chars| text.estimate_height(chars)) {
-            Synced::Rebuilt => self.remeasure.clear(),
+            Synced::Rebuilt => {
+                self.remeasure.clear();
+                self.checkboxes.clear();
+            }
             Synced::Changed(changes) => {
+                self.checkboxes.clear();
                 // A rebuild that still had edits to map clears every
                 // measurement and reports Changed: nothing to re-measure.
                 // A splice leaves the lines around the edit measured, so
@@ -1805,26 +1832,57 @@ impl LiveView {
         } else {
             top + f64::from(height) + 1.0 + f64::from(dy - 1.0).max(0.0)
         };
-        // Padding around headings and code blocks maps back to the same row;
-        // creep on in small steps (blank lines are short) until the caret moves.
-        let mut target = self.selection.head;
-        for _ in 0..32 {
-            target = if y < 0.0 {
-                0
-            } else if y >= self.lines.heights.total() {
-                doc.len()
-            } else {
-                self.offset_at_doc(doc, parse, frame, y, x)
-            };
-            if target != self.selection.head {
+        // Padding around headings, tables, and code blocks maps back to the
+        // same row (or behind the caret on a revealed image line); creep in
+        // small steps first, then jump past the rest of any tall non-text
+        // block so the caret never oscillates or gets trapped.
+        let head = self.selection.head;
+        let mut target = head;
+        for step in 0..32 {
+            if y < 0.0 {
+                target = 0;
                 break;
             }
-            y += 4.0f64.copysign(f64::from(dy));
+            if y >= self.lines.heights.total() {
+                target = doc.len();
+                break;
+            }
+            let candidate = self.offset_at_doc(doc, parse, frame, y, x);
+            let progressed = if dy > 0.0 {
+                candidate > head
+            } else {
+                candidate < head
+            };
+            if progressed {
+                target = candidate;
+                break;
+            }
+            if step < 8 {
+                y += 4.0f64.copysign(f64::from(dy));
+            } else {
+                let at = self.lines.heights.line_at(y.max(0.0));
+                let (b_first, b_last) =
+                    leaf_lines(doc, parse, at.line).unwrap_or((at.line, at.line));
+                if dy > 0.0 {
+                    let next_line = (b_last + 1).min(self.lines.heights.len());
+                    if next_line < doc.line_count() && !self.lines.heights.is_measured(next_line) {
+                        self.store_block(doc, parse, next_line, frame.width);
+                    }
+                    let b_end = self.lines.heights.offset_of(next_line);
+                    y = (b_end + 1.0).max(y + 4.0);
+                } else {
+                    if b_first > 0 && !self.lines.heights.is_measured(b_first - 1) {
+                        let prev = Self::block_start(doc, parse, b_first - 1);
+                        self.store_block(doc, parse, prev, frame.width);
+                    }
+                    let b_start = self.lines.heights.offset_of(b_first);
+                    y = (b_start - 1.0).min(y - 4.0);
+                }
+            }
         }
         // Into a long-line notice from outside it: on the edge facing the
         // caret, whichever of its glyphs is under x, as the code pane enters
         // the line's first or last row.
-        let head = self.selection.head;
         if let Some(block) = notice_at(doc, parse, target)
             && !block.contains(&head)
             && head != block.end
@@ -2081,23 +2139,11 @@ impl LiveView {
         }
         let changed = tables::table_text(doc, parse, start).is_some_and(|now| now != entered);
         let format = if changed {
-            tables::format_table(doc, parse, start)
+            tables::format_table(doc, parse, start, self.selection)
         } else {
             None
         };
-        if let Some((edit, grew)) = format {
-            let table_end = edit.range.end;
-            let shift = |at: usize| {
-                if at >= table_end {
-                    (at as isize + grew).max(0) as usize
-                } else {
-                    at
-                }
-            };
-            let after = Selection {
-                anchor: shift(self.selection.anchor),
-                head: shift(self.selection.head),
-            };
+        if let Some((edit, after)) = format {
             doc.seal_undo_step();
             if doc
                 .apply(vec![edit], self.selection, after, EditKind::Other)
@@ -2226,7 +2272,7 @@ impl LiveView {
         Some(match key {
             Key::Tab if shift => here.checked_sub(1).is_some_and(|k| goto(self, cells[k])),
             Key::Tab if here + 1 < cells.len() => goto(self, cells[here + 1]),
-            Key::Tab => self.add_table_row(doc, &t),
+            Key::Tab => self.add_table_row(doc, parse, &t),
             // A line break would end the row; Shift+Enter does nothing here.
             Key::Enter if shift => {
                 self.hint = Some("A line break would end the table row");
@@ -2240,20 +2286,26 @@ impl LiveView {
                     goto(self, (t.row + 1, t.col.min(below.len() - 1)))
                 }
             }
-            Key::Enter => self.add_table_row(doc, &t),
+            Key::Enter => self.add_table_row(doc, parse, &t),
             _ => return None,
         })
     }
 
-    /// Adds an empty row below the caret's and puts the caret in its first cell.
-    fn add_table_row(&mut self, doc: &mut Document, t: &TableAt) -> bool {
+    /// Adds an empty row at the bottom of the table and puts the caret in its
+    /// first cell. Inserts after the table's last source line (the delimiter
+    /// row for header-only tables) and preserves container prefixes (`> `,
+    /// list indentation).
+    fn add_table_row(&mut self, doc: &mut Document, parse: &ParseOutput, t: &TableAt) -> bool {
         let columns = t.rows.iter().map(|r| r.1.len()).max().unwrap_or(1).max(1);
         let row = &t.rows[t.row].0;
-        let line = doc.byte_to_line(row.range.end.saturating_sub(1).max(row.range.start));
-        let end = doc.line_range(line).end;
-        let text = format!("\n|{}", "  |".repeat(columns));
-        // After "\n| ", between the first cell's two spaces.
-        let caret = end + 3;
+        let row_line = doc.byte_to_line(row.range.end.saturating_sub(1).max(row.range.start));
+        let last_line = leaf_lines(doc, parse, row_line).map_or(row_line, |(_, last)| last);
+        let last_range = doc.line_range(last_line);
+        let end = last_range.end;
+        let prefix = tables::continuation_prefix(&doc.slice(last_range)).to_owned();
+        let text = format!("\n{prefix}|{}", "  |".repeat(columns));
+        // After "\n{prefix}| ", between the first cell's two spaces.
+        let caret = end + 1 + prefix.len() + 2;
         self.apply_plan(
             doc,
             EditPlan {
@@ -3036,6 +3088,7 @@ impl LiveView {
         );
         if rewrapped {
             self.lines.invalidate();
+            self.checkboxes.clear();
         }
         if parse.map.len() != doc.len() {
             let (rect, response) =
@@ -3839,5 +3892,387 @@ mod tests {
             "click on wrapped row 1 landed inside/before row 0 formula: offset={offset}, formula={:?}",
             math.source
         );
+    }
+
+    #[test]
+    fn stale_checkboxes_do_not_corrupt_bytes_or_fire_through_overlay() {
+        use egui::{PointerButton, RawInput};
+        use inkmark_parse::GfmParser;
+        use std::sync::Arc;
+
+        let ctx = egui::Context::default();
+        let mut view = LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("cb"));
+        let mut doc = Document::from_text("- [ ] task\n");
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        while !state.is_settled() {
+            state.update(&doc);
+            std::thread::yield_now();
+        }
+        let run_frame = |ctx: &egui::Context,
+                         view: &mut LiveView,
+                         doc: &mut Document,
+                         state: &mut ParseState,
+                         events: Vec<Event>,
+                         width: f32,
+                         show_modal: bool| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 300.0))),
+                    events,
+                    ..RawInput::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        view.show(ui, doc, Some(state));
+                    });
+                    if show_modal {
+                        egui::Modal::new(Id::unique("blocking-overlay")).show(ui.ctx(), |ui| {
+                            ui.label("overlay");
+                        });
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        let click = |ctx: &egui::Context,
+                     view: &mut LiveView,
+                     doc: &mut Document,
+                     state: &mut ParseState,
+                     pos: Pos2,
+                     width: f32,
+                     show_modal: bool| {
+            run_frame(
+                ctx,
+                view,
+                doc,
+                state,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                width,
+                show_modal,
+            );
+            run_frame(
+                ctx,
+                view,
+                doc,
+                state,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                width,
+                show_modal,
+            );
+        };
+
+        // Paint once to populate `checkboxes`.
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, false);
+        assert_eq!(view.checkboxes.len(), 1);
+
+        // `reset()` clears stale checkbox hitboxes.
+        view.reset();
+        assert!(view.checkboxes.is_empty());
+
+        // 1. Pins `sync()` clearing `checkboxes` independently of the `[ ]`
+        // marker guard: bytes 2..5 in `"xx[ ] plain text\n"` are still `[ ]`,
+        // so only clearing `checkboxes` on `Synced::Changed` stops the toggle.
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, false);
+        assert_eq!(view.checkboxes.len(), 1);
+        let box_pos = view.checkboxes[0].0.center();
+        let len = doc.len();
+        doc.apply(
+            vec![Edit::replace(0..len, "xx[ ] plain text\n")],
+            Selection::caret(0),
+            Selection::caret(0),
+            EditKind::Other,
+        )
+        .unwrap();
+        click(&ctx, &mut view, &mut doc, &mut state, box_pos, 500.0, false);
+        assert_eq!(
+            doc.slice(0..doc.len()).as_ref(),
+            "xx[ ] plain text\n",
+            "stale checkbox click after external edit must not overwrite matching `[ ]` bytes"
+        );
+
+        // 2. Pins `rewrapped` clearing `checkboxes` independently of `sync()`
+        // and the `[ ]` guard: document is unchanged, only viewport width
+        // shrinks so the checkbox moves away from its previous rect.
+        let mut wrap_doc = Document::from_text(&format!("{}\n\n- [ ] below\n", "word ".repeat(30)));
+        let mut wrap_state = ParseState::new(Arc::new(GfmParser), &wrap_doc, || {});
+        while !wrap_state.is_settled() {
+            wrap_state.update(&wrap_doc);
+            std::thread::yield_now();
+        }
+        view.reset();
+        run_frame(
+            &ctx,
+            &mut view,
+            &mut wrap_doc,
+            &mut wrap_state,
+            vec![],
+            600.0,
+            false,
+        );
+        assert_eq!(view.checkboxes.len(), 1);
+        let old_pos = view.checkboxes[0].0.center();
+        let before_wrap = wrap_doc.slice(0..wrap_doc.len()).into_owned();
+        click(
+            &ctx,
+            &mut view,
+            &mut wrap_doc,
+            &mut wrap_state,
+            old_pos,
+            200.0,
+            false,
+        );
+        assert_eq!(
+            wrap_doc.slice(0..wrap_doc.len()).as_ref(),
+            before_wrap,
+            "click at pre-rewrap checkbox position must not toggle moved checkbox"
+        );
+
+        // 3. Pins the live-bytes / UTF-8 boundary check independently of
+        // clears: `doc` is unchanged (`Synced::Unchanged`), while cached
+        // `checkboxes` carries a stale `checked` bool or mid-UTF-8 offset.
+        let mut doc = Document::from_text("- [x] task\n");
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        while !state.is_settled() {
+            state.update(&doc);
+            std::thread::yield_now();
+        }
+        view.reset();
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, false);
+        assert_eq!(view.checkboxes.len(), 1);
+        let cb_pos = view.checkboxes[0].0.center();
+        view.checkboxes[0].2 = false; // Stale `checked` flag; live bytes are `[x]`.
+        click(&ctx, &mut view, &mut doc, &mut state, cb_pos, 500.0, false);
+        assert_eq!(
+            doc.slice(0..doc.len()).as_ref(),
+            "- [ ] task\n",
+            "toggle must derive replacement from current `[x]` bytes, not stale bool"
+        );
+
+        let mut utf8_doc = Document::from_text("日本語\n");
+        let mut utf8_state = ParseState::new(Arc::new(GfmParser), &utf8_doc, || {});
+        while !utf8_state.is_settled() {
+            utf8_state.update(&utf8_doc);
+            std::thread::yield_now();
+        }
+        view.reset();
+        run_frame(
+            &ctx,
+            &mut view,
+            &mut utf8_doc,
+            &mut utf8_state,
+            vec![],
+            500.0,
+            false,
+        );
+        view.checkboxes.push((
+            Rect::from_min_size(pos2(10.0, 10.0), vec2(20.0, 20.0)),
+            1,
+            false,
+        ));
+        click(
+            &ctx,
+            &mut view,
+            &mut utf8_doc,
+            &mut utf8_state,
+            pos2(20.0, 20.0),
+            500.0,
+            false,
+        );
+        assert_eq!(utf8_doc.slice(0..utf8_doc.len()).as_ref(), "日本語\n");
+
+        // 4. Modal overlay covering the checkbox absorbs the click.
+        let mut doc = Document::from_text("- [ ] task\n");
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        while !state.is_settled() {
+            state.update(&doc);
+            std::thread::yield_now();
+        }
+        view.reset();
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, false);
+        assert_eq!(view.checkboxes.len(), 1);
+        let cb_rect = view.checkboxes[0].0;
+        // Paint two frames with the modal open so egui finishes centering and
+        // registers its backdrop layer before the user clicks on it.
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, true);
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, true);
+        click(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            cb_rect.center(),
+            500.0,
+            true,
+        );
+        assert_eq!(
+            doc.slice(0..doc.len()).as_ref(),
+            "- [ ] task\n",
+            "click on an overlay above a checkbox must not toggle it"
+        );
+    }
+
+    #[test]
+    fn repad_left_table_keeps_selection_anchor_on_valid_utf8_boundary() {
+        use inkmark_parse::GfmParser;
+        use std::sync::Arc;
+
+        // Over-padded table that *shrinks* when re-padded; previously, raw
+        // byte offsets inside `日本語` landed mid-UTF-8 and panicked in ropey.
+        let src = "| a    | b |\n|---------|---|\n| 1       | 日本語 |\n\nafter\n";
+        let edited_table_end = {
+            let mut d = Document::from_text(src);
+            let one = src.find('1').unwrap();
+            d.apply(
+                vec![Edit::insert(one + 1, "xy")],
+                Selection::caret(one + 1),
+                Selection::caret(one + 3),
+                EditKind::Typing,
+            )
+            .unwrap();
+            d.slice(0..d.len()).find("\n\nafter").unwrap()
+        };
+
+        let ctx = egui::Context::default();
+        let edited_src = {
+            let mut d = Document::from_text(src);
+            let one = src.find('1').unwrap();
+            d.apply(
+                vec![Edit::insert(one + 1, "xy")],
+                Selection::caret(one + 1),
+                Selection::caret(one + 3),
+                EditKind::Typing,
+            )
+            .unwrap();
+            d.slice(0..d.len()).into_owned()
+        };
+
+        // Test every valid UTF-8 boundary inside the shrinking table.
+        for (anchor, ch) in edited_src[..edited_table_end].char_indices() {
+            let mut view =
+                LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("repad"));
+            view.text.begin_frame(
+                TextConfig {
+                    monospace: false,
+                    font_size: view.font_size,
+                    line_height: view.line_height,
+                    wrap_width: Some(500.0),
+                },
+                1.0,
+            );
+            let mut doc = Document::from_text(src);
+            let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+            while !state.is_settled() {
+                state.update(&doc);
+                std::thread::yield_now();
+            }
+            view.sync(&doc, false);
+            view.focused = true;
+
+            view.selection = Selection::caret(src.find('1').unwrap());
+            view.repad_left_table(&mut doc, &mut state);
+            let one = src.find('1').unwrap();
+            doc.apply(
+                vec![Edit::insert(one + 1, "xy")],
+                Selection::caret(one + 1),
+                Selection::caret(one + 3),
+                EditKind::Typing,
+            )
+            .unwrap();
+            while !state.is_settled() {
+                state.update(&doc);
+                std::thread::yield_now();
+            }
+            view.sync(&doc, false);
+
+            view.selection = Selection {
+                anchor,
+                head: doc.len(),
+            };
+            view.repad_left_table(&mut doc, &mut state);
+            assert!(
+                doc.is_char_boundary(view.selection.anchor),
+                "anchor {} (from {anchor}, {ch:?}) is mid-UTF-8",
+                view.selection.anchor
+            );
+            assert!(
+                doc.is_char_boundary(view.selection.head),
+                "head {} is mid-UTF-8",
+                view.selection.head
+            );
+            // Slicing the resulting selection must not panic.
+            let sliced = doc.slice(view.selection.range()).into_owned();
+            if matches!(ch, '日' | '本' | '語') {
+                assert!(
+                    sliced.starts_with(ch),
+                    "expected anchor to stay on {ch:?}, got {sliced:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn add_table_row_preserves_header_only_and_nested_tables() {
+        use inkmark_parse::GfmParser;
+
+        let ctx = egui::Context::default();
+        for (src, caret_needle, key, expected) in [
+            (
+                "| A | B |\n|---|---|\n",
+                "B",
+                Key::Tab,
+                "| A | B |\n|---|---|\n|  |  |\n",
+            ),
+            (
+                "| A | B |\n|---|---|\n",
+                "A",
+                Key::Enter,
+                "| A | B |\n|---|---|\n|  |  |\n",
+            ),
+            (
+                "> | A | B |\n> |---|---|\n> | 1 | 2 |\n",
+                "2",
+                Key::Tab,
+                "> | A | B |\n> |---|---|\n> | 1 | 2 |\n> |  |  |\n",
+            ),
+            (
+                "- | A | B |\n  |---|---|\n",
+                "B",
+                Key::Enter,
+                "- | A | B |\n  |---|---|\n  |  |  |\n",
+            ),
+        ] {
+            let mut view =
+                LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("tbl-add"));
+            view.text.begin_frame(
+                TextConfig {
+                    monospace: false,
+                    font_size: view.font_size,
+                    line_height: view.line_height,
+                    wrap_width: Some(500.0),
+                },
+                1.0,
+            );
+            let mut doc = Document::from_text(src);
+            let parse = GfmParser.parse(src);
+            view.sync(&doc, false);
+            view.selection = Selection::caret(src.find(caret_needle).unwrap());
+            let edited = view.table_key(&mut doc, &parse, key, false);
+            assert_eq!(edited, Some(true), "expected row insert for {src:?}");
+            assert_eq!(doc.slice(0..doc.len()).as_ref(), expected);
+        }
     }
 }
