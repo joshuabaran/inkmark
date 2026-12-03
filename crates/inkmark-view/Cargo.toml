@@ -11,6 +11,7 @@ egui.workspace = true
 image.workspace = true
 resvg.workspace = true
 flate2.workspace = true
+rustix.workspace = true
 inkmark-buffer.workspace = true
 inkmark-files.workspace = true
 inkmark-minimap.workspace = true

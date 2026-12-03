@@ -614,6 +614,9 @@ impl LiveView {
         if self.images.is_none() {
             self.images = Some(ImageCache::new(ui.ctx()));
         }
+        if let Some(images) = &self.images {
+            images.begin_frame();
+        }
         let Some(state) = parse else {
             return response;
         };

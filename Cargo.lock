@@ -2044,6 +2044,7 @@ dependencies = [
  "inkmark-text",
  "latex-rust",
  "resvg",
+ "rustix 1.1.6",
  "tempfile",
  "unicode-segmentation",
  "unicode-width",
