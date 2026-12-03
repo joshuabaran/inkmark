@@ -614,9 +614,6 @@ impl LiveView {
         if self.images.is_none() {
             self.images = Some(ImageCache::new(ui.ctx()));
         }
-        if let Some(images) = &self.images {
-            images.begin_frame();
-        }
         let Some(state) = parse else {
             return response;
         };
@@ -625,6 +622,9 @@ impl LiveView {
         }
         if state.output().map.len() != doc.len() {
             return response;
+        }
+        if let Some(images) = &self.images {
+            images.begin_frame();
         }
         // A new wrap, font or zoom drops every height, and the anchor's
         // offset into its block would then be read against the block's new

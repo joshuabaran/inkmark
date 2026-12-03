@@ -83,6 +83,9 @@ struct ResolvedPath {
 
 struct Entry {
     stamp: Stamp,
+    /// When `stamp` was last verified on disk, so a stale cached alias
+    /// (e.g. `./pic.png` vs `pic.png`) never rolls back a newer stamp.
+    checked_at: Instant,
     state: State,
     bytes: usize,
     /// Tabs that have asked for this image and not been closed or reloaded.
@@ -115,6 +118,8 @@ struct Shared {
     /// `ImageCache` clones. The worker does not count, so the last clone
     /// can stop it.
     owners: AtomicUsize,
+    #[cfg(test)]
+    identify_calls: AtomicUsize,
 }
 
 /// One decoder and one texture map. Clone it into every live view so an
@@ -163,6 +168,8 @@ impl ImageCache {
             paused: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             owners: AtomicUsize::new(1),
+            #[cfg(test)]
+            identify_calls: AtomicUsize::new(0),
         });
         let worker = Arc::clone(&shared);
         let ctx = ctx.clone();
@@ -174,11 +181,16 @@ impl ImageCache {
     }
 
     /// Marks the start of a paint frame so eviction protects every image
-    /// requested during the active frame instead of thrashing when visible
-    /// images exceed the byte budget.
+    /// requested during the active frame (plus a one-frame grace window)
+    /// instead of thrashing when visible images exceed the byte budget, and
+    /// immediately reclaims entries that have aged out of the grace window.
     pub fn begin_frame(&self) {
         let mut inner = self.shared.inner.lock().expect("image cache poisoned");
         inner.frame = inner.frame.wrapping_add(1).max(1);
+        if inner.bytes > inner.budget {
+            let active = self.shared.active.load(Ordering::Acquire);
+            evict(&mut inner, Path::new(""), active);
+        }
     }
 
     /// Drops cached path-stat entries so the next request re-checks the
@@ -263,49 +275,68 @@ impl ImageCache {
                 && now.saturating_duration_since(resolved.checked_at) < inner.stat_ttl
             {
                 let canon = resolved.canon.clone();
-                let stamp = resolved.stamp;
+                let cached_stamp = resolved.stamp;
+                let cached_at = resolved.checked_at;
                 let active = self.shared.active.load(Ordering::Acquire) == user;
                 inner.clock = inner.clock.wrapping_add(1);
                 let used = inner.clock;
                 let frame = inner.frame;
                 if let Some(entry) = inner.map.get_mut(&canon)
-                    && entry.stamp == stamp
+                    && (entry.stamp == cached_stamp || entry.checked_at >= cached_at)
                 {
+                    let newer = (entry.stamp, entry.checked_at);
                     entry.used = used;
                     entry.last_seen_frame = frame;
                     entry.users.insert(user);
                     let promote = matches!(entry.state, State::Loading) && active;
                     let slot = slot_of(entry);
+                    if newer.0 != cached_stamp
+                        && let Some(resolved) = inner.resolved.get_mut(&raw_path)
+                    {
+                        resolved.stamp = newer.0;
+                        resolved.checked_at = newer.1;
+                    }
                     drop(inner);
                     if promote {
                         self.promote(&canon);
                     }
                     return slot;
                 }
-                // Evicted since it was resolved, or stamp mismatched: queue using
-                // the cached identity without blocking on stat again.
+                // Evicted since it was resolved, or cached stamp is strictly newer:
+                // queue using the cached identity while preserving existing users.
+                let mut users = HashSet::from([user]);
                 if let Some(old) = inner.map.remove(&canon) {
                     inner.bytes = inner.bytes.saturating_sub(old.bytes);
+                    users.extend(old.users);
                 }
                 inner.map.insert(
                     canon.clone(),
                     Entry {
-                        stamp,
+                        stamp: cached_stamp,
+                        checked_at: cached_at,
                         state: State::Loading,
                         bytes: 0,
-                        users: HashSet::from([user]),
+                        users,
                         used,
                         last_seen_frame: frame,
                     },
                 );
                 drop(inner);
-                self.enqueue(Job { path: canon, stamp }, user);
+                self.enqueue(
+                    Job {
+                        path: canon,
+                        stamp: cached_stamp,
+                    },
+                    user,
+                );
                 return ImageSlot::Loading;
             }
         }
 
         // Slow path (first lookup or TTL expired): run canonicalize + metadata
         // outside the mutex so disk latency never blocks the worker or other tabs.
+        #[cfg(test)]
+        self.shared.identify_calls.fetch_add(1, Ordering::Relaxed);
         let (path, stamp) = identify(raw_path.clone());
         let checked_at = Instant::now();
         let (slot, promote) = {
@@ -319,37 +350,55 @@ impl ImageCache {
                     inner.resolved.clear();
                 }
             }
-            inner.resolved.insert(
-                raw_path,
-                ResolvedPath {
-                    canon: path.clone(),
-                    stamp,
-                    checked_at,
-                },
-            );
+            let replace_resolved = inner
+                .resolved
+                .get(&raw_path)
+                .is_none_or(|prev| checked_at >= prev.checked_at);
+            if replace_resolved {
+                inner.resolved.insert(
+                    raw_path,
+                    ResolvedPath {
+                        canon: path.clone(),
+                        stamp,
+                        checked_at,
+                    },
+                );
+            }
             let active = self.shared.active.load(Ordering::Acquire) == user;
             inner.clock = inner.clock.wrapping_add(1);
             let used = inner.clock;
             let frame = inner.frame;
             if let Some(entry) = inner.map.get_mut(&path)
-                && entry.stamp == stamp
+                && (entry.stamp == stamp || entry.checked_at > checked_at)
             {
+                if entry.stamp == stamp {
+                    entry.checked_at = entry.checked_at.max(checked_at);
+                }
                 entry.used = used;
                 entry.last_seen_frame = frame;
                 entry.users.insert(user);
                 let promote = matches!(entry.state, State::Loading) && active;
                 (slot_of(entry), promote)
             } else {
+                for r in inner.resolved.values_mut() {
+                    if r.canon == path && checked_at >= r.checked_at {
+                        r.stamp = stamp;
+                        r.checked_at = checked_at;
+                    }
+                }
+                let mut users = HashSet::from([user]);
                 if let Some(old) = inner.map.remove(&path) {
                     inner.bytes = inner.bytes.saturating_sub(old.bytes);
+                    users.extend(old.users);
                 }
                 inner.map.insert(
                     path.clone(),
                     Entry {
                         stamp,
+                        checked_at,
                         state: State::Loading,
                         bytes: 0,
-                        users: HashSet::from([user]),
+                        users,
                         used,
                         last_seen_frame: frame,
                     },
@@ -442,6 +491,23 @@ impl ImageCache {
             .iter()
             .map(|job| job.path.clone())
             .collect()
+    }
+
+    #[cfg(test)]
+    fn identify_calls(&self) -> usize {
+        self.shared.identify_calls.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn expire_resolved(&self, dest: &str, base: Option<&Path>) {
+        if let Some(raw_path) = resolve(dest, base) {
+            self.shared
+                .inner
+                .lock()
+                .expect("image cache poisoned")
+                .resolved
+                .remove(&raw_path);
+        }
     }
 }
 
@@ -560,8 +626,10 @@ fn publish(
 /// active tab during the current or immediately preceding frame stay (the
 /// one-frame grace avoids evicting visible images if a worker finishes between
 /// `begin_frame()` and `paint()`, while preventing decode/evict thrashing when
-/// visible images exceed `budget`). An off-screen image on the active tab is
-/// dropped only after hidden tabs' images.
+/// visible images exceed `budget`). Visible active-tab textures may therefore
+/// temporarily exceed `budget` without a hard secondary ceiling, and are
+/// reclaimed by `begin_frame()` as soon as they leave the grace window. An
+/// off-screen image on the active tab is dropped only after hidden tabs' images.
 fn evict(inner: &mut Inner, protect: &Path, active: u64) {
     let frame = inner.frame;
     while inner.bytes > inner.budget {
@@ -638,9 +706,16 @@ fn lexical_normal(path: &Path) -> PathBuf {
 /// A local path for `dest`, or `None` for remote URLs.
 pub(crate) fn resolve(dest: &str, base: Option<&Path>) -> Option<PathBuf> {
     let dest = dest.trim();
-    let path = if dest.len() >= 7 && dest[..7].eq_ignore_ascii_case("file://") {
+    let path = if dest
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
         &dest[7..]
-    } else if dest.contains("://") || (dest.len() >= 5 && dest[..5].eq_ignore_ascii_case("data:")) {
+    } else if dest.contains("://")
+        || dest
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
         return None;
     } else {
         dest
@@ -738,25 +813,26 @@ fn decode(path: &Path, max_side: u32) -> Result<ColorImage, String> {
     if is_svg(path) {
         return decode_svg(bytes, max_side);
     }
-    let mut limits = image::Limits::no_limits();
-    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
-    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
-    limits.max_alloc = Some(TEXTURE_BUDGET as u64);
-
-    let mut probe = image::ImageReader::new(Cursor::new(bytes.as_slice()))
+    let probe = image::ImageReader::new(Cursor::new(bytes.as_slice()))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
-    probe.limits(limits.clone());
     let (w, h) = probe.into_dimensions().map_err(|e| e.to_string())?;
     if w == 0 || h == 0 {
         return Err("image has zero dimensions".to_owned());
     }
-    if w > MAX_DECODE_DIMENSION
-        || h > MAX_DECODE_DIMENSION
-        || (w as u64).saturating_mul(h as u64) > MAX_DECODE_PIXELS
-    {
-        return Err(format!("image dimensions {w}×{h} are too large to decode"));
+    if w > MAX_DECODE_DIMENSION || h > MAX_DECODE_DIMENSION {
+        return Err(format!(
+            "image dimensions {w}×{h} exceed maximum {MAX_DECODE_DIMENSION}"
+        ));
     }
+    if (w as u64).saturating_mul(h as u64) > MAX_DECODE_PIXELS {
+        return Err(format!("image pixel count {w}×{h} is too large to decode"));
+    }
+
+    let mut limits = image::Limits::no_limits();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(TEXTURE_BUDGET as u64);
 
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -867,6 +943,16 @@ mod tests {
         assert_eq!(
             resolve("FILE:///abs/c%20d.png", Some(base)),
             Some(PathBuf::from("/abs/c d.png"))
+        );
+        // Short multibyte UTF-8 paths whose bytes cross indices 5 and 7
+        // mid-character must not panic when checking `data:` / `file://`.
+        assert_eq!(
+            resolve("画像", Some(base)),
+            Some(PathBuf::from("/notes/画像"))
+        );
+        assert_eq!(
+            resolve("ab画像.png", Some(base)),
+            Some(PathBuf::from("/notes/ab画像.png"))
         );
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("a%+5b"), "a%+5b");
@@ -1163,11 +1249,12 @@ mod tests {
 
     #[test]
     fn visible_images_exceeding_budget_do_not_thrash_eviction() {
-        // CRO-218: three visible images exceeding budget stay resident for the
-        // current frame instead of endlessly evicting each other; once one
-        // scrolls off-screen on a later frame, it is evicted normally.
+        // CRO-218: visible images exceeding budget stay resident across the
+        // one-frame grace window instead of thrashing; once one scrolls
+        // off-screen and ages past the grace window, begin_frame() reclaims it
+        // immediately without waiting for another decode.
         let dir = tempfile::tempdir().unwrap();
-        for name in ["a.png", "b.png", "c.png", "d.png"] {
+        for name in ["a.png", "b.png", "c.png"] {
             save_png(&dir.path().join(name), 40, 20);
         }
         let ctx = egui::Context::default();
@@ -1176,68 +1263,61 @@ mod tests {
         // Each 40×20 RGBA texture is 3,200 bytes: 2 fit (6,400), 3 exceed (9,600).
         cache.set_budget(7_000);
 
+        // Frame 1: load `a` and `b` so both have last_seen_frame == 1.
         cache.begin_frame();
-        assert!(matches!(
-            cache.get("a.png", Some(dir.path()), 1),
-            ImageSlot::Loading
-        ));
-        assert!(matches!(
-            cache.get("b.png", Some(dir.path()), 1),
-            ImageSlot::Loading
-        ));
-        assert!(matches!(
-            cache.get("c.png", Some(dir.path()), 1),
-            ImageSlot::Loading
-        ));
-
-        for name in ["a.png", "b.png", "c.png"] {
+        for name in ["a.png", "b.png"] {
             assert!(matches!(
                 wait_for(&cache, name, dir.path()),
                 ImageSlot::Ready { .. }
             ));
         }
+
+        // Queue `c.png` while paused, then advance to Frame 2 BEFORE touching
+        // `a` or `b`. Publishing `c.png` on Frame 2 must still keep `a` and `b`
+        // resident via the one-frame grace window (1 + 1 >= 2).
+        cache.pause(true);
+        assert!(matches!(
+            cache.get("c.png", Some(dir.path()), 1),
+            ImageSlot::Loading
+        ));
+        cache.begin_frame();
+        cache.pause(false);
+        assert!(matches!(
+            wait_for(&cache, "c.png", dir.path()),
+            ImageSlot::Ready { .. }
+        ));
         assert_eq!(
             cache.stored(),
             3,
-            "visible images must not evict each other"
+            "one-frame grace must keep visible images from evicting each other"
         );
+        assert_eq!(cache.resident_bytes(), 9_600);
 
-        // Frame 2: `a.png` scrolled off-screen; `b` and `c` stay visible.
-        // Frame 3: past the one-frame grace window, loading `d.png` evicts `a.png`.
+        // Still on Frame 2: only `b` and `c` are painted (`a` scrolled off).
+        assert!(matches!(
+            cache.get("b.png", Some(dir.path()), 1),
+            ImageSlot::Ready { .. }
+        ));
+        assert!(matches!(
+            cache.get("c.png", Some(dir.path()), 1),
+            ImageSlot::Ready { .. }
+        ));
+
+        // Frame 3: `a` aged out of the grace window (1 + 1 < 3), so
+        // begin_frame() must reclaim it immediately without another decode.
         cache.begin_frame();
+        assert_eq!(
+            cache.stored(),
+            2,
+            "begin_frame() should reclaim off-screen entries past the grace window"
+        );
+        assert!(cache.resident_bytes() <= 7_000);
         assert!(matches!(
             cache.get("b.png", Some(dir.path()), 1),
             ImageSlot::Ready { .. }
         ));
         assert!(matches!(
             cache.get("c.png", Some(dir.path()), 1),
-            ImageSlot::Ready { .. }
-        ));
-        cache.begin_frame();
-        assert!(matches!(
-            cache.get("b.png", Some(dir.path()), 1),
-            ImageSlot::Ready { .. }
-        ));
-        assert!(matches!(
-            cache.get("c.png", Some(dir.path()), 1),
-            ImageSlot::Ready { .. }
-        ));
-        assert!(matches!(
-            wait_for(&cache, "d.png", dir.path()),
-            ImageSlot::Ready { .. }
-        ));
-        // `a.png` was off-screen so it was evicted; visible `b`, `c`, `d` stay.
-        assert_eq!(cache.stored(), 3);
-        assert!(matches!(
-            cache.get("b.png", Some(dir.path()), 1),
-            ImageSlot::Ready { .. }
-        ));
-        assert!(matches!(
-            cache.get("c.png", Some(dir.path()), 1),
-            ImageSlot::Ready { .. }
-        ));
-        assert!(matches!(
-            cache.get("d.png", Some(dir.path()), 1),
             ImageSlot::Ready { .. }
         ));
         assert!(
@@ -1247,6 +1327,60 @@ mod tests {
             ),
             "off-screen image should have been evicted"
         );
+    }
+
+    #[test]
+    fn aliased_paths_do_not_roll_back_stamp_or_drop_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pic.png");
+        save_png(&path, 40, 20);
+
+        let ctx = egui::Context::default();
+        let cache = ImageCache::new(&ctx);
+        cache.set_active(1);
+        cache.set_stat_ttl(Duration::from_secs(60));
+
+        // Tab 1 loads via `pic.png`; Tab 2 references the same file via `./pic.png`.
+        match wait_for(&cache, "pic.png", dir.path()) {
+            ImageSlot::Ready { size, .. } => assert_eq!(size, vec2(40.0, 20.0)),
+            _ => panic!("pic.png didn't load"),
+        }
+        match cache.get("./pic.png", Some(dir.path()), 2) {
+            ImageSlot::Ready { size, .. } => assert_eq!(size, vec2(40.0, 20.0)),
+            _ => panic!("./pic.png should share the ready entry"),
+        }
+
+        // Replace the file and expire only `pic.png`'s TTL so `./pic.png`
+        // keeps its older resolved entry.
+        save_png(&path, 8, 8);
+        cache.expire_resolved("pic.png", Some(dir.path()));
+        match wait_for(&cache, "pic.png", dir.path()) {
+            ImageSlot::Ready { size, .. } => assert_eq!(size, vec2(8.0, 8.0)),
+            _ => panic!("pic.png didn't refresh to 8x8"),
+        }
+
+        // Requesting the still-cached alias must see the newer 8x8 entry,
+        // without rolling back the stamp or re-queuing.
+        let calls_before = cache.identify_calls();
+        match cache.get("./pic.png", Some(dir.path()), 2) {
+            ImageSlot::Ready { size, .. } => assert_eq!(size, vec2(8.0, 8.0)),
+            _ => panic!("stale alias rolled back or re-queued the newer entry"),
+        }
+        assert_eq!(cache.identify_calls(), calls_before);
+
+        // Tab 2's membership must have survived the stamp replacement when Tab 1 closes.
+        cache.release_user(1);
+        assert_eq!(
+            cache.stored(),
+            1,
+            "stamp replacement must preserve other tabs in entry.users"
+        );
+        match cache.get("./pic.png", Some(dir.path()), 2) {
+            ImageSlot::Ready { size, .. } => assert_eq!(size, vec2(8.0, 8.0)),
+            _ => panic!("Tab 2 lost its cached image when Tab 1 closed"),
+        }
+        cache.release_user(2);
+        assert_eq!(cache.stored(), 0);
     }
 
     #[test]
@@ -1260,31 +1394,46 @@ mod tests {
         let ctx = egui::Context::default();
         let cache = ImageCache::new(&ctx);
         cache.set_active(1);
-        cache.set_stat_ttl(Duration::from_millis(60));
+        cache.set_stat_ttl(Duration::from_secs(60));
 
         match wait_for(&cache, "ttl.png", dir.path()) {
             ImageSlot::Ready { size, .. } => assert_eq!(size, vec2(40.0, 20.0)),
             _ => panic!("ttl.png didn't load"),
         }
+        let calls_after_load = cache.identify_calls();
+        assert_eq!(
+            calls_after_load, 1,
+            "initial lookup should invoke identify() exactly once"
+        );
 
-        // Replace immediately: within the 60ms TTL window, cached Ready(40, 20) stays.
+        // Replace on disk: within the 60s TTL window, repeated get() calls
+        // must skip identify() and keep serving cached Ready(40, 20).
         save_png(&path, 12, 12);
-        match cache.get("ttl.png", Some(dir.path()), 1) {
-            ImageSlot::Ready { size, .. } => assert_eq!(size, vec2(40.0, 20.0)),
-            _ => panic!("expected TTL cache hit before expiry"),
+        for _ in 0..5 {
+            match cache.get("ttl.png", Some(dir.path()), 1) {
+                ImageSlot::Ready { size, .. } => assert_eq!(size, vec2(40.0, 20.0)),
+                _ => panic!("expected TTL cache hit before expiry"),
+            }
         }
+        assert_eq!(
+            cache.identify_calls(),
+            calls_after_load,
+            "get() must not re-run identify() while the TTL is fresh"
+        );
 
-        // After TTL expires, the replacement is detected and decoded.
-        std::thread::sleep(Duration::from_millis(80));
+        // Expire TTL deterministically: the replacement is detected and decoded.
+        cache.set_stat_ttl(Duration::ZERO);
         match wait_for(&cache, "ttl.png", dir.path()) {
             ImageSlot::Ready { size, .. } => assert_eq!(size, vec2(12.0, 12.0)),
             _ => panic!("expected updated 12x12 image after TTL expiry"),
         }
+        assert!(cache.identify_calls() > calls_after_load);
     }
 
     #[test]
     fn decode_rejects_fifo_and_device_without_blocking() {
-        // CRO-200: non-regular files must not deadlock the shared image worker.
+        // CRO-200: non-regular files (including through symlinks) must be
+        // rejected as non-regular without blocking or reading device streams.
         let dir = tempfile::tempdir().unwrap();
         let fifo_png = dir.path().join("pipe.png");
         let fifo_svg = dir.path().join("pipe.svg");
@@ -1296,7 +1445,19 @@ mod tests {
             )
             .unwrap();
         }
-        for target in [fifo_png, fifo_svg, PathBuf::from("/dev/zero")] {
+        let link_fifo = dir.path().join("link_fifo.png");
+        let link_zero = dir.path().join("link_zero.png");
+        std::os::unix::fs::symlink(&fifo_png, &link_fifo).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &link_zero).unwrap();
+
+        for target in [
+            fifo_png,
+            fifo_svg,
+            link_fifo,
+            PathBuf::from("/dev/zero"),
+            link_zero,
+        ] {
+            let label = target.display().to_string();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let _ = tx.send(decode(&target, 4096));
@@ -1304,14 +1465,18 @@ mod tests {
             let res = rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("decode on non-regular file must return immediately");
-            assert!(res.is_err(), "non-regular file must be refused");
+            assert_eq!(
+                res.unwrap_err(),
+                "not a regular file",
+                "expected regular-file check to reject {label}"
+            );
         }
     }
 
     #[test]
     fn decode_rejects_raster_decompression_bombs_before_decoding() {
-        // CRO-201: tiny BMP headers declaring huge dimensions must be rejected
-        // by header inspection before allocating pixel buffers.
+        // CRO-201: tiny BMP headers declaring huge dimensions or pixel counts
+        // must be rejected by header inspection before allocating pixel buffers.
         fn bmp_header(w: i32, h: i32) -> Vec<u8> {
             let mut b = vec![0u8; 54];
             b[0] = b'B';
@@ -1327,22 +1492,24 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        // Exceeds MAX_DECODE_DIMENSION (16,384).
+        // Exceeds MAX_DECODE_DIMENSION (16,384) while using only 22,000 pixels
+        // (~66 KB), which would pass default `image` memory limits on its own.
         let huge_side = dir.path().join("huge_side.bmp");
-        fs::write(&huge_side, bmp_header(22_000, 22_000)).unwrap();
+        fs::write(&huge_side, bmp_header(22_000, 1)).unwrap();
         let err = decode(&huge_side, 4096).unwrap_err();
         assert!(
-            err.contains("too large") || err.contains("exceed") || err.contains("limit"),
-            "unexpected error for 22000x22000: {err}"
+            err.contains("exceed maximum") && err.contains(&MAX_DECODE_DIMENSION.to_string()),
+            "expected MAX_DECODE_DIMENSION rejection for 22000x1, got: {err}"
         );
 
-        // Within MAX_DECODE_DIMENSION, but exceeds MAX_DECODE_PIXELS (32 MP).
+        // Within MAX_DECODE_DIMENSION and below image's default 512 MiB
+        // max_alloc (100 MP × 3 Bpp = 300 MiB), but exceeds MAX_DECODE_PIXELS (32 MP).
         let huge_pixels = dir.path().join("huge_pixels.bmp");
         fs::write(&huge_pixels, bmp_header(10_000, 10_000)).unwrap();
         let err = decode(&huge_pixels, 4096).unwrap_err();
         assert!(
-            err.contains("too large"),
-            "unexpected error for 10000x10000: {err}"
+            err.contains("pixel count"),
+            "expected MAX_DECODE_PIXELS rejection for 10000x10000, got: {err}"
         );
     }
 }
