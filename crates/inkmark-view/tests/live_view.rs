@@ -281,6 +281,30 @@ fn image_paragraphs_show_the_loaded_image() {
         h.view.content_height() > height + 10.0,
         "revealed source adds a row"
     );
+
+    // CRO-220: ArrowDown must cross an image taller than 128 pt (here 300 pt)
+    // to the blank line below it, then onto "Outro", rather than staying
+    // trapped above the image.
+    let outro = h.doc.slice(0..h.doc.len()).find("Outro").unwrap();
+    let down = || Event::Key {
+        key: Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![down()]);
+    let after_image = h.view.selection().head;
+    assert!(
+        after_image > at + "![tall](tall.png)".len(),
+        "ArrowDown trapped above 300 pt image: head={after_image}, image_start={at}"
+    );
+    h.frame(vec![down()]);
+    let head = h.view.selection().head;
+    assert!(
+        head >= outro,
+        "second ArrowDown should reach Outro: head={head}, outro={outro}"
+    );
 }
 
 #[test]

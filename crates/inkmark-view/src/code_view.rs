@@ -540,9 +540,10 @@ impl CodeView {
         // A selection set from outside is already in current offsets.
         let map_selection = map_selection && !std::mem::take(&mut self.selection_current);
         let synced = self.lines.sync(doc, |chars| text.estimate_height(chars));
+        let mut folds_dropped = false;
         if let Synced::Changed(changes) = &synced {
-            self.folds.rebase(changes);
-            self.folds.align_lines(doc);
+            folds_dropped |= self.folds.rebase(changes);
+            folds_dropped |= self.folds.align_lines(doc);
             self.rebase_regions(doc, changes);
             if map_selection {
                 for c in changes {
@@ -552,7 +553,14 @@ impl CodeView {
             }
         }
         self.clamp_selection(doc);
-        if !matches!(synced, Synced::Unchanged) {
+        if folds_dropped {
+            // Restore estimated heights for lines that were previously hidden
+            // at 0.0 before re-applying any remaining folds.
+            self.lines.invalidate();
+            let text = &self.text;
+            self.lines.sync(doc, |chars| text.estimate_height(chars));
+            self.apply_fold_heights(doc);
+        } else if !matches!(synced, Synced::Unchanged) {
             self.apply_fold_heights(doc);
         }
     }
@@ -682,6 +690,12 @@ impl CodeView {
 
     fn after_edit(&mut self, doc: &Document) {
         self.sync(doc, false);
+        // Edits such as Undo/Redo or deleting across a fold edge must never
+        // leave the caret inside a closed fold.
+        if self.reveal_selection(doc) {
+            self.lines.invalidate();
+            self.sync(doc, false);
+        }
         self.preferred_x = None;
         self.reveal_caret = REVEAL_FRAMES;
     }
@@ -1278,13 +1292,35 @@ impl CodeView {
         let y =
             self.lines.heights.anchor_y(self.lines.anchor) + f64::from(pos.y - frame.rect.top());
         let at = self.lines.heights.line_at(y);
-        let height = self.line_height_of(doc, at.line);
-        self.lines.heights.set_measured(at.line, height);
-        let row = (at.offset / self.text.row_height().max(1.0)) as usize;
-        let geometry = self.geometry_of(doc, at.line, |_| around(row, 1));
-        let (d, upstream) = geometry.hit_affine(vec2(pos.x - frame.text_left, at.offset));
+        // `line_at` clamps past the document's bottom to the last line, which
+        // may be folded (height 0.0). Never overwrite a folded line's height
+        // or place the caret inside hidden text; map to the nearest visible
+        // line instead.
+        let (line, offset) = if self.folds.hides_line(doc, at.line) {
+            if let Some(vis) = (0..at.line).rev().find(|&l| !self.folds.hides_line(doc, l)) {
+                let height = self.line_height_of(doc, vis);
+                self.lines.heights.set_measured(vis, height);
+                (vis, height)
+            } else if let Some(vis) =
+                (at.line + 1..doc.line_count()).find(|&l| !self.folds.hides_line(doc, l))
+            {
+                let height = self.line_height_of(doc, vis);
+                self.lines.heights.set_measured(vis, height);
+                (vis, 0.0)
+            } else {
+                self.hit_upstream = false;
+                return doc.len();
+            }
+        } else {
+            let height = self.line_height_of(doc, at.line);
+            self.lines.heights.set_measured(at.line, height);
+            (at.line, at.offset)
+        };
+        let row = (offset / self.text.row_height().max(1.0)) as usize;
+        let geometry = self.geometry_of(doc, line, |_| around(row, 1));
+        let (d, upstream) = geometry.hit_affine(vec2(pos.x - frame.text_left, offset));
         self.hit_upstream = upstream;
-        doc.line_to_byte(at.line) + d
+        doc.line_to_byte(line) + d
     }
 
     fn handle_pointer(&mut self, ui: &Ui, response: &Response, doc: &mut Document, frame: Frame) {
@@ -1836,6 +1872,110 @@ mod tests {
         assert!(
             view.hidden_ranges().is_empty(),
             "reset drops a restore that has not been applied"
+        );
+    }
+
+    fn init_code_view(view: &mut CodeView, doc: &Document) {
+        view.text.begin_frame(
+            TextConfig {
+                monospace: true,
+                font_size: view.font_size,
+                line_height: view.line_height,
+                wrap_width: Some(400.0),
+            },
+            1.0,
+        );
+        view.sync(doc, false);
+        view.apply_fold_heights(doc);
+    }
+
+    #[test]
+    fn delete_at_end_of_folded_heading_keeps_heading_visible_and_undo_clean() {
+        let ctx = egui::Context::default();
+        let mut view = CodeView::new(&ctx, Id::unique("fold-del"));
+        let mut doc = Document::from_text("# One\nbody one\nbody two\n");
+        view.folds.toggle(6..24, None);
+        init_code_view(&mut view, &doc);
+        assert!(view.folds.hides_line(&doc, 1));
+        assert_eq!(view.lines.heights.height(1), 0.0);
+
+        view.selection = Selection::caret(5);
+        view.delete(&mut doc, 5..6, EditKind::Deleting);
+        assert!(!view.folds.hides_line(&doc, 0), "heading must stay visible");
+        assert!(view.folds.ranges().is_empty(), "joined fold must open");
+        assert!(
+            view.lines.heights.height(0) > 0.0 && view.lines.heights.height(1) > 0.0,
+            "unfolded lines must regain non-zero height"
+        );
+
+        view.undo(&mut doc);
+        assert_eq!(
+            doc.slice(0..doc.len()).as_ref(),
+            "# One\nbody one\nbody two\n"
+        );
+        assert!(!view.folds.hides_line(&doc, 0));
+    }
+
+    #[test]
+    fn undo_into_closed_fold_reveals_fold_and_caret() {
+        let ctx = egui::Context::default();
+        let mut view = CodeView::new(&ctx, Id::unique("fold-undo"));
+        let mut doc = Document::from_text("# One\nbody one\n");
+        init_code_view(&mut view, &doc);
+
+        // Edit inside the body, then close the fold and move caret to line 0.
+        view.selection = Selection::caret(10);
+        view.insert(&mut doc, "!", EditKind::Typing);
+        assert_eq!(doc.slice(0..doc.len()).as_ref(), "# One\nbody! one\n");
+        view.folds.toggle(6..doc.len(), None);
+        view.apply_fold_heights(&doc);
+        view.selection = Selection::caret(0);
+        assert!(view.folds.hides_line(&doc, 1));
+        assert_eq!(view.lines.heights.height(1), 0.0);
+
+        // Undo moves the caret back into line 1 and must open the fold.
+        view.undo(&mut doc);
+        let caret_line = doc.byte_to_line(view.selection.head);
+        assert_eq!(caret_line, 1);
+        assert!(!view.folds.hides_line(&doc, caret_line));
+        assert!(view.folds.ranges().is_empty());
+        assert!(view.lines.heights.height(1) > 0.0);
+    }
+
+    #[test]
+    fn clicking_below_folded_final_section_does_not_corrupt_height_cache() {
+        let ctx = egui::Context::default();
+        let mut view = CodeView::new(&ctx, Id::unique("fold-below"));
+        // Final line is folded (no trailing empty line past the fold).
+        let doc = Document::from_text("# End\nhidden 1\nhidden 2");
+        view.folds.toggle(6..doc.len(), None);
+        init_code_view(&mut view, &doc);
+        assert_eq!(view.lines.heights.height(1), 0.0);
+        assert_eq!(view.lines.heights.height(2), 0.0);
+
+        let frame = Frame {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 400.0)),
+            text_left: 16.0,
+            text_right: 480.0,
+            bar_left: 486.0,
+            minimap: None,
+        };
+        // Click well below the visible heading (into empty space past EOF).
+        let at = view.offset_at(&doc, frame, pos2(100.0, 250.0));
+        assert_eq!(
+            doc.byte_to_line(at),
+            0,
+            "click below folded final section must land on visible heading, got byte {at}"
+        );
+        assert_eq!(
+            view.lines.heights.height(1),
+            0.0,
+            "folded line 1 height must remain 0.0"
+        );
+        assert_eq!(
+            view.lines.heights.height(2),
+            0.0,
+            "folded line 2 height must remain 0.0"
         );
     }
 }

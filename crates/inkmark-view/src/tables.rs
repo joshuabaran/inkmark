@@ -509,6 +509,12 @@ fn cell_offset(doc: &Document, table: &Table, (row, col): Cell, offset: usize) -
 /// The container markup before a table line: `> `, indentation, and on
 /// the table's first line a list marker (`- `, `1. `, `- [x] `) for a table
 /// that starts a list item.
+/// Leading blockquote/indentation prefix copied onto continuation rows of a
+/// nested table (excludes list markers that belong only to the first line).
+pub(crate) fn continuation_prefix(line: &str) -> &str {
+    &line[..prefix_len(line, false)]
+}
+
 fn prefix_len(line: &str, first: bool) -> usize {
     let bytes = line.as_bytes();
     let spaces = |mut i: usize| {

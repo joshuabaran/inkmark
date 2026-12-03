@@ -104,28 +104,40 @@ impl Folds {
     }
 
     /// Moves the ranges through edits, oldest first. A range an edit
-    /// removes is dropped.
-    pub(crate) fn rebase(&mut self, changes: &[Change]) {
+    /// removes — or whose leading line break is deleted (joining the visible
+    /// heading line above into the folded body) — is dropped. Returns whether
+    /// any fold was dropped.
+    pub(crate) fn rebase(&mut self, changes: &[Change]) -> bool {
+        let before = self.bodies.len();
         for change in changes {
-            for range in &mut self.bodies {
+            self.bodies.retain_mut(|range| {
+                // Deleting across `range.start` removes the line break
+                // separating the heading from its folded body; aligning that
+                // start backward would hide the heading line itself.
+                if change.start < range.start && range.start <= change.old_end {
+                    return false;
+                }
                 let start = change.map(range.start, Bias::Right);
                 let end = change.map(range.end, Bias::Left).max(start);
                 *range = start..end;
-            }
+                range.start < range.end
+            });
         }
-        self.bodies.retain(|range| !range.is_empty());
+        self.bodies.len() != before
     }
 
     /// Pulls each range onto whole lines. A start that landed mid-line
     /// moves back to that line, so the line stays hidden. An end that
     /// landed mid-line moves back to that line's start, so the partial
     /// line stays visible. A newline inserted at a boundary is already on
-    /// the next line and stays outside.
-    pub(crate) fn align_lines(&mut self, doc: &Document) {
+    /// the next line and stays outside. Returns whether any fold was dropped.
+    pub(crate) fn align_lines(&mut self, doc: &Document) -> bool {
+        let before = self.bodies.len();
         for range in &mut self.bodies {
             *range = line_aligned(doc, range.start, range.end);
         }
-        self.bodies.retain(|range| !range.is_empty());
+        self.bodies.retain(|range| range.start < range.end);
+        self.bodies.len() != before
     }
 }
 
@@ -250,5 +262,25 @@ mod tests {
         folds.toggle(4..30, Some(16));
         assert_eq!(folds.ranges().len(), 1);
         assert_eq!(folds.ranges()[0], 16..30);
+    }
+
+    #[test]
+    fn deleting_newline_before_fold_drops_fold_instead_of_hiding_heading() {
+        let mut doc = Document::from_text("# One\nbody one\nbody two\n");
+        let mut folds = Folds::default();
+        folds.toggle(6..24, None);
+        // Deleting the newline at byte 5..6 joins `# One` with `body one`.
+        doc.apply(
+            vec![inkmark_buffer::Edit::delete(5..6)],
+            Selection::caret(5),
+            Selection::caret(5),
+            EditKind::Deleting,
+        )
+        .unwrap();
+        let changes: Vec<_> = doc.log().changes_since(0).unwrap().copied().collect();
+        assert!(folds.rebase(&changes));
+        folds.align_lines(&doc);
+        assert!(folds.ranges().is_empty(), "{:?}", folds.ranges());
+        assert!(!folds.hides_line(&doc, 0));
     }
 }
