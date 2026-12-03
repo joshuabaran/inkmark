@@ -1,6 +1,7 @@
 //! cosmic-text layout, swash glyph atlas, Mesh building, HeightCache.
 
 mod atlas;
+mod fallback;
 mod geometry;
 mod heights;
 mod packer;
