@@ -51,6 +51,10 @@ pub struct Tree {
     free: Vec<usize>,
     rows: Vec<Row>,
     rows_dirty: bool,
+    /// Monotonic revision bumped on every structural change (listings applied,
+    /// expand/collapse, invalidate, root change). Starts at 1 so callers can
+    /// use 0 as "never synced".
+    revision: u64,
     /// Open file whose parents should expand as listings arrive.
     reveal: Option<PathBuf>,
 }
@@ -84,6 +88,7 @@ impl Tree {
             free: Vec::new(),
             rows: Vec::new(),
             rows_dirty: true,
+            revision: 1,
             reveal: None,
         }
     }
@@ -133,7 +138,15 @@ impl Tree {
     }
 
     pub fn set_root(&mut self, root: PathBuf) {
+        let next = self.revision.wrapping_add(1).max(1);
         *self = Self::new(root);
+        self.revision = next;
+    }
+
+    /// Monotonic revision bumped whenever the tree's rows, pending directories,
+    /// or expanded directory set may have changed.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Parent of the root, if it has one. `/` does not.
@@ -145,6 +158,12 @@ impl Tree {
         if self.rows_dirty {
             self.rebuild_rows();
         }
+        &self.rows
+    }
+
+    /// Previously built rows. Call [`rows`](Self::rows) first if the tree may
+    /// have changed since the last build.
+    pub fn cached_rows(&self) -> &[Row] {
         &self.rows
     }
 
@@ -221,7 +240,7 @@ impl Tree {
         }
         self.nodes[index].loaded = false;
         self.nodes[index].generation += 1;
-        self.rows_dirty = true;
+        self.mark_dirty();
         self.nudge_reveal();
     }
 
@@ -245,7 +264,7 @@ impl Tree {
         // A collapsed folder is not watched, so a cached listing may be stale.
         let reload = expanded && !node.expanded && node.loaded;
         self.nodes[index].expanded = expanded;
-        self.rows_dirty = true;
+        self.mark_dirty();
         if expanded {
             self.nudge_reveal();
         }
@@ -289,7 +308,7 @@ impl Tree {
         self.reveal = Some(file.to_path_buf());
         self.nodes[0].expanded = true;
         self.nudge_reveal();
-        self.rows_dirty = true;
+        self.mark_dirty();
     }
 
     pub fn reveal_target(&self) -> Option<&Path> {
@@ -383,7 +402,7 @@ impl Tree {
             }
         }
         self.nodes[index].loaded = true;
-        self.rows_dirty = true;
+        self.mark_dirty();
         self.nudge_reveal();
     }
 
@@ -543,9 +562,14 @@ impl Tree {
                 return;
             }
             self.nodes[child].expanded = true;
-            self.rows_dirty = true;
+            self.mark_dirty();
             index = child;
         }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.rows_dirty = true;
+        self.revision = self.revision.wrapping_add(1).max(1);
     }
 
     fn rebuild_rows(&mut self) {

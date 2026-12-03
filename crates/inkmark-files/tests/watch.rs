@@ -191,3 +191,58 @@ fn new_folder_keeps_the_name_and_refuses_an_existing_one() {
             .is_symlink()
     );
 }
+
+#[test]
+fn content_reads_and_writes_do_not_call_wake() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.md");
+    fs::write(&file, "hello\n").unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let mut watch = Watch::new(move || {
+        wakes_cb.fetch_add(1, Ordering::Relaxed);
+    })
+    .unwrap();
+    watch.sync(&[dir.path().to_path_buf()]);
+
+    // Reading, overwriting contents, and changing permissions must neither
+    // wake the UI nor report a directory change.
+    let _ = fs::read_to_string(&file).unwrap();
+    fs::write(&file, "updated\n").unwrap();
+    let mut perms = fs::metadata(&file).unwrap().permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&file, perms).unwrap();
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(250) {
+        assert!(watch.changed().is_empty());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Creating a new file wakes the callback and reports the directory.
+    fs::write(dir.path().join("b.md"), "b\n").unwrap();
+    wait_until(|| {
+        wakes.load(Ordering::Relaxed) > 0 && watch.changed().iter().any(|p| p == dir.path())
+    });
+}
+
+#[test]
+fn sync_retries_a_directory_whose_initial_watch_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let late = dir.path().join("later");
+    let mut watch = Watch::new(|| {}).unwrap();
+
+    // `late` does not exist yet so watcher.watch fails; it must not be cached.
+    watch.sync(std::slice::from_ref(&late));
+
+    // Once `late` exists, a subsequent sync must attach the watch.
+    fs::create_dir(&late).unwrap();
+    watch.sync(std::slice::from_ref(&late));
+
+    fs::write(late.join("note.md"), "hi\n").unwrap();
+    wait_until(|| watch.changed().iter().any(|p| p == &late));
+}

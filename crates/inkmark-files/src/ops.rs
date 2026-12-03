@@ -2,9 +2,10 @@
 //! of these overwrite anything: an existing name is refused, atomically.
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::fs::{AtFlags, CWD, RenameFlags, linkat, renameat_with};
 use rustix::io::Errno;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -104,15 +105,74 @@ fn valid_name(name: &str) -> Result<&str, OpError> {
     Ok(name)
 }
 
+fn is_into_itself(from: &Path, to: &Path) -> bool {
+    let Ok(from_canon) = from.canonicalize() else {
+        return false;
+    };
+    let Some(parent) = to.parent() else {
+        return false;
+    };
+    parent
+        .canonicalize()
+        .is_ok_and(|into| into.starts_with(&from_canon))
+}
+
 fn rename_no_replace(from: &Path, to: &Path) -> Result<(), OpError> {
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(()),
         Err(Errno::EXIST) => Err(OpError::Exists(to.to_path_buf())),
         Err(Errno::XDEV) => Err(OpError::OtherFilesystem),
         Err(Errno::NOENT) => Err(OpError::NotFound),
-        // Filesystems without RENAME_NOREPLACE (some network ones): check,
-        // then rename. Not atomic, but still never overwrites knowingly.
-        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+        // `EINVAL` can mean either unsupported `RENAME_NOREPLACE` or a real
+        // invalid rename (such as moving a directory into itself). Check for
+        // self-nesting before falling back so real `EINVAL` is not masked.
+        Err(Errno::INVAL) => {
+            if std::fs::symlink_metadata(from).is_ok_and(|m| m.is_dir()) && is_into_itself(from, to)
+            {
+                return Err(OpError::IntoItself);
+            }
+            rename_no_replace_fallback(from, to)
+        }
+        Err(Errno::NOSYS | Errno::OPNOTSUPP) => rename_no_replace_fallback(from, to),
+        Err(errno) => Err(OpError::Io(io::Error::from(errno).to_string())),
+    }
+}
+
+fn rename_no_replace_fallback(from: &Path, to: &Path) -> Result<(), OpError> {
+    let meta = std::fs::symlink_metadata(from).map_err(io_error)?;
+    if meta.is_dir() {
+        if is_into_itself(from, to) {
+            return Err(OpError::IntoItself);
+        }
+        if std::fs::symlink_metadata(to).is_ok() {
+            return Err(OpError::Exists(to.to_path_buf()));
+        }
+        return std::fs::rename(from, to).map_err(io_error);
+    }
+    // Non-directory (file or symlink): atomic `linkat` + `unlink` avoids the
+    // TOCTOU overwrite race on mounts without `RENAME_NOREPLACE`.
+    match linkat(CWD, from, CWD, to, AtFlags::empty()) {
+        Ok(()) => match std::fs::remove_file(from) {
+            Ok(()) => Ok(()),
+            // If another process already removed `from`, `to` holds the only
+            // remaining copy—treat the move as complete instead of deleting it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                // Only roll back `to` if it is still the exact inode we linked.
+                if std::fs::symlink_metadata(to)
+                    .is_ok_and(|m| m.dev() == meta.dev() && m.ino() == meta.ino())
+                {
+                    let _ = std::fs::remove_file(to);
+                }
+                Err(io_error(error))
+            }
+        },
+        Err(Errno::EXIST) => Err(OpError::Exists(to.to_path_buf())),
+        Err(Errno::XDEV) => Err(OpError::OtherFilesystem),
+        Err(Errno::NOENT) => Err(OpError::NotFound),
+        // Mounts without hard-link support (e.g. FUSE/SMB/virtual mounts):
+        // fall back as a last resort.
+        Err(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS) => {
             if std::fs::symlink_metadata(to).is_ok() {
                 return Err(OpError::Exists(to.to_path_buf()));
             }
@@ -126,5 +186,73 @@ fn io_error(error: io::Error) -> OpError {
     match error.kind() {
         io::ErrorKind::NotFound => OpError::NotFound,
         _ => OpError::Io(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn fallback_moves_files_and_symlinks_atomically_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("b.md");
+        let c = dir.path().join("c.md");
+        fs::write(&a, "alpha").unwrap();
+        fs::write(&b, "beta").unwrap();
+
+        // Refuses existing destination without overwriting it.
+        assert_eq!(
+            rename_no_replace_fallback(&a, &b),
+            Err(OpError::Exists(b.clone()))
+        );
+        assert_eq!(fs::read_to_string(&a).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "beta");
+
+        // Moves file via hard_link + unlink when destination is free.
+        rename_no_replace_fallback(&a, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&c).unwrap(), "alpha");
+
+        // Moves a dangling symlink without following it, and refuses existing target.
+        let link = dir.path().join("dangling.md");
+        let moved_link = dir.path().join("moved.md");
+        symlink(dir.path().join("missing.md"), &link).unwrap();
+        assert_eq!(
+            rename_no_replace_fallback(&link, &b),
+            Err(OpError::Exists(b.clone()))
+        );
+        rename_no_replace_fallback(&link, &moved_link).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(
+            fs::symlink_metadata(&moved_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn rename_no_replace_reports_into_itself_without_masking_einval() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes");
+        let child = notes.join("child");
+        fs::create_dir_all(&child).unwrap();
+        // `renameat2(notes, notes/new_child, NOREPLACE)` returns kernel EINVAL;
+        // it must surface IntoItself rather than falling through to raw rename.
+        assert_eq!(
+            rename_no_replace(&notes, &notes.join("new_child")),
+            Err(OpError::IntoItself)
+        );
+        // On mounts without RENAME_NOREPLACE, the fallback also surfaces
+        // IntoItself even when the destination already exists.
+        assert_eq!(
+            rename_no_replace_fallback(&notes, &child),
+            Err(OpError::IntoItself)
+        );
     }
 }

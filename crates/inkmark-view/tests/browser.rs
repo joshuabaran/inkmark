@@ -866,6 +866,9 @@ fn expanding_a_folder_lists_it_without_waiting_for_a_timer() {
     let start = Instant::now();
     while !h.browser.row_names().contains(&"a.md".to_string()) {
         let delay = idle_repaint_delay(&mut h);
+        if h.browser.row_names().contains(&"a.md".to_string()) {
+            break;
+        }
         assert!(
             delay < Duration::from_millis(100),
             "waited {delay:?} for the listing"

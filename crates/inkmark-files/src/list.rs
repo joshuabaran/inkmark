@@ -110,29 +110,53 @@ fn classify(ent: &DirEntry, show_all: bool) -> Option<Entry> {
     if name == "." || name == ".." {
         return None;
     }
-    let path = ent.path();
     let dotted = name.starts_with('.');
-    match fs::metadata(&path) {
-        Ok(meta) if meta.is_dir() => {
-            if dotted && !show_all {
-                return None;
-            }
-            Some(Entry {
+    if dotted && !show_all {
+        return None;
+    }
+    // Use `d_type` from `read_dir` first so regular files and directories
+    // avoid per-entry `stat` syscalls. Only symlinks (or unknown types) fall
+    // through to `fs::metadata` / `fs::symlink_metadata`.
+    if let Ok(ft) = ent.file_type() {
+        if ft.is_dir() {
+            return Some(Entry {
                 name,
-                path,
+                path: ent.path(),
                 kind: Kind::Dir {
                     unreadable: false,
                     looped: false,
                 },
-            })
+            });
         }
+        if ft.is_file() {
+            let openable = is_markdown_name(&name);
+            if !show_all && !openable {
+                return None;
+            }
+            return Some(Entry {
+                name,
+                path: ent.path(),
+                kind: Kind::File { openable },
+            });
+        }
+        if !ft.is_symlink() {
+            return other_entry(name, ent.path(), show_all);
+        }
+    }
+    let path = ent.path();
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_dir() => Some(Entry {
+            name,
+            path,
+            kind: Kind::Dir {
+                unreadable: false,
+                looped: false,
+            },
+        }),
         Ok(meta) if meta.is_file() => file_entry(name, path, dotted, show_all),
         Ok(_) => other_entry(name, path, show_all),
         Err(error) => match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() && is_symlink_loop(&error) => {
-                if dotted && !show_all {
-                    return None;
-                }
                 // A cycle can't be listed; show it so expanding doesn't spin.
                 Some(Entry {
                     name,
@@ -148,19 +172,14 @@ fn classify(ent: &DirEntry, show_all: bool) -> Option<Entry> {
                 // decides, the same as a file.
                 file_entry(name, path, dotted, show_all)
             }
-            Ok(meta) if meta.is_dir() => {
-                if dotted && !show_all {
-                    return None;
-                }
-                Some(Entry {
-                    name,
-                    path,
-                    kind: Kind::Dir {
-                        unreadable: true,
-                        looped: false,
-                    },
-                })
-            }
+            Ok(meta) if meta.is_dir() => Some(Entry {
+                name,
+                path,
+                kind: Kind::Dir {
+                    unreadable: true,
+                    looped: false,
+                },
+            }),
             Ok(_) => file_entry(name, path, dotted, show_all),
             Err(_) => None,
         },
