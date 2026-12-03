@@ -517,12 +517,7 @@ fn clamp_selection(selection: Selection, doc: &Document) -> Selection {
 }
 
 fn clamp_offset(doc: &Document, offset: usize) -> usize {
-    let at = offset.min(doc.len());
-    if doc.is_char_boundary(at) {
-        at
-    } else {
-        doc.prev_char_boundary(at)
-    }
+    doc.floor_char_boundary(offset)
 }
 
 /// The caret and the scroll of the pane that has the keyboard.
@@ -1435,7 +1430,10 @@ impl App {
         }
         if self.tab().doc.path().is_none() {
             let id = self.tab().id;
-            self.spawn_dialog(DialogKind::SaveAs(id));
+            if !self.spawn_dialog(DialogKind::SaveAs(id)) {
+                self.after_save = None;
+                self.show_hint("Close the open file dialog first");
+            }
             return;
         }
         // Never overwrite someone else's changes without asking.
@@ -1534,15 +1532,16 @@ impl App {
     }
 
     /// Runs a portal dialog on a thread so the UI keeps drawing. Open, Save
-    /// As and Open Folder share one channel; a second dialog waits.
-    fn spawn_dialog(&mut self, kind: DialogKind) {
+    /// As and Open Folder share one channel; a second dialog waits. Returns
+    /// `false` if another dialog is already open.
+    fn spawn_dialog(&mut self, kind: DialogKind) -> bool {
         if self.dialog.is_some() {
-            return;
+            return false;
         }
         #[cfg(test)]
         if let Some(hook) = &self.dialog_hook {
             let _ = hook.send(kind.clone());
-            return;
+            return true;
         }
         let (tx, rx) = mpsc::channel();
         let dir = self.tabs.get(self.active).and_then(|tab| {
@@ -1579,6 +1578,7 @@ impl App {
             let _ = tx.send(result);
         });
         self.dialog = Some(rx);
+        true
     }
 
     fn poll_dialog(&mut self, ctx: &egui::Context) {
@@ -2031,13 +2031,17 @@ impl App {
             Action::FocusLive => self.focus_pane(ctx, Pane::Live),
             Action::Back => self.go_back(),
             Action::Forward => self.go_forward(),
-            Action::OpenFolder => self.spawn_dialog(DialogKind::Folder),
+            Action::OpenFolder => {
+                self.spawn_dialog(DialogKind::Folder);
+            }
             Action::SaveAs => {
                 let id = self.tab().id;
                 self.spawn_dialog(DialogKind::SaveAs(id));
             }
             Action::Save => self.save(),
-            Action::OpenFile => self.spawn_dialog(DialogKind::Open),
+            Action::OpenFile => {
+                self.spawn_dialog(DialogKind::Open);
+            }
             Action::CloseTab => self.close_tab(self.active),
             Action::ReopenTab => self.reopen_closed(),
             Action::TabNext => self.cycle_mru(true),
@@ -10745,9 +10749,9 @@ mod tests {
 
         let mut run = Run::new(dir.path(), Some(path.clone()));
         run.settle();
-        // Byte 2 sits in the middle of 'é' (1..3).
+        // Byte 2 sits in the middle of 'é' (1..3); clamping must land at byte 1
+        // (start of 'é'), not byte 0 (previous character).
         assert!(!run.app.tab().doc.is_char_boundary(2));
-        let clamped = clamp_offset(&run.app.tab().doc, 2);
 
         // Direct travel in the active tab must clamp to a valid char boundary.
         run.app.travel(Travel::Back(Place {
@@ -10756,7 +10760,7 @@ mod tests {
         }));
         let head = run.app.selection().head;
         assert!(run.app.tab().doc.is_char_boundary(head));
-        assert_eq!(head, clamped);
+        assert_eq!(head, 1);
         run.frame(vec![]);
 
         // Pending Jump::Offset after settling must also clamp to a valid char boundary.
@@ -10769,7 +10773,7 @@ mod tests {
         run.app.apply_pending_jump();
         let head = run.app.selection().head;
         assert!(run.app.tab().doc.is_char_boundary(head));
-        assert_eq!(head, clamped);
+        assert_eq!(head, 1);
         run.frame(vec![]);
     }
 
@@ -10815,5 +10819,16 @@ mod tests {
         assert!(app.dialog.is_none());
         assert!(app.after_save.is_none());
         assert!(app.error.is_some());
+
+        // Attempting Save on an untitled tab while another dialog is open must
+        // clear after_save and surface a hint rather than leaving close armed.
+        let (_tx3, rx3) = mpsc::channel::<DialogResult>();
+        app.dialog = Some(rx3);
+        app.after_save = Some(AfterSave::Window);
+        app.hint = None;
+        app.save();
+        assert!(app.after_save.is_none());
+        assert!(app.hint.is_some());
+        assert!(kinds.try_recv().is_err());
     }
 }
