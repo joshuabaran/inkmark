@@ -1318,8 +1318,10 @@ mod tests {
                     .flat_map(|l| l.glyphs.iter())
                     .find(|g| g.start == at)
                     .expect("wide glyph present");
+                // Allow up to 2 px for integer-pixel hinting in both the probe
+                // and final layout, while still catching a clobbered 100% scale.
                 assert!(
-                    (g.w - target_w).abs() < 1.0,
+                    (g.w - target_w).abs() <= 2.0 && g.w > 2.0 * cell * 1.2,
                     "expected laid-out advance ≈ {target_w}, got {}",
                     g.w
                 );
