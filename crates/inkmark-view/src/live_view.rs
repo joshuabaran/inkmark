@@ -623,6 +623,9 @@ impl LiveView {
         if state.output().map.len() != doc.len() {
             return response;
         }
+        if let Some(images) = &self.images {
+            images.begin_frame();
+        }
         // A new wrap, font or zoom drops every height, and the anchor's
         // offset into its block would then be read against the block's new
         // estimate. Take the view as a source line and fraction while the
