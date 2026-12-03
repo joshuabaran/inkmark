@@ -17,7 +17,9 @@ inkmark-view = { path = "crates/inkmark-view" }
 inkmark-minimap = { path = "crates/inkmark-minimap" }
 inkmark-bench = { path = "crates/inkmark-bench" }
 
-cosmic-text = { version = "0.19.0", features = ["shape-run-cache"] }
+# Pinned: `inkmark-text` pre-seeds `ShapeRunCache` entries matching
+# cosmic-text 0.19.0's `shape_run_cached` key layout (verified by unit tests).
+cosmic-text = { version = "=0.19.0", features = ["shape-run-cache"] }
 eframe = "0.37.0"
 egui = "0.37.0"
 # Live-view images; formats limited to keep the build lean (no SVG).
@@ -45,6 +47,7 @@ ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
 # Searches a rope without copying it into one string. The `ropey` feature
 # is the cursor over ropey's chunks.
 regex-cursor = { version = "0.1.5", features = ["ropey"] }
+unicode-bidi = "0.3.18"
 unicode-script = "0.5.9"
 unicode-segmentation = "1.13.3"
 # Micro benches (`cargo bench`). No plots or rayon: scripts/bench.sh reads

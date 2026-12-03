@@ -2026,6 +2026,7 @@ dependencies = [
  "eframe",
  "egui",
  "inkmark-bench",
+ "unicode-bidi",
  "unicode-script",
  "unicode-segmentation",
  "unicode-width",

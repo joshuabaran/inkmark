@@ -13,7 +13,9 @@ use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, pos2, vec2};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::atlas::{AtlasStats, GlyphAtlas};
-use crate::fallback::{FallbackMatch, FallbackResolver, MISSING_FAMILY_A, MISSING_FAMILY_B};
+use crate::fallback::{
+    FallbackMatch, FallbackResolver, MISSING_FAMILY_A, MISSING_FAMILY_B, is_default_ignorable,
+};
 use crate::geometry::{ClusterSpan, LineGeometry, Row};
 
 const TAB_WIDTH: u16 = 4;
@@ -24,6 +26,10 @@ const LINE_CACHE_CAPACITY: usize = 4096;
 const WIDE_SCALE_MIN: f32 = 0.1;
 const WIDE_SCALE_MAX: f32 = 4.0;
 const WIDE_SCALE_CACHE_LIMIT: usize = 8192;
+/// Distinct `Attrs::metadata` value applied to RTL bidi runs so cosmic-text's
+/// direction-less `ShapeRunKey` never reuses RTL shaping in LTR runs (or vice
+/// versa), even within a mixed-direction line.
+const RTL_METADATA: usize = 1;
 
 /// Layout settings for a pane. Sizes are in points; changing any of them
 /// invalidates every cached layout.
@@ -239,6 +245,11 @@ impl Fonts {
             self.shapes_since_trim = 0;
         }
     }
+
+    fn trim_run_cache(&mut self) {
+        self.font_system.shape_run_cache.trim(1);
+        self.shapes_since_trim = 0;
+    }
 }
 
 /// Lays out lines with cosmic-text and paints them through the glyph atlas.
@@ -384,6 +395,7 @@ impl TextRenderer {
             return BufferLine::new(line.text, LineEnding::None, attrs, Shaping::Advanced);
         }
 
+        let rtl_bytes = has_rtl_bidi(line.text).then(|| compute_rtl_bytes(line.text));
         let config = self.config();
         let ppp = self.pixels_per_point;
         let mut fonts = self.fonts.borrow_mut();
@@ -398,30 +410,70 @@ impl TextRenderer {
             style: FontStyle,
             family: Option<Arc<str>>,
             scale_bits: Option<u32>,
+            rtl: bool,
         }
 
-        let flush = |attrs: &mut AttrsList, pending: &mut Option<(Range<usize>, PendingKey)>| {
+        #[derive(PartialEq, Eq)]
+        struct PendingMissingRtlKey {
+            style: FontStyle,
+            mono: bool,
+            scale_bits: Option<u32>,
+        }
+
+        let build_span_attrs =
+            |style: FontStyle, scale_bits: Option<u32>, rtl: bool| -> Attrs<'static> {
+                let mut span_attrs = self.attrs(style);
+                if let Some(bits) = scale_bits {
+                    let scale = f32::from_bits(bits);
+                    let style_scale = f32::from(style.scale) / 100.0;
+                    span_attrs = span_attrs.metrics(Metrics::new(
+                        config.font_size * style_scale * ppp * scale,
+                        (config.line_height * style_scale * ppp).round(),
+                    ));
+                }
+                if rtl {
+                    span_attrs = span_attrs.metadata(RTL_METADATA);
+                }
+                span_attrs
+            };
+
+        let flush_pending =
+            |attrs: &mut AttrsList, pending: &mut Option<(Range<usize>, PendingKey)>| {
+                let Some((range, key)) = pending.take() else {
+                    return;
+                };
+                let mut span_attrs = build_span_attrs(key.style, key.scale_bits, key.rtl);
+                if let Some(fam) = &key.family {
+                    span_attrs = span_attrs.family(Family::Name(fam));
+                }
+                attrs.add_span(range, &span_attrs);
+            };
+
+        let flush_missing_rtl = |attrs: &mut AttrsList,
+                                 pending: &mut Option<(Range<usize>, PendingMissingRtlKey)>,
+                                 font_system: &mut FontSystem,
+                                 fallback: &mut FallbackResolver| {
             let Some((range, key)) = pending.take() else {
                 return;
             };
-            let mut span_attrs = self.attrs(key.style);
-            if let Some(bits) = key.scale_bits {
-                let scale = f32::from_bits(bits);
-                let style_scale = f32::from(key.style.scale) / 100.0;
-                span_attrs = span_attrs.metrics(Metrics::new(
-                    config.font_size * style_scale * ppp * scale,
-                    (config.line_height * style_scale * ppp).round(),
-                ));
-            }
-            if let Some(fam) = &key.family {
-                span_attrs = span_attrs.family(Family::Name(fam));
-            }
+            let span_attrs = build_span_attrs(key.style, key.scale_bits, true)
+                .family(Family::Name(MISSING_FAMILY_A));
+            fallback.seed_missing_run(
+                font_system,
+                key.mono,
+                &line.text[range.clone()],
+                true,
+                &default_attrs,
+                &span_attrs,
+            );
             attrs.add_span(range, &span_attrs);
         };
 
         let mut wide_idx = 0usize;
         let mut missing_toggle = false;
+        let mut prev_family: Option<Arc<str>> = None;
         let mut pending: Option<(Range<usize>, PendingKey)> = None;
+        let mut pending_missing_rtl: Option<(Range<usize>, PendingMissingRtlKey)> = None;
 
         for (at, egc) in line.text.grapheme_indices(true) {
             let end = at + egc.len();
@@ -432,62 +484,126 @@ impl TextRenderer {
                 .get(wide_idx)
                 .filter(|&&(w_at, _)| w_at == at)
                 .map(|&(_, s)| s);
+            let rtl = rtl_bytes
+                .as_ref()
+                .is_some_and(|flags| flags.get(at).copied().unwrap_or(false));
 
-            if egc.is_ascii() && wide_scale.is_none() {
-                flush(&mut attrs, &mut pending);
+            if egc.is_ascii() && wide_scale.is_none() && !rtl {
+                flush_pending(&mut attrs, &mut pending);
+                flush_missing_rtl(&mut attrs, &mut pending_missing_rtl, font_system, fallback);
+                if !egc.chars().all(char::is_whitespace) {
+                    prev_family = None;
+                }
                 continue;
             }
 
             let style = style_at(line.runs, at);
             let mono = self.is_mono_style(style);
-            let fb = fallback.resolve_grapheme(font_system, mono, egc);
+            let fb = if egc.is_ascii() {
+                FallbackMatch::Primary
+            } else {
+                fallback.resolve_grapheme_with_prev(font_system, mono, egc, prev_family.as_ref())
+            };
 
             match fb {
-                FallbackMatch::Primary if wide_scale.is_none() => {
-                    flush(&mut attrs, &mut pending);
+                FallbackMatch::Primary if wide_scale.is_none() && !rtl => {
+                    flush_pending(&mut attrs, &mut pending);
+                    flush_missing_rtl(&mut attrs, &mut pending_missing_rtl, font_system, fallback);
+                    if let Some(first) = egc.chars().next()
+                        && !first.is_whitespace()
+                        && !is_default_ignorable(first)
+                    {
+                        prev_family = None;
+                    }
                 }
                 FallbackMatch::Primary | FallbackMatch::Family(_) => {
+                    flush_missing_rtl(&mut attrs, &mut pending_missing_rtl, font_system, fallback);
                     let family = match fb {
-                        FallbackMatch::Family(fam) => Some(fam),
-                        _ => None,
+                        FallbackMatch::Family(fam) => {
+                            prev_family = Some(Arc::clone(&fam));
+                            Some(fam)
+                        }
+                        _ => {
+                            if let Some(first) = egc.chars().next()
+                                && !first.is_whitespace()
+                                && !is_default_ignorable(first)
+                            {
+                                prev_family = None;
+                            }
+                            None
+                        }
                     };
                     let key = PendingKey {
                         style,
                         family,
                         scale_bits: wide_scale.map(f32::to_bits),
+                        rtl,
                     };
                     match &mut pending {
                         Some((range, prev_key)) if range.end == at && *prev_key == key => {
                             range.end = end;
                         }
                         _ => {
-                            flush(&mut attrs, &mut pending);
+                            flush_pending(&mut attrs, &mut pending);
                             pending = Some((at..end, key));
                         }
                     }
                 }
                 FallbackMatch::Missing => {
-                    flush(&mut attrs, &mut pending);
-                    missing_toggle = !missing_toggle;
-                    let sentinel = if missing_toggle {
-                        MISSING_FAMILY_A
+                    flush_pending(&mut attrs, &mut pending);
+                    prev_family = None;
+                    let is_rtl_word_char =
+                        rtl && egc.chars().next().is_some_and(char::is_alphanumeric);
+                    if is_rtl_word_char {
+                        let key = PendingMissingRtlKey {
+                            style,
+                            mono,
+                            scale_bits: wide_scale.map(f32::to_bits),
+                        };
+                        match &mut pending_missing_rtl {
+                            Some((range, prev_key)) if range.end == at && *prev_key == key => {
+                                range.end = end;
+                            }
+                            _ => {
+                                flush_missing_rtl(
+                                    &mut attrs,
+                                    &mut pending_missing_rtl,
+                                    font_system,
+                                    fallback,
+                                );
+                                pending_missing_rtl = Some((at..end, key));
+                            }
+                        }
                     } else {
-                        MISSING_FAMILY_B
-                    };
-                    let mut span_attrs = self.attrs(style).family(Family::Name(sentinel));
-                    if let Some(scale) = wide_scale {
-                        let style_scale = f32::from(style.scale) / 100.0;
-                        span_attrs = span_attrs.metrics(Metrics::new(
-                            config.font_size * style_scale * ppp * scale,
-                            (config.line_height * style_scale * ppp).round(),
-                        ));
+                        flush_missing_rtl(
+                            &mut attrs,
+                            &mut pending_missing_rtl,
+                            font_system,
+                            fallback,
+                        );
+                        missing_toggle = !missing_toggle;
+                        let sentinel = if missing_toggle {
+                            MISSING_FAMILY_A
+                        } else {
+                            MISSING_FAMILY_B
+                        };
+                        let span_attrs = build_span_attrs(style, wide_scale.map(f32::to_bits), rtl)
+                            .family(Family::Name(sentinel));
+                        fallback.seed_missing_run(
+                            font_system,
+                            mono,
+                            egc,
+                            rtl,
+                            &default_attrs,
+                            &span_attrs,
+                        );
+                        attrs.add_span(at..end, &span_attrs);
                     }
-                    fallback.seed_missing_run(font_system, mono, egc, &default_attrs, &span_attrs);
-                    attrs.add_span(at..end, &span_attrs);
                 }
             }
         }
-        flush(&mut attrs, &mut pending);
+        flush_pending(&mut attrs, &mut pending);
+        flush_missing_rtl(&mut attrs, &mut pending_missing_rtl, font_system, fallback);
 
         BufferLine::new(line.text, LineEnding::None, attrs, Shaping::Advanced)
     }
@@ -504,7 +620,10 @@ impl TextRenderer {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for (at, c) in line.text.char_indices() {
+        for (at, egc) in line.text.grapheme_indices(true) {
+            let Some(c) = egc.chars().next() else {
+                continue;
+            };
             if unicode_width::UnicodeWidthChar::width(c) == Some(2) {
                 let style = style_at(line.runs, at);
                 if let Some(scale) = self.wide_scale_for(c, style) {
@@ -539,20 +658,25 @@ impl TextRenderer {
         };
         let mut probe = self.new_line(probe_line, &[]);
         let ppp = self.pixels_per_point;
-        let laid = layout(
-            &mut probe,
-            &mut self.fonts.borrow_mut().font_system,
-            config,
-            None,
-            ppp,
-            false,
-            None,
-        );
-        let w = laid
-            .iter()
-            .flat_map(|l| l.glyphs.iter())
-            .map(|g| g.w)
-            .fold(0.0f32, f32::max);
+        let w = {
+            let mut fonts = self.fonts.borrow_mut();
+            let laid = layout(
+                &mut probe,
+                &mut fonts.font_system,
+                config,
+                None,
+                ppp,
+                false,
+                None,
+            );
+            let max_w = laid
+                .iter()
+                .flat_map(|l| l.glyphs.iter())
+                .map(|g| g.w)
+                .fold(0.0f32, f32::max);
+            fonts.note_cold_shape();
+            max_w
+        };
         let style_scale = f32::from(style.scale) / 100.0;
         let scale = clamp_wide_scale(cell * style_scale, w);
         if self.wide_scale_cache.len() >= WIDE_SCALE_CACHE_LIMIT {
@@ -621,9 +745,10 @@ impl TextRenderer {
         const SAMPLE: &str = "The quick brown fox jumps over the lazy dog, then naps; 0123456789.";
         let (config, ppp) = (self.config(), self.pixels_per_point);
         let mut line = self.new_line(RichLine::plain(SAMPLE), &[]);
+        let mut fonts = self.fonts.borrow_mut();
         let width = layout(
             &mut line,
-            &mut self.fonts.borrow_mut().font_system,
+            &mut fonts.font_system,
             config,
             None,
             ppp,
@@ -633,6 +758,7 @@ impl TextRenderer {
         .iter()
         .map(|l| l.w)
         .sum::<f32>();
+        fonts.note_cold_shape();
         width / SAMPLE.chars().count() as f32
     }
 
@@ -894,6 +1020,7 @@ impl TextRenderer {
     pub fn release_line_cache(&mut self) {
         self.lines = HashMap::new();
         self.cached_bytes = 0;
+        self.fonts.borrow_mut().trim_run_cache();
     }
 
     /// Estimated bytes held by the shaped-line cache: both copies of the
@@ -916,6 +1043,75 @@ fn clamp_wide_scale(cell: f32, advance: f32) -> Option<f32> {
         return None;
     }
     Some((2.0 * cell / advance).clamp(WIDE_SCALE_MIN, WIDE_SCALE_MAX))
+}
+
+/// Fast check for any strong RTL character or RTL bidi control, avoiding
+/// `BidiInfo` work on LTR-only lines (ASCII, Latin, CJK, emoji).
+fn has_rtl_bidi(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x0590..=0x08FF
+                | 0x200F
+                | 0x202B
+                | 0x202E
+                | 0x2067
+                | 0xFB1D..=0xFDFF
+                | 0xFE70..=0xFEFF
+                | 0x10800..=0x10FFF
+                | 0x1E800..=0x1EFFF
+        )
+    })
+}
+
+/// Per-byte `span_rtl` flags matching `cosmic_text::ShapeLine::build`
+/// (`unicode_bidi::BidiInfo` plus UAX #9 L1 whitespace level adjustment).
+fn compute_rtl_bytes(text: &str) -> Vec<bool> {
+    use unicode_bidi::BidiClass::{B, BN, FSI, LRE, LRI, LRO, PDF, PDI, RLE, RLI, RLO, S, WS};
+
+    let bidi = unicode_bidi::BidiInfo::new(text, None);
+    let mut rtl = vec![false; text.len()];
+    for para_info in &bidi.paragraphs {
+        let mut levels = bidi.levels.clone();
+        let line_classes = &bidi.original_classes[..];
+        let mut reset_from: Option<usize> = Some(0);
+        let mut reset_to: Option<usize> = None;
+        for (i, c) in text.char_indices() {
+            match line_classes[i] {
+                RLE | LRE | RLO | LRO | PDF | BN => {}
+                B | S => {
+                    reset_to = Some(i + c.len_utf8());
+                    if reset_from.is_none() {
+                        reset_from = Some(i);
+                    }
+                }
+                WS | FSI | LRI | RLI | PDI => {
+                    if reset_from.is_none() {
+                        reset_from = Some(i);
+                    }
+                }
+                _ => {
+                    reset_from = None;
+                }
+            }
+            if let (Some(from), Some(to)) = (reset_from, reset_to) {
+                for level in &mut levels[from..to] {
+                    *level = para_info.level;
+                }
+                reset_from = None;
+                reset_to = None;
+            }
+        }
+        if let Some(from) = reset_from {
+            for level in &mut levels[from..] {
+                *level = para_info.level;
+            }
+        }
+        for i in para_info.range.clone() {
+            rtl[i] = levels[i].is_rtl();
+        }
+    }
+    rtl
 }
 
 fn layout<'a>(
@@ -1016,107 +1212,12 @@ mod tests {
         assert!(text.wide_scale_cache.is_empty());
     }
 
-    #[test]
-    fn wide_chars_preserve_active_run_font_style() {
-        let ctx = egui::Context::default();
-        let mut text = TextRenderer::new(&ctx);
-        let mono = TextConfig {
-            monospace: true,
-            font_size: 14.0,
-            line_height: 20.0,
-            wrap_width: None,
-        };
-        text.begin_frame(mono, 1.0);
-
-        let sample = "ab中文cd";
-        let zhong_at = sample.find('中').unwrap();
-        let wen_at = sample.find('文').unwrap();
-
-        let plain_line = RichLine::plain(sample);
-        let plain_scales = text.wide_scales(plain_line);
-        let plain_buf = text.new_line(plain_line, &plain_scales);
-        let plain_size = Metrics::from(
-            plain_buf
-                .attrs_list()
-                .get_span(zhong_at)
-                .metrics_opt
-                .expect("plain wide metrics"),
-        )
-        .font_size;
-
-        let styled = FontStyle {
-            mono: true,
-            bold: true,
-            italic: true,
-            scale: 150,
-        };
-        let runs = [(0..sample.len(), styled)];
-        let rich = RichLine {
-            text: sample,
-            runs: &runs,
-            wrap_width: None,
-        };
-        let rich_scales = text.wide_scales(rich);
-        let rich_buf = text.new_line(rich, &rich_scales);
-        for at in [zhong_at, wen_at] {
-            let span = rich_buf.attrs_list().get_span(at);
-            assert_eq!(span.weight, Weight::BOLD, "bold preserved at {at}");
-            assert_eq!(span.style, Style::Italic, "italic preserved at {at}");
-            let metrics = Metrics::from(span.metrics_opt.expect("styled wide metrics"));
-            assert!(
-                (metrics.font_size - plain_size * 1.5).abs() < 0.5,
-                "expected ~1.5x font size: got {}, plain was {}",
-                metrics.font_size,
-                plain_size
-            );
-            assert_eq!(
-                metrics.line_height,
-                (mono.line_height * 1.5).round(),
-                "line height preserves run scale"
-            );
-        }
-    }
-
-    #[test]
-    fn wide_scale_cache_reuses_entries_and_clears_on_invalidation() {
-        let ctx = egui::Context::default();
-        let mut text = TextRenderer::new(&ctx);
-        let mono = TextConfig {
-            monospace: true,
-            font_size: 14.0,
-            line_height: 21.0,
-            wrap_width: None,
-        };
-        text.begin_frame(mono, 1.0);
-        text.geometry("中文");
-        assert!(
-            text.wide_scale_cache
-                .contains_key(&('中', FontStyle::default()))
-        );
-        assert!(
-            text.wide_scale_cache
-                .contains_key(&('文', FontStyle::default()))
-        );
-        let cached_count = text.wide_scale_cache.len();
-        text.geometry("中a文b中文");
-        assert_eq!(text.wide_scale_cache.len(), cached_count);
-
-        text.begin_frame(
-            TextConfig {
-                font_size: 20.0,
-                ..mono
-            },
-            1.0,
-        );
-        assert!(text.wide_scale_cache.is_empty());
-    }
-
-    #[test]
-    fn missing_cjk_fonts_resolve_to_missing_and_lay_out_notdef_cells() {
+    /// Builds a deterministic single-face Latin-only `FontSystem` copied from
+    /// the host so tests can reliably exercise missing-CJK/emoji/RTL paths on
+    /// any machine regardless of installed fonts.
+    fn latin_only_fonts(ctx: &egui::Context) -> SharedFonts {
         use cosmic_text::fontdb;
 
-        // Build a FontSystem with a single Latin-only face copied from the host
-        // so this test deterministically exercises the no-CJK / no-emoji path.
         let host = FontSystem::new();
         let mut db = fontdb::Database::new();
         let face_id = host
@@ -1155,10 +1256,128 @@ mod tests {
             db.set_monospace_family(family_name.clone());
             db.set_sans_serif_family(family_name);
         }
+        Fonts::from_font_system(ctx, FontSystem::new_with_locale_and_db("en-US".into(), db))
+    }
 
+    #[test]
+    fn wide_chars_preserve_active_run_font_style() {
         let ctx = egui::Context::default();
-        let fonts =
-            Fonts::from_font_system(&ctx, FontSystem::new_with_locale_and_db("en-US".into(), db));
+        let mono = TextConfig {
+            monospace: true,
+            font_size: 14.0,
+            line_height: 20.0,
+            wrap_width: None,
+        };
+        let sample = "ab中文cd";
+        let zhong_at = sample.find('中').unwrap();
+        let wen_at = sample.find('文').unwrap();
+        let styled = FontStyle {
+            mono: true,
+            bold: true,
+            italic: true,
+            scale: 150,
+        };
+        let runs = [(0..sample.len(), styled)];
+        let rich = RichLine {
+            text: sample,
+            runs: &runs,
+            wrap_width: None,
+        };
+
+        // Run against both a fixed Latin-only DB (as on CI) and the host DB.
+        for fonts in [latin_only_fonts(&ctx), Fonts::shared(&ctx)] {
+            let mut text = TextRenderer::with_fonts(fonts);
+            text.begin_frame(mono, 1.0);
+            let cell = text.avg_advance_px;
+            let rich_scales = text.wide_scales(rich);
+            let mut rich_buf = text.new_line(rich, &rich_scales);
+            for at in [zhong_at, wen_at] {
+                let span = rich_buf.attrs_list().get_span(at);
+                assert_eq!(span.weight, Weight::BOLD, "bold preserved at {at}");
+                assert_eq!(span.style, Style::Italic, "italic preserved at {at}");
+                let metrics = Metrics::from(span.metrics_opt.expect("styled wide metrics"));
+                assert_eq!(
+                    metrics.line_height,
+                    (mono.line_height * 1.5).round(),
+                    "line height preserves run scale"
+                );
+            }
+            let laid = layout(
+                &mut rich_buf,
+                &mut text.fonts.borrow_mut().font_system,
+                mono,
+                None,
+                1.0,
+                false,
+                None,
+            );
+            let target_w = 2.0 * cell * 1.5;
+            for at in [zhong_at, wen_at] {
+                let g = laid
+                    .iter()
+                    .flat_map(|l| l.glyphs.iter())
+                    .find(|g| g.start == at)
+                    .expect("wide glyph present");
+                assert!(
+                    (g.w - target_w).abs() < 1.0,
+                    "expected laid-out advance ≈ {target_w}, got {}",
+                    g.w
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_scale_cache_reuses_entries_and_clears_on_invalidation() {
+        let ctx = egui::Context::default();
+        let mut text = TextRenderer::new(&ctx);
+        let mono = TextConfig {
+            monospace: true,
+            font_size: 14.0,
+            line_height: 21.0,
+            wrap_width: None,
+        };
+        text.begin_frame(mono, 1.0);
+        text.geometry("中文");
+        assert!(
+            text.wide_scale_cache
+                .contains_key(&('中', FontStyle::default()))
+        );
+        assert!(
+            text.wide_scale_cache
+                .contains_key(&('文', FontStyle::default()))
+        );
+        let cached_count = text.wide_scale_cache.len();
+        text.geometry("中a文b中文");
+        assert_eq!(text.wide_scale_cache.len(), cached_count);
+
+        // Multi-codepoint wide emoji clusters only probe the lead char, not the
+        // trailing skin-tone modifier skipped by `new_line`.
+        text.geometry("👍🏽");
+        assert!(
+            text.wide_scale_cache
+                .contains_key(&('👍', FontStyle::default()))
+        );
+        assert!(
+            !text
+                .wide_scale_cache
+                .contains_key(&('🏽', FontStyle::default()))
+        );
+
+        text.begin_frame(
+            TextConfig {
+                font_size: 20.0,
+                ..mono
+            },
+            1.0,
+        );
+        assert!(text.wide_scale_cache.is_empty());
+    }
+
+    #[test]
+    fn missing_cjk_fonts_resolve_to_missing_and_lay_out_notdef_cells() {
+        let ctx = egui::Context::default();
+        let fonts = latin_only_fonts(&ctx);
 
         // Verify FallbackResolver classifies Latin as Primary and CJK/emoji as Missing.
         {
@@ -1231,6 +1450,264 @@ mod tests {
                 .find(|g| g.start == at)
                 .expect("missing char glyph present");
             assert_eq!(g.glyph_id, 0, "{missing_ch:?} should lay out as .notdef");
+        }
+    }
+
+    #[test]
+    fn missing_seed_entries_are_actually_consumed_by_layout() {
+        use cosmic_text::{AttrsOwned, ShapeRunKey};
+
+        let ctx = egui::Context::default();
+        let fonts = latin_only_fonts(&ctx);
+        let mut r = TextRenderer::with_fonts(fonts.clone());
+        let sans = TextConfig {
+            monospace: false,
+            font_size: 16.0,
+            line_height: 24.0,
+            wrap_width: None,
+        };
+        r.begin_frame(sans, 1.0);
+
+        // Adjacent missing LTR graphemes must split into separate runs and hit
+        // their pre-seeded `shape_run_cache` entries (fails if `seed_missing_run`
+        // or the sentinel toggle is removed, or if cosmic-text's key format drifts).
+        let text = "𠀀𠀁";
+        let mut buf = r.new_line(RichLine::plain(text), &[]);
+        let defaults = AttrsOwned::new(&buf.attrs_list().defaults());
+        const MARKER_ADVANCE: f32 = 7.75;
+        for (at, ch) in text.char_indices() {
+            let mut tmp = [0u8; 4];
+            let s = ch.encode_utf8(&mut tmp);
+            let span = AttrsOwned::new(&buf.attrs_list().get_span(at));
+            let key = ShapeRunKey {
+                text: s.to_owned(),
+                default_attrs: defaults.clone(),
+                attrs_spans: vec![(0..s.len(), span)],
+            };
+            let mut f = fonts.borrow_mut();
+            let cached = f
+                .font_system
+                .shape_run_cache
+                .get(&key)
+                .cloned()
+                .expect("seed entry must exist in shape_run_cache");
+            let mut marked = cached;
+            for g in &mut marked {
+                g.x_advance = MARKER_ADVANCE;
+            }
+            f.font_system.shape_run_cache.insert(key, marked);
+        }
+
+        let laid = layout(
+            &mut buf,
+            &mut fonts.borrow_mut().font_system,
+            sans,
+            None,
+            1.0,
+            false,
+            None,
+        );
+        let glyphs: Vec<_> = laid.iter().flat_map(|l| l.glyphs.iter()).collect();
+        assert_eq!(glyphs.len(), 2);
+        for g in glyphs {
+            assert!(
+                (g.w - MARKER_ADVANCE * sans.font_size).abs() < 0.5,
+                "layout did not consume seeded shape_run_cache entry: got w={}, expected {}",
+                g.w,
+                MARKER_ADVANCE * sans.font_size
+            );
+        }
+    }
+
+    #[test]
+    fn rtl_line_does_not_poison_ltr_arrows_or_brackets_in_shape_run_cache() {
+        let ctx = egui::Context::default();
+        let sans = TextConfig {
+            monospace: false,
+            font_size: 16.0,
+            line_height: 24.0,
+            wrap_width: None,
+        };
+
+        let glyph_sig = |r: &mut TextRenderer, text: &str| -> Vec<(usize, usize, u16)> {
+            r.geometry(text);
+            let hash = RichLine::plain(text).key_hash();
+            r.lines[&hash]
+                .line
+                .layout_runs(None, r.line_height_px)
+                .flat_map(|run| run.glyphs.iter().map(|g| (g.start, g.end, g.glyph_id)))
+                .collect()
+        };
+
+        let mut fresh = TextRenderer::new(&ctx);
+        fresh.begin_frame(sans, 1.0);
+        let fresh_arrow = glyph_sig(&mut fresh, "a -->");
+        let fresh_parens = glyph_sig(&mut fresh, "a ()");
+
+        let mut shared = TextRenderer::new(&ctx);
+        shared.begin_frame(sans, 1.0);
+        // Shape RTL lines containing the exact same neutral runs first.
+        shared.geometry("שלום -->");
+        shared.geometry("שלום ()");
+        assert_eq!(
+            glyph_sig(&mut shared, "a -->"),
+            fresh_arrow,
+            "RTL '-->' must not mirror LTR '-->'"
+        );
+        assert_eq!(
+            glyph_sig(&mut shared, "a ()"),
+            fresh_parens,
+            "RTL '()' must not reverse LTR '()' clusters"
+        );
+
+        // Mixed-direction single line containing both an RTL '-->' and an LTR
+        // '-->' (between 'a' and 'b'): visual left-to-right glyphs of the LTR
+        // arrow must be `'-' '-' '>'` (not mirrored `'<'`).
+        let mixed = "שלום --> a --> b";
+        shared.geometry(mixed);
+        let second_start = mixed.rfind("-->").unwrap();
+        let hash = RichLine::plain(mixed).key_hash();
+        let mut mixed_second: Vec<(f32, u16)> = shared.lines[&hash]
+            .line
+            .layout_runs(None, shared.line_height_px)
+            .flat_map(|run| run.glyphs.iter())
+            .filter(|g| g.start >= second_start && g.start < second_start + 3)
+            .map(|g| (g.x, g.glyph_id))
+            .collect();
+        mixed_second.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mixed_second_gids: Vec<u16> = mixed_second.into_iter().map(|(_, gid)| gid).collect();
+        let fresh_arrow_tail: Vec<u16> = fresh_arrow
+            .iter()
+            .filter(|(s, _, _)| *s >= 2)
+            .map(|(_, _, gid)| *gid)
+            .collect();
+        assert_eq!(
+            mixed_second_gids, fresh_arrow_tail,
+            "LTR '-->' on a mixed-direction line must not be mirrored"
+        );
+    }
+
+    #[test]
+    fn missing_rtl_word_lays_out_right_to_left() {
+        let ctx = egui::Context::default();
+        let fonts = latin_only_fonts(&ctx);
+        let mut r = TextRenderer::with_fonts(fonts);
+        r.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: 16.0,
+                line_height: 24.0,
+                wrap_width: None,
+            },
+            1.0,
+        );
+
+        for (line, word_start) in [("مرحبا", 0usize), ("hello مرحبا world", "hello ".len())]
+        {
+            let word = "مرحبا";
+            let last_start = word_start + word.char_indices().last().unwrap().0;
+            let g = r.geometry(line);
+            let clusters = &g.rows[0].clusters;
+            let first = clusters
+                .iter()
+                .find(|c| c.start == word_start)
+                .expect("first logical RTL letter");
+            let last = clusters
+                .iter()
+                .find(|c| c.start == last_start)
+                .expect("last logical RTL letter");
+            assert!(
+                first.x > last.x,
+                "{line:?}: expected first logical RTL letter at x={} right of last at x={}",
+                first.x,
+                last.x
+            );
+        }
+    }
+
+    #[test]
+    fn default_ignorables_stay_primary_and_zero_width() {
+        let ctx = egui::Context::default();
+        let sans = TextConfig {
+            monospace: false,
+            font_size: 16.0,
+            line_height: 24.0,
+            wrap_width: None,
+        };
+        for fonts in [latin_only_fonts(&ctx), Fonts::shared(&ctx)] {
+            {
+                let mut f = fonts.borrow_mut();
+                let Fonts {
+                    font_system,
+                    fallback,
+                    ..
+                } = &mut *f;
+                for ignorable in [
+                    "\u{2060}",
+                    "\u{2061}",
+                    "\u{2066}",
+                    "\u{2069}",
+                    "\u{FEFF}",
+                    "\u{180E}",
+                    "\u{E0001}",
+                    "a\u{034F}",
+                ] {
+                    assert_eq!(
+                        fallback.resolve_grapheme(font_system, true, ignorable),
+                        FallbackMatch::Primary,
+                        "mono ignorable {ignorable:?} must stay Primary"
+                    );
+                    assert_eq!(
+                        fallback.resolve_grapheme(font_system, false, ignorable),
+                        FallbackMatch::Primary,
+                        "sans ignorable {ignorable:?} must stay Primary"
+                    );
+                }
+            }
+
+            let mut r = TextRenderer::with_fonts(fonts.clone());
+            r.begin_frame(sans, 1.0);
+            let base_w = r.geometry("ab").caret_x(0, 2);
+            for sample in [
+                "a\u{2060}b",
+                "a\u{2061}b",
+                "a\u{2066}b\u{2069}",
+                "a\u{FEFF}b",
+                "a\u{E0001}b",
+                "a\u{034F}b",
+            ] {
+                let w = r.geometry(sample).caret_x(0, sample.len());
+                assert!(
+                    (w - base_w).abs() < 0.5,
+                    "ignorable in {sample:?} changed width from {base_w} to {w}"
+                );
+            }
+            // U+180E (Mongolian Vowel Separator) must stay Primary and match
+            // raw cosmic-text shaping rather than being seeded as a tofu box.
+            let mvs = "a\u{180E}b";
+            let got_w = r.geometry(mvs).caret_x(0, mvs.len());
+            let mut raw = BufferLine::new(
+                mvs,
+                LineEnding::None,
+                AttrsList::new(&r.attrs(FontStyle::default())),
+                Shaping::Advanced,
+            );
+            let raw_w = layout(
+                &mut raw,
+                &mut fonts.borrow_mut().font_system,
+                sans,
+                None,
+                1.0,
+                false,
+                None,
+            )
+            .iter()
+            .map(|l| l.w)
+            .sum::<f32>();
+            assert!(
+                (got_w - raw_w).abs() < 0.5,
+                "U+180E width {got_w} diverged from raw cosmic-text {raw_w}"
+            );
         }
     }
 

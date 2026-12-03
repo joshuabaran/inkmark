@@ -7,9 +7,10 @@ use cosmic_text::{
 };
 use skrifa::MetadataProvider as _;
 use unicode_script::{Script, UnicodeScript as _};
+use unicode_segmentation::UnicodeSegmentation as _;
 
 /// Sentinel family names assigned to known-missing graphemes so adjacent
-/// missing clusters split into single-cluster runs and hit the pre-seeded
+/// missing LTR clusters split into single-cluster runs and hit the pre-seeded
 /// `.notdef` entry in `FontSystem::shape_run_cache` instead of scanning
 /// every installed font.
 pub(crate) const MISSING_FAMILY_A: &str = "\0inkmark-missing-0";
@@ -26,6 +27,13 @@ const PREFERRED_EMOJI_FAMILIES: &[&str] = &[
     "EmojiOne Color",
 ];
 
+const PREFERRED_MONO_FAMILIES: &[&str] = &[
+    "Noto Sans Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "FreeMono",
+];
+
 const EXTRA_CJK_FAMILIES: &[&str] = &[
     "Noto Sans CJK SC",
     "Noto Sans CJK JP",
@@ -36,7 +44,8 @@ const EXTRA_CJK_FAMILIES: &[&str] = &[
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FallbackMatch {
-    /// Covered by the requested primary family (no family override needed).
+    /// Covered by the requested primary family (or default-ignorable / control
+    /// so HarfBuzz should handle it without fallback substitution).
     Primary,
     /// Covered by this installed fallback family.
     Family(Arc<str>),
@@ -51,7 +60,8 @@ pub(crate) enum FallbackMatch {
 #[derive(Default)]
 pub(crate) struct FallbackResolver {
     /// Whether the static face index (`unique_families`, `family_ids`,
-    /// `emoji_families`, `common_families`) has been populated from `db`.
+    /// `emoji_families`, `mono_families`, `common_text_families`) has been
+    /// populated from `db`.
     faces_indexed: bool,
     /// Whether primary family IDs (`mono_primary`, `sans_primary`) are current.
     primaries_valid: bool,
@@ -59,12 +69,18 @@ pub(crate) struct FallbackResolver {
     sans_primary: Option<fontdb::ID>,
     unique_families: Vec<(Arc<str>, fontdb::ID)>,
     family_ids: HashMap<Arc<str>, fontdb::ID>,
+    emoji_ids: HashSet<fontdb::ID>,
     emoji_families: Vec<(Arc<str>, fontdb::ID)>,
-    common_families: Vec<(Arc<str>, fontdb::ID)>,
+    mono_families: Vec<(Arc<str>, fontdb::ID)>,
+    common_text_families: Vec<(Arc<str>, fontdb::ID)>,
     script_families: HashMap<Script, Vec<(Arc<str>, fontdb::ID)>>,
+    /// Maps `codepoint >> 8` to indices into `mono_families` whose cmap has
+    /// at least one non-zero glyph on that 256-codepoint page. Built lazily
+    /// on the first monospace non-primary lookup.
+    mono_page_index: Option<HashMap<u32, Vec<usize>>>,
     /// Maps `codepoint >> 8` to indices into `unique_families` whose cmap has
     /// at least one non-zero glyph on that 256-codepoint page. Built lazily
-    /// only when a codepoint misses primary, emoji, script, and common fonts.
+    /// only when a codepoint misses primary, mono, emoji, script, and common.
     page_index: Option<HashMap<u32, Vec<usize>>>,
     cache: HashMap<(bool, bool, char), FallbackMatch>,
 }
@@ -79,11 +95,22 @@ impl FallbackResolver {
         self.cache.clear();
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_grapheme(
         &mut self,
         font_system: &mut FontSystem,
         mono: bool,
         egc: &str,
+    ) -> FallbackMatch {
+        self.resolve_grapheme_with_prev(font_system, mono, egc, None)
+    }
+
+    pub(crate) fn resolve_grapheme_with_prev(
+        &mut self,
+        font_system: &mut FontSystem,
+        mono: bool,
+        egc: &str,
+        prev_family: Option<&Arc<str>>,
     ) -> FallbackMatch {
         if egc.is_ascii() {
             return FallbackMatch::Primary;
@@ -92,9 +119,35 @@ impl FallbackResolver {
         let Some(base) = chars.next() else {
             return FallbackMatch::Primary;
         };
+        if is_default_ignorable(base) {
+            return FallbackMatch::Primary;
+        }
         let has_vs16 = egc.contains('\u{FE0F}');
         let has_vs15 = egc.contains('\u{FE0E}');
         let prefer_emoji = has_vs16 || (!has_vs15 && is_emoji_base(base));
+
+        // Let Common/Inherited punctuation (e.g. `、` / `。` after kana)
+        // inherit the preceding grapheme's fallback family when it covers the
+        // character, matching cosmic-text's run-based fallback behavior.
+        if !prefer_emoji
+            && matches!(base.script(), Script::Common | Script::Inherited)
+            && let Some(prev) = prev_family
+        {
+            self.ensure_ready(font_system);
+            let primary_id = if mono {
+                self.mono_primary
+            } else {
+                self.sans_primary
+            };
+            if primary_id.is_some_and(|id| font_covers(font_system, id, base)) {
+                return FallbackMatch::Primary;
+            }
+            if let Some(&prev_id) = self.family_ids.get(prev)
+                && font_covers(font_system, prev_id, base)
+            {
+                return FallbackMatch::Family(Arc::clone(prev));
+            }
+        }
 
         let base_match = self.resolve_char(font_system, mono, prefer_emoji, base);
         if !matches!(base_match, FallbackMatch::Primary) {
@@ -110,7 +163,7 @@ impl FallbackResolver {
             self.sans_primary
         };
         for c in chars {
-            if c.is_ascii() || is_cluster_ignorable(c) {
+            if c.is_ascii() || is_default_ignorable(c) {
                 continue;
             }
             if primary_id.is_some_and(|id| font_covers(font_system, id, c)) {
@@ -133,7 +186,7 @@ impl FallbackResolver {
         prefer_emoji: bool,
         ch: char,
     ) -> FallbackMatch {
-        if ch.is_ascii() {
+        if ch.is_ascii() || is_default_ignorable(ch) {
             return FallbackMatch::Primary;
         }
         self.ensure_ready(font_system);
@@ -149,14 +202,19 @@ impl FallbackResolver {
         found
     }
 
-    /// Pre-seeds `font_system.shape_run_cache` with a `.notdef` (`glyph_id = 0`)
-    /// `ShapeGlyph` from the primary font so cosmic-text never runs its
-    /// O(all-faces) fallback scan on a known-missing grapheme.
+    /// Pre-seeds `font_system.shape_run_cache` with `.notdef` (`glyph_id = 0`)
+    /// `ShapeGlyph`s from the primary font so cosmic-text never runs its
+    /// O(all-faces) fallback scan on known-missing graphemes.
+    ///
+    /// When `rtl` is `true`, emits glyphs in visual (reversed) order to match
+    /// HarfBuzz's RTL output so cosmic-text's span/layout reordering places
+    /// logical characters right-to-left.
     pub(crate) fn seed_missing_run(
         &mut self,
         font_system: &mut FontSystem,
         mono: bool,
-        egc: &str,
+        text: &str,
+        rtl: bool,
         defaults: &Attrs<'_>,
         span_attrs: &Attrs<'_>,
     ) {
@@ -166,10 +224,10 @@ impl FallbackResolver {
         let attrs_spans = if span_owned == default_owned {
             Vec::new()
         } else {
-            vec![(0..egc.len(), span_owned)]
+            vec![(0..text.len(), span_owned)]
         };
         let key = ShapeRunKey {
-            text: egc.to_owned(),
+            text: text.to_owned(),
             default_attrs: default_owned,
             attrs_spans,
         };
@@ -196,7 +254,14 @@ impl FallbackResolver {
             } else {
                 self.sans_primary
             })
-            .or_else(|| font_system.db().faces().next().map(|f| f.id));
+            .or_else(|| {
+                if mono {
+                    self.mono_families.first().map(|(_, id)| *id)
+                } else {
+                    self.common_text_families.first().map(|(_, id)| *id)
+                }
+            })
+            .or_else(|| self.unique_families.first().map(|(_, id)| *id));
         let Some(face_id) = face_id else {
             return;
         };
@@ -221,9 +286,9 @@ impl FallbackResolver {
         if !face_is_italic && matches!(span_attrs.style, Style::Italic | Style::Oblique) {
             cache_key_flags |= CacheKeyFlags::FAKE_ITALIC;
         }
-        let glyph = ShapeGlyph {
-            start: 0,
-            end: egc.len(),
+        let mk_glyph = |start: usize, end: usize| ShapeGlyph {
+            start,
+            end,
             x_advance,
             y_advance: 0.0,
             x_offset: 0.0,
@@ -239,7 +304,15 @@ impl FallbackResolver {
             cache_key_flags,
             metrics_opt: span_attrs.metrics_opt.map(Into::into),
         };
-        font_system.shape_run_cache.insert(key, vec![glyph]);
+        let glyphs: Vec<ShapeGlyph> = if rtl {
+            text.grapheme_indices(true)
+                .rev()
+                .map(|(at, egc)| mk_glyph(at, at + egc.len()))
+                .collect()
+        } else {
+            vec![mk_glyph(0, text.len())]
+        };
+        font_system.shape_run_cache.insert(key, glyphs);
     }
 
     fn ensure_ready(&mut self, font_system: &FontSystem) {
@@ -295,10 +368,10 @@ impl FallbackResolver {
         }
 
         self.emoji_families.clear();
-        let mut seen_emoji = HashSet::new();
+        self.emoji_ids.clear();
         for &preferred in PREFERRED_EMOJI_FAMILIES {
             if let Some((name, &id)) = self.family_ids.get_key_value(preferred)
-                && seen_emoji.insert(id)
+                && self.emoji_ids.insert(id)
             {
                 self.emoji_families.push((Arc::clone(name), id));
             }
@@ -308,19 +381,40 @@ impl FallbackResolver {
                 || db
                     .face(*id)
                     .is_some_and(|f| f.post_script_name.contains("Emoji")))
-                && seen_emoji.insert(*id)
+                && self.emoji_ids.insert(*id)
             {
                 self.emoji_families.push((Arc::clone(name), *id));
             }
         }
 
-        self.common_families.clear();
+        self.mono_families.clear();
+        let mut seen_mono = HashSet::new();
+        for &preferred in PREFERRED_MONO_FAMILIES {
+            if let Some((name, &id)) = self.family_ids.get_key_value(preferred)
+                && !self.emoji_ids.contains(&id)
+                && db.face(id).is_some_and(|f| f.monospaced)
+                && seen_mono.insert(id)
+            {
+                self.mono_families.push((Arc::clone(name), id));
+            }
+        }
+        for (name, id) in &families {
+            if !self.emoji_ids.contains(id)
+                && db.face(*id).is_some_and(|f| f.monospaced)
+                && seen_mono.insert(*id)
+            {
+                self.mono_families.push((Arc::clone(name), *id));
+            }
+        }
+
+        self.common_text_families.clear();
         let mut seen_common = HashSet::new();
         for &common in PlatformFallback.common_fallback() {
             if let Some((name, &id)) = self.family_ids.get_key_value(common)
+                && !self.emoji_ids.contains(&id)
                 && seen_common.insert(id)
             {
-                self.common_families.push((Arc::clone(name), id));
+                self.common_text_families.push((Arc::clone(name), id));
             }
         }
 
@@ -335,13 +429,9 @@ impl FallbackResolver {
         ch: char,
     ) -> FallbackMatch {
         if prefer_emoji {
-            for i in 0..self.emoji_families.len() {
-                let (name, id) = (
-                    Arc::clone(&self.emoji_families[i].0),
-                    self.emoji_families[i].1,
-                );
-                if font_covers(font_system, id, ch) {
-                    return FallbackMatch::Family(name);
+            for (name, id) in &self.emoji_families {
+                if font_covers(font_system, *id, ch) {
+                    return FallbackMatch::Family(Arc::clone(name));
                 }
             }
         }
@@ -357,6 +447,21 @@ impl FallbackResolver {
             return FallbackMatch::Primary;
         }
 
+        // In monospace mode, prefer covering monospace faces before
+        // proportional fallbacks (matching cosmic-text's monospace fallback).
+        if mono && !prefer_emoji && !self.mono_families.is_empty() {
+            self.ensure_mono_page_index(font_system);
+            let page = (ch as u32) >> 8;
+            if let Some(indices) = self.mono_page_index.as_ref().and_then(|m| m.get(&page)) {
+                for &idx in indices {
+                    let (name, id) = &self.mono_families[idx];
+                    if Some(*id) != primary_id && font_covers(font_system, *id, ch) {
+                        return FallbackMatch::Family(Arc::clone(name));
+                    }
+                }
+            }
+        }
+
         let script = effective_script(ch);
         if !matches!(
             script,
@@ -364,52 +469,38 @@ impl FallbackResolver {
         ) {
             self.ensure_script_families(font_system, script);
             if let Some(list) = self.script_families.get(&script) {
-                let candidates: Vec<(Arc<str>, fontdb::ID)> = list.clone();
-                for (name, id) in candidates {
-                    if font_covers(font_system, id, ch) {
-                        return FallbackMatch::Family(name);
+                for (name, id) in list {
+                    if font_covers(font_system, *id, ch) {
+                        return FallbackMatch::Family(Arc::clone(name));
                     }
                 }
             }
         }
 
-        for i in 0..self.common_families.len() {
-            let (name, id) = (
-                Arc::clone(&self.common_families[i].0),
-                self.common_families[i].1,
-            );
-            if font_covers(font_system, id, ch) {
-                return FallbackMatch::Family(name);
-            }
-        }
-
-        if !prefer_emoji {
-            for i in 0..self.emoji_families.len() {
-                let (name, id) = (
-                    Arc::clone(&self.emoji_families[i].0),
-                    self.emoji_families[i].1,
-                );
-                if font_covers(font_system, id, ch) {
-                    return FallbackMatch::Family(name);
-                }
+        for (name, id) in &self.common_text_families {
+            if font_covers(font_system, *id, ch) {
+                return FallbackMatch::Family(Arc::clone(name));
             }
         }
 
         // Last resort: check only installed faces that have glyphs on this
-        // 256-codepoint page (lazily indexed once per FontSystem).
+        // 256-codepoint page (lazily indexed once per FontSystem), trying
+        // non-emoji text faces before color-emoji families when `!prefer_emoji`.
         self.ensure_page_index(font_system);
         let page = (ch as u32) >> 8;
         if let Some(indices) = self.page_index.as_ref().and_then(|m| m.get(&page)) {
-            let candidates: Vec<(Arc<str>, fontdb::ID)> = indices
-                .iter()
-                .map(|&idx| {
-                    let (name, id) = &self.unique_families[idx];
-                    (Arc::clone(name), *id)
-                })
-                .collect();
-            for (name, id) in candidates {
-                if font_covers(font_system, id, ch) {
-                    return FallbackMatch::Family(name);
+            for &idx in indices {
+                let (name, id) = &self.unique_families[idx];
+                if !self.emoji_ids.contains(id) && font_covers(font_system, *id, ch) {
+                    return FallbackMatch::Family(Arc::clone(name));
+                }
+            }
+        }
+
+        if !prefer_emoji {
+            for (name, id) in &self.emoji_families {
+                if font_covers(font_system, *id, ch) {
+                    return FallbackMatch::Family(Arc::clone(name));
                 }
             }
         }
@@ -445,36 +536,50 @@ impl FallbackResolver {
         self.script_families.insert(script, list);
     }
 
+    fn ensure_mono_page_index(&mut self, font_system: &FontSystem) {
+        if self.mono_page_index.is_some() {
+            return;
+        }
+        self.mono_page_index = Some(build_page_index(font_system, &self.mono_families));
+    }
+
     fn ensure_page_index(&mut self, font_system: &FontSystem) {
         if self.page_index.is_some() {
             return;
         }
-        let mut index: HashMap<u32, Vec<usize>> = HashMap::new();
-        let mut seen_pages: HashSet<u32> = HashSet::new();
-        let db = font_system.db();
-        for (idx, (_, id)) in self.unique_families.iter().enumerate() {
-            seen_pages.clear();
-            db.with_face_data(*id, |data, face_index| {
-                let Ok(font_ref) = skrifa::FontRef::from_index(data, face_index) else {
-                    return;
-                };
-                let mut last_page = u32::MAX;
-                for (cp, gid) in font_ref.charmap().mappings() {
-                    if gid.to_u32() == 0 {
-                        continue;
-                    }
-                    let page = cp >> 8;
-                    if page != last_page {
-                        last_page = page;
-                        if seen_pages.insert(page) {
-                            index.entry(page).or_default().push(idx);
-                        }
+        self.page_index = Some(build_page_index(font_system, &self.unique_families));
+    }
+}
+
+fn build_page_index(
+    font_system: &FontSystem,
+    families: &[(Arc<str>, fontdb::ID)],
+) -> HashMap<u32, Vec<usize>> {
+    let mut index: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut seen_pages: HashSet<u32> = HashSet::new();
+    let db = font_system.db();
+    for (idx, (_, id)) in families.iter().enumerate() {
+        seen_pages.clear();
+        db.with_face_data(*id, |data, face_index| {
+            let Ok(font_ref) = skrifa::FontRef::from_index(data, face_index) else {
+                return;
+            };
+            let mut last_page = u32::MAX;
+            for (cp, gid) in font_ref.charmap().mappings() {
+                if gid.to_u32() == 0 {
+                    continue;
+                }
+                let page = cp >> 8;
+                if page != last_page {
+                    last_page = page;
+                    if seen_pages.insert(page) {
+                        index.entry(page).or_default().push(idx);
                     }
                 }
-            });
-        }
-        self.page_index = Some(index);
+            }
+        });
     }
+    index
 }
 
 fn font_covers(font_system: &mut FontSystem, id: fontdb::ID, ch: char) -> bool {
@@ -515,13 +620,332 @@ fn is_cjk_punctuation(ch: char) -> bool {
     )
 }
 
+/// Characters that default to emoji presentation without an explicit U+FE0F
+/// variation selector (astral emoji blocks plus key BMP Emoji_Presentation
+/// codepoints; text-default symbols such as U+2600 `☀` and U+2764 `❤` are
+/// excluded so they stay text-styled unless followed by U+FE0F).
 fn is_emoji_base(ch: char) -> bool {
     matches!(
         ch as u32,
-        0x1F1E6..=0x1F1FF | 0x1F300..=0x1FAFF
+        0x231A..=0x231B
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x1F004
+            | 0x1F0CF
+            | 0x1F18E
+            | 0x1F191..=0x1F19A
+            | 0x1F1E6..=0x1F1FF
+            | 0x1F201
+            | 0x1F21A
+            | 0x1F22F
+            | 0x1F232..=0x1F236
+            | 0x1F238..=0x1F23A
+            | 0x1F250..=0x1F251
+            | 0x1F300..=0x1FAFF
     )
 }
 
-fn is_cluster_ignorable(ch: char) -> bool {
-    matches!(ch, '\u{200C}' | '\u{200D}' | '\u{FE0E}' | '\u{FE0F}')
+/// Unicode `Default_Ignorable_Code_Point` and `Cc` control characters.
+/// HarfBuzz hides these as zero-width invisibles; resolving them through
+/// fallback or seeding `.notdef` boxes would make them visible.
+pub(crate) fn is_default_ignorable(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch as u32,
+            0x00AD
+                | 0x034F
+                | 0x061C
+                | 0x115F..=0x1160
+                | 0x17B4..=0x17B5
+                | 0x180B..=0x180F
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0x3164
+                | 0xFE00..=0xFE0F
+                | 0xFEFF
+                | 0xFFA0
+                | 0xFFF0..=0xFFF8
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0000..=0xE0FFF
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_ignorable_ranges_cover_invisible_format_chars() {
+        for ch in [
+            '\0',
+            '\u{0007}',
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{061C}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{200D}',
+            '\u{200F}',
+            '\u{202E}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{FE0E}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{E0001}',
+        ] {
+            assert!(is_default_ignorable(ch), "{ch:?} should be ignorable");
+        }
+        for ch in ['a', ' ', '中', '😀', '☀', '❤', 'ש', 'م'] {
+            assert!(!is_default_ignorable(ch), "{ch:?} should not be ignorable");
+        }
+    }
+
+    #[test]
+    fn emoji_presentation_distinguishes_text_default_symbols() {
+        assert!(is_emoji_base('😀'));
+        assert!(is_emoji_base('🚀'));
+        assert!(is_emoji_base('✨'));
+        assert!(is_emoji_base('🇯'));
+        // Text-default symbols stay non-emoji unless followed by U+FE0F.
+        assert!(!is_emoji_base('☀'));
+        assert!(!is_emoji_base('❤'));
+        assert!(!is_emoji_base('─'));
+        assert!(!is_emoji_base('中'));
+    }
+
+    #[test]
+    fn invalidate_primaries_updates_primary_vs_fallback_classification() {
+        let mut fs = FontSystem::new();
+        // Find two installed normal faces where face A covers some non-ASCII
+        // character that face B lacks (works on both CI DejaVu/Noto and desktop).
+        let probe_chars = ['─', 'α', 'ж', 'ש', '€', 'é', '∑', '中'];
+        let mut pair: Option<(String, String, char)> = None;
+        let faces: Vec<(fontdb::ID, String)> = fs
+            .db()
+            .faces()
+            .filter(|f| f.style == fontdb::Style::Normal && f.weight == Weight::NORMAL)
+            .filter_map(|f| Some((f.id, f.families.first()?.0.clone())))
+            .take(64)
+            .collect();
+        'outer: for &ch in &probe_chars {
+            let mut has = None;
+            let mut lacks = None;
+            for (id, fam) in &faces {
+                if font_covers(&mut fs, *id, ch) {
+                    if has.is_none() {
+                        has = Some(fam.clone());
+                    }
+                } else if lacks.is_none() {
+                    lacks = Some(fam.clone());
+                }
+                if let (Some(a), Some(b)) = (&has, &lacks)
+                    && a != b
+                {
+                    pair = Some((a.clone(), b.clone(), ch));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((fam_with, fam_without, ch)) = pair else {
+            return;
+        };
+
+        let mut resolver = FallbackResolver::default();
+        fs.db_mut().set_sans_serif_family(fam_with.clone());
+        resolver.invalidate_primaries();
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        assert_eq!(
+            resolver.resolve_grapheme(&mut fs, false, s),
+            FallbackMatch::Primary
+        );
+
+        fs.db_mut().set_sans_serif_family(fam_without);
+        resolver.invalidate_primaries();
+        assert!(
+            matches!(
+                resolver.resolve_grapheme(&mut fs, false, s),
+                FallbackMatch::Family(_)
+            ),
+            "after switching primary away from {fam_with:?}, {ch:?} must resolve to a fallback family"
+        );
+    }
+
+    #[test]
+    fn monospace_prefers_covering_monospace_face_and_keeps_sun_non_emoji() {
+        let mut fs = FontSystem::new();
+        let mut resolver = FallbackResolver::default();
+        // Text-default U+2600 `☀` in monospace must not jump to an emoji family
+        // when any text/mono face covers it.
+        if let FallbackMatch::Family(fam) = resolver.resolve_grapheme(&mut fs, true, "☀") {
+            assert!(
+                !fam.contains("Emoji"),
+                "text-default ☀ should not resolve to emoji family {fam:?}"
+            );
+        }
+        // If an emoji font is installed, U+2600 + U+FE0F prefers it while
+        // U+2764 + U+FE0E stays non-emoji.
+        if !resolver.emoji_families.is_empty() {
+            if let FallbackMatch::Family(fam) =
+                resolver.resolve_grapheme(&mut fs, false, "\u{2764}\u{FE0F}")
+            {
+                assert!(
+                    fam.contains("Emoji"),
+                    "❤️ (VS16) should prefer emoji family, got {fam:?}"
+                );
+            }
+            if let FallbackMatch::Family(fam) =
+                resolver.resolve_grapheme(&mut fs, false, "\u{2764}\u{FE0E}")
+            {
+                assert!(
+                    !fam.contains("Emoji"),
+                    "❤︎ (VS15) should avoid emoji family, got {fam:?}"
+                );
+            }
+        }
+        // If a monospace face covers Hebrew, monospace fallback should select
+        // a monospaced face rather than a proportional one.
+        let mono_covers_hebrew = resolver
+            .mono_families
+            .iter()
+            .any(|&(_, id)| font_covers(&mut fs, id, 'ש'));
+        if mono_covers_hebrew {
+            match resolver.resolve_grapheme(&mut fs, true, "ש") {
+                FallbackMatch::Primary => {}
+                FallbackMatch::Family(fam) => {
+                    let id = resolver.family_ids[&fam];
+                    assert!(
+                        fs.db().face(id).is_some_and(|f| f.monospaced),
+                        "expected monospace fallback for Hebrew in mono mode, got {fam:?}"
+                    );
+                }
+                FallbackMatch::Missing => panic!("Hebrew covered by mono face was marked Missing"),
+            }
+        }
+    }
+
+    #[test]
+    fn common_punctuation_inherits_previous_family_when_covered() {
+        let mut fs = FontSystem::new();
+        let mut resolver = FallbackResolver::default();
+        let FallbackMatch::Family(kana_fam) = resolver.resolve_grapheme(&mut fs, false, "か")
+        else {
+            return;
+        };
+        let kana_id = resolver.family_ids[&kana_fam];
+        if font_covers(&mut fs, kana_id, '。') {
+            assert_eq!(
+                resolver.resolve_grapheme_with_prev(&mut fs, false, "。", Some(&kana_fam)),
+                FallbackMatch::Family(Arc::clone(&kana_fam)),
+                "CJK punctuation after kana should inherit kana's family"
+            );
+        }
+    }
+
+    #[test]
+    fn page_index_finds_face_outside_script_and_common_lists() {
+        let host = FontSystem::new();
+        let mut db = fontdb::Database::new();
+        // Load a single installed face whose family is not in PlatformFallback's
+        // common or script lists, and set primaries to a non-existent family so
+        // lookup must reach the lazy page index.
+        let face_id = host
+            .db()
+            .faces()
+            .find(|face| {
+                face.style == fontdb::Style::Normal
+                    && face.weight == Weight::NORMAL
+                    && face.families.iter().any(|(name, _)| {
+                        !PlatformFallback.common_fallback().contains(&name.as_str())
+                            && !name.contains("Emoji")
+                    })
+            })
+            .expect("host has at least one non-common font")
+            .id;
+        let expected_family = host
+            .db()
+            .face(face_id)
+            .unwrap()
+            .families
+            .first()
+            .unwrap()
+            .0
+            .clone();
+        let bytes = host
+            .db()
+            .with_face_data(face_id, |data, _| data.to_vec())
+            .expect("font bytes");
+        db.load_font_data(bytes);
+        db.set_sans_serif_family("__nonexistent_primary__");
+        db.set_monospace_family("__nonexistent_primary__");
+
+        let mut fs = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let loaded_id = fs.db().faces().next().unwrap().id;
+        // Find a non-ASCII Latin character covered by this face (Latin has no
+        // script fallback, and the face isn't in common_fallback).
+        let covered_ch = ('\u{00C0}'..='\u{024F}')
+            .find(|&c| font_covers(&mut fs, loaded_id, c))
+            .expect("font covers at least one Latin-1/Extended character");
+
+        let mut resolver = FallbackResolver::default();
+        assert!(resolver.page_index.is_none());
+        let got = resolver.resolve_char(&mut fs, false, false, covered_ch);
+        assert!(resolver.page_index.is_some(), "page_index should be built");
+        assert_eq!(got, FallbackMatch::Family(Arc::from(expected_family)));
+    }
+
+    #[test]
+    fn fallback_cache_clears_cleanly_at_limit() {
+        let mut fs = FontSystem::new();
+        let mut resolver = FallbackResolver::default();
+        for i in 0..=FALLBACK_CACHE_LIMIT {
+            let ch = char::from_u32(0xE000 + (i as u32 % 0x1800)).unwrap();
+            resolver
+                .cache
+                .insert((false, false, ch), FallbackMatch::Missing);
+        }
+        // Triggering a fresh uncached lookup clears the full cache and still
+        // returns a valid result.
+        let res = resolver.resolve_char(&mut fs, true, false, 'é');
+        assert!(matches!(
+            res,
+            FallbackMatch::Primary | FallbackMatch::Family(_)
+        ));
+        assert!(resolver.cache.len() <= FALLBACK_CACHE_LIMIT);
+    }
 }
