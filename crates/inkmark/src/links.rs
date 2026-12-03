@@ -84,26 +84,38 @@ fn local(dest: &str, base: &Path) -> Target {
     }
     let name = path
         .file_name()
-        .and_then(|n| n.to_str())
+        .map(|n| n.to_string_lossy())
         .unwrap_or_default();
-    if inkmark_files::is_markdown_name(name) {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(inkmark_files::is_markdown_name)
+    {
         return Target::File { path, anchor };
     }
     // Opened by whatever app the desktop has for it: only types that are
     // documents, never anything that could run.
-    if !is_safe_document(name) {
+    if !is_safe_document(&path) {
         return Target::Refused(format!("{name} isn't a type inkmark opens"));
     }
+    // Canonicalize so symlinks cannot disguise disallowed types (e.g.
+    // `diagram.png -> payload.svg`) and so `xdg-open` receives an absolute path.
+    // This guards static untrusted repos; a concurrent local writer swapping a
+    // path before `xdg-open` re-resolves it is outside the path-based launch model.
     let canon = match std::fs::canonicalize(&path) {
         Ok(canon) => canon,
         Err(_) => return Target::Refused(format!("{name} doesn't exist")),
     };
-    let canon_name = canon
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    if !is_safe_document(canon_name) {
-        return Target::Refused(format!("{canon_name} isn't a type inkmark opens"));
+    if !is_safe_document(&canon) {
+        let target_label = canon
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_else(|| canon.to_string_lossy());
+        return Target::Refused(if target_label == name {
+            format!("{name} isn't a type inkmark opens")
+        } else {
+            format!("{name} points to {target_label}, which isn't a type inkmark opens")
+        });
     }
     match std::fs::metadata(&canon) {
         Err(_) => Target::Refused(format!("{name} doesn't exist")),
@@ -125,9 +137,8 @@ const SAFE_DOCUMENTS: &[&str] = &[
     "mov", "avi", "odt", "ods", "odp", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "epub",
 ];
 
-fn is_safe_document(name: &str) -> bool {
-    Path::new(name)
-        .extension()
+fn is_safe_document(path: &Path) -> bool {
+    path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| SAFE_DOCUMENTS.iter().any(|s| e.eq_ignore_ascii_case(s)))
 }
@@ -277,16 +288,45 @@ mod tests {
 
         assert!(matches!(
             resolve("diagram.png", base),
-            Target::Refused(r) if r.contains("isn't a type")
+            Target::Refused(r) if r.contains("diagram.png") && r.contains("payload.svg") && r.contains("isn't a type")
         ));
         assert!(matches!(
             resolve("note.txt", base),
-            Target::Refused(r) if r.contains("isn't a type")
+            Target::Refused(r) if r.contains("note.txt") && r.contains("app.desktop") && r.contains("isn't a type")
         ));
         assert!(matches!(
             resolve("doc.pdf", base),
-            Target::Refused(r) if r.contains("isn't a type")
+            Target::Refused(r) if r.contains("doc.pdf") && r.contains("exploit.html") && r.contains("isn't a type")
         ));
+
+        // Dangling symlink with a safe extension is refused as missing.
+        symlink(base.join("missing.png"), base.join("dangling.png")).unwrap();
+        assert!(matches!(
+            resolve("dangling.png", base),
+            Target::Refused(r) if r.contains("dangling.png") && r.contains("doesn't exist")
+        ));
+
+        // Non-UTF-8 symlink target: disallowed extension still reports a non-empty
+        // target label; allowed extension still resolves cleanly.
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let bad_svg = base.join(OsStr::from_bytes(b"bad_\xff.svg"));
+            std::fs::write(&bad_svg, "<svg/>").unwrap();
+            symlink(&bad_svg, base.join("nonutf8_bad.png")).unwrap();
+            assert!(matches!(
+                resolve("nonutf8_bad.png", base),
+                Target::Refused(r) if r.contains("nonutf8_bad.png points to ") && r.contains(".svg")
+            ));
+
+            let good_png = base.join(OsStr::from_bytes(b"good_\xff.png"));
+            std::fs::write(&good_png, "").unwrap();
+            symlink(&good_png, base.join("nonutf8_good.png")).unwrap();
+            assert_eq!(
+                resolve("nonutf8_good.png", base),
+                Target::Document(good_png.canonicalize().unwrap())
+            );
+        }
 
         // Symlink to another safe regular file resolves to the canonical path.
         let real_png = base.join("real.png");

@@ -8,11 +8,27 @@ use std::ops::Range;
 
 use crate::map::{SourceMap, Span, SpanKind, Style, Syntax};
 
+#[derive(Debug, PartialEq, Eq)]
 struct Formula {
     open: Range<usize>,
     body: Range<usize>,
     close: Range<usize>,
 }
+
+#[cfg(test)]
+thread_local! {
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn tick() {
+    STEPS.with(|s| s.set(s.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn tick() {}
 
 pub(crate) fn mark(src: &str, map: &mut SourceMap) {
     let spans: Vec<Span> = map.iter().collect();
@@ -61,6 +77,7 @@ fn escaped_before(src: &str, spans: &[Span], si: usize, i: usize) -> bool {
 
 fn span_index(spans: &[Span], mut si: usize, i: usize) -> Option<usize> {
     while si < spans.len() && spans[si].range.end <= i {
+        tick();
         si += 1;
     }
     (si < spans.len() && spans[si].range.start <= i && i < spans[si].range.end).then_some(si)
@@ -69,6 +86,7 @@ fn span_index(spans: &[Span], mut si: usize, i: usize) -> Option<usize> {
 fn covers_only_allowed(spans: &[Span], range: Range<usize>, hint: usize) -> Result<(), usize> {
     let mut at = range.start;
     for span in spans.iter().skip(hint) {
+        tick();
         if span.range.end <= range.start {
             continue;
         }
@@ -103,71 +121,75 @@ fn covers_only_allowed(spans: &[Span], range: Range<usize>, hint: usize) -> Resu
     }
 }
 
+const STYLE_FLAGS: [Style; 6] = [
+    Style::EMPHASIS,
+    Style::STRONG,
+    Style::STRIKE,
+    Style::LINK,
+    Style::IMAGE,
+    Style::FOOTNOTE,
+];
+
 /// Emphasis, strong, strike, and link runs must sit wholly inside the
 /// formula, or the formula wholly inside them. `*a $b* c$` does neither.
-fn nested_styles(spans: &[Span], range: &Range<usize>, hint: usize) -> Result<(), usize> {
-    const FLAGS: [Style; 6] = [
-        Style::EMPHASIS,
-        Style::STRONG,
-        Style::STRIKE,
-        Style::LINK,
-        Style::IMAGE,
-        Style::FOOTNOTE,
-    ];
-    let mut start = hint.min(spans.len());
-    while start < spans.len() && spans[start].range.end <= range.start {
-        start += 1;
-    }
-    for flag in FLAGS {
-        let mut i = start;
-        while i < spans.len() && spans[i].range.start < range.end {
-            if !spans[i].style.contains(flag) {
-                i += 1;
-                continue;
+///
+/// Caller must ensure `covers_only_allowed` already succeeded for `range`, so
+/// `spans[si..=sj]` contiguously covers `range.start..range.end`.
+fn nested_styles(
+    spans: &[Span],
+    range: &Range<usize>,
+    si: usize,
+    sj: usize,
+    mut flag_ok_from: Option<&mut [Option<usize>; 6]>,
+) -> Result<(), usize> {
+    for (fi, flag) in STYLE_FLAGS.into_iter().enumerate() {
+        if flag_ok_from
+            .as_deref()
+            .and_then(|cache| cache[fi])
+            .is_some_and(|ok| si >= ok)
+        {
+            continue;
+        }
+        // Any maximal style run overlapping `range` that does not cross either
+        // boundary is strictly inside `range`. So only runs crossing `range.start`
+        // (at `si`) or `range.end` (at `sj`) can fail nesting, and they pass iff
+        // every span in `si..=sj` carries `flag`.
+        let left_crosses = spans[si].style.contains(flag)
+            && (spans[si].range.start < range.start
+                || (si > 0 && spans[si - 1].style.contains(flag)));
+        let right_crosses = spans[sj].style.contains(flag)
+            && (spans[sj].range.end > range.end
+                || (sj + 1 < spans.len() && spans[sj + 1].style.contains(flag)));
+        if !left_crosses && !right_crosses {
+            continue;
+        }
+        if right_crosses {
+            let mut k = sj;
+            while k > si && spans[k - 1].style.contains(flag) {
+                tick();
+                k -= 1;
             }
-            // Walk only within `range` plus at most one boundary span on each
-            // side, avoiding O(S) scans across huge surrounding runs.
-            let mut a = i;
-            while a > 0 && spans[a].range.start > range.start && spans[a - 1].style.contains(flag) {
-                a -= 1;
+            if let Some(cache) = flag_ok_from.as_deref_mut() {
+                cache[fi] = Some(k);
             }
-            let extends_left = spans[a].range.start < range.start
-                || (spans[a].range.start == range.start
-                    && a > 0
-                    && spans[a - 1].style.contains(flag));
-
-            let mut b = i;
-            while b + 1 < spans.len()
-                && spans[b].range.end < range.end
-                && spans[b + 1].style.contains(flag)
-            {
-                b += 1;
+            if k > si || !spans[si].style.contains(flag) {
+                return Err(spans[k].range.start);
             }
-            let extends_right = spans[b].range.end > range.end
-                || (spans[b].range.end == range.end
-                    && b + 1 < spans.len()
-                    && spans[b + 1].style.contains(flag));
-
-            let inside = !extends_left && !extends_right;
-            let around = (extends_left || spans[a].range.start == range.start)
-                && (extends_right || spans[b].range.end == range.end);
-            if !inside && !around {
-                let skip_until = if extends_left {
-                    spans[b].range.end
-                } else {
-                    spans[a].range.start
-                };
-                return Err(skip_until);
+        } else {
+            let mut k = si;
+            while k <= sj && spans[k].style.contains(flag) {
+                tick();
+                k += 1;
             }
-            i = b + 1;
+            if k <= sj {
+                return Err(spans[k - 1].range.end);
+            }
+            if let Some(cache) = flag_ok_from.as_deref_mut() {
+                cache[fi] = Some(si);
+            }
         }
     }
     Ok(())
-}
-
-fn can_mark(spans: &[Span], range: Range<usize>, hint: usize) -> Result<(), usize> {
-    covers_only_allowed(spans, range.clone(), hint)?;
-    nested_styles(spans, &range, hint)
 }
 
 #[derive(Default)]
@@ -178,6 +200,10 @@ struct InlineCache {
     closer: Option<(usize, usize)>,
     /// No opener `i < fail_until` can form a valid formula closing at `closer`.
     fail_until: usize,
+    /// `covers_only_allowed` already succeeded for every opener `i >= ok` closing at `closer`.
+    covers_ok_from: Option<usize>,
+    /// Per-flag start span index `ok` such that `spans[ok..=sj]` all carry that flag.
+    flag_ok_from: [Option<usize>; 6],
 }
 
 fn find(src: &str, spans: &[Span]) -> Vec<Formula> {
@@ -188,7 +214,9 @@ fn find(src: &str, spans: &[Span]) -> Vec<Formula> {
     let mut inline_cache = InlineCache::default();
     let mut display_no_closer_until = 0;
     while i < bytes.len() {
+        tick();
         while si < spans.len() && spans[si].range.end <= i {
+            tick();
             si += 1;
         }
         if si >= spans.len() || spans[si].range.start > i {
@@ -236,6 +264,7 @@ fn display_at(
     let mut j = i + 2;
     let mut sj = si;
     while j + 1 < bytes.len() {
+        tick();
         if bytes[j] == b'\n' && bytes[j + 1] == b'\n' {
             *no_closer_until = j;
             return None;
@@ -248,7 +277,11 @@ fn display_at(
             }
             let body = i + 2..j;
             let whole = i..j + 2;
-            if body_has_text(src, body.clone()) && can_mark(spans, whole, si).is_ok() {
+            if body_has_text(src, body.clone())
+                && covers_only_allowed(spans, whole.clone(), si).is_ok()
+                && let Some(end_sj) = span_index(spans, sj, j + 1)
+                && nested_styles(spans, &whole, si, end_sj, None).is_ok()
+            {
                 return Some(Formula {
                     open: i..i + 2,
                     body,
@@ -281,6 +314,7 @@ fn inline_at(
         let mut found = None;
         let mut scanned_end = bytes.len();
         while j < bytes.len() {
+            tick();
             if bytes[j] == b'\n' {
                 scanned_end = j;
                 break;
@@ -311,10 +345,12 @@ fn inline_at(
             end: scanned_end,
             closer: found,
             fail_until: 0,
+            covers_ok_from: None,
+            flag_ok_from: [None; 6],
         };
     }
 
-    let (j, _) = cache.closer?;
+    let (j, sj) = cache.closer?;
     if i < cache.fail_until {
         return None;
     }
@@ -330,7 +366,17 @@ fn inline_at(
     if j <= i + 1 {
         return None;
     }
-    match can_mark(spans, i..j + 1, si) {
+    let range = i..j + 1;
+    if cache.covers_ok_from.is_none_or(|ok| i < ok) {
+        match covers_only_allowed(spans, range.clone(), si) {
+            Ok(()) => cache.covers_ok_from = Some(i),
+            Err(skip_until) => {
+                cache.fail_until = cache.fail_until.max(skip_until.min(j));
+                return None;
+            }
+        }
+    }
+    match nested_styles(spans, &range, si, sj, Some(&mut cache.flag_ok_from)) {
         Ok(()) => Some(Formula {
             open: i..i + 1,
             body: i + 1..j,
@@ -516,55 +562,264 @@ mod tests {
         assert_eq!(joined("*a $1$1$*\n"), "$1$1$");
     }
 
+    fn measure_steps(src: &str) -> (crate::ParseOutput, usize) {
+        STEPS.with(|s| s.set(0));
+        let out = GfmParser.parse(src);
+        let steps = STEPS.with(std::cell::Cell::get);
+        (out, steps)
+    }
+
     #[test]
-    fn pathological_math_inputs_stay_linear() {
-        // CRO-198: previously O(N^3) (~5.3e9 iterations for 2000 repeats).
-        let src = "$1*a*".repeat(2_000);
-        let out = GfmParser.parse(&src);
-        out.map.validate(src.len()).unwrap();
-        assert!(marked(&src).is_empty());
+    fn pathological_math_inputs_scale_linearly() {
+        type Case = (&'static str, fn(usize) -> String, bool);
+        let cases: &[Case] = &[
+            // PR #71 finding 1: per-opener style runs sharing one closer.
+            (
+                "link_openers",
+                |n| format!("{}z$\n", "[$1 a](u) ".repeat(n)),
+                true,
+            ),
+            (
+                "emph_openers",
+                |n| format!("{}z$\n", "*$1 a* ".repeat(n)),
+                true,
+            ),
+            (
+                "strike_openers",
+                |n| format!("{}z$\n", "~~$1 a~~ ".repeat(n)),
+                true,
+            ),
+            (
+                "nested_emph_links",
+                |n| format!("*{}[z$](u)*\n", "[$1 a](u) ".repeat(n)),
+                true,
+            ),
+            // CRO-198: previously O(N^3).
+            ("price_emph", |n| "$1*a*".repeat(n), true),
+            (
+                "price_space_closer",
+                |n| format!("{} $b\n", "$1".repeat(n)),
+                true,
+            ),
+            (
+                "crossed_emph_prices",
+                |n| format!("*a {}* b$\n", "$1".repeat(n)),
+                true,
+            ),
+            (
+                "display_escaped",
+                |n| format!("$${}\n\n$${}\n", " \\$$".repeat(n), " \\$$".repeat(n)),
+                true,
+            ),
+            // CRO-242: many formulas previously rescanned nested_styles from span 0.
+            ("many_formulas", |n| "$a$\n\n".repeat(n), false),
+            (
+                "many_formulas_in_emph",
+                |n| format!("*{}*\n", "$a$ ".repeat(n)),
+                false,
+            ),
+        ];
 
-        // Inline cache with trailing space-preceded `$` and crossed emphasis.
-        let src = format!("{} $b\n", "$1".repeat(10_000));
-        let out = GfmParser.parse(&src);
-        out.map.validate(src.len()).unwrap();
-        assert!(marked(&src).is_empty());
+        for &(name, build, expect_empty) in cases {
+            let small = build(500);
+            let large = build(2_000);
+            let (out_s, steps_s) = measure_steps(&small);
+            let (out_l, steps_l) = measure_steps(&large);
+            out_s.map.validate(small.len()).unwrap();
+            out_l.map.validate(large.len()).unwrap();
+            if expect_empty {
+                assert!(
+                    out_l.map.iter().all(|s| !s.style.contains(Style::MATH)),
+                    "{name}: expected no formulas"
+                );
+            } else {
+                let count = out_l
+                    .map
+                    .iter()
+                    .filter(|s| s.style.contains(Style::MATH) && matches!(s.kind, SpanKind::Text))
+                    .count();
+                assert_eq!(count, 2_000, "{name}: expected 2000 formulas");
+            }
+            // Linear scaling gives ~4x for 4x input; quadratic gives ~16x.
+            assert!(
+                steps_l <= steps_s * 5,
+                "{name}: non-linear scaling: 500 -> {steps_s} steps, 2000 -> {steps_l} steps"
+            );
+        }
+    }
 
-        let src = format!("*a {}* b$\n", "$1".repeat(10_000));
-        let out = GfmParser.parse(&src);
-        out.map.validate(src.len()).unwrap();
-        assert!(marked(&src).is_empty());
+    /// Naive reference implementation matching the original unoptimized spec,
+    /// used to differentially check `find` on randomized inputs.
+    fn naive_find(src: &str, spans: &[Span]) -> Vec<Formula> {
+        fn naive_style_run(spans: &[Span], index: usize, flag: Style) -> Range<usize> {
+            let mut a = index;
+            while a > 0 && spans[a - 1].style.contains(flag) {
+                a -= 1;
+            }
+            let mut b = index;
+            while b + 1 < spans.len() && spans[b + 1].style.contains(flag) {
+                b += 1;
+            }
+            spans[a].range.start..spans[b].range.end
+        }
+        fn naive_can_mark(spans: &[Span], range: Range<usize>, hint: usize) -> bool {
+            if covers_only_allowed(spans, range.clone(), hint).is_err() {
+                return false;
+            }
+            for flag in STYLE_FLAGS {
+                let mut i = 0;
+                while i < spans.len() && spans[i].range.end <= range.start {
+                    i += 1;
+                }
+                while i < spans.len() && spans[i].range.start < range.end {
+                    if !spans[i].style.contains(flag) {
+                        i += 1;
+                        continue;
+                    }
+                    let run = naive_style_run(spans, i, flag);
+                    let inside = range.start <= run.start && run.end <= range.end;
+                    let around = run.start <= range.start && range.end <= run.end;
+                    if !inside && !around {
+                        return false;
+                    }
+                    while i < spans.len() && spans[i].range.start < run.end {
+                        i += 1;
+                    }
+                }
+            }
+            true
+        }
+        let bytes = src.as_bytes();
+        let mut out = Vec::new();
+        let mut si = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            while si < spans.len() && spans[si].range.end <= i {
+                si += 1;
+            }
+            if si >= spans.len() || spans[si].range.start > i {
+                break;
+            }
+            let span = &spans[si];
+            if !allowed(span) {
+                i = span.range.end;
+                continue;
+            }
+            if !matches!(span.kind, SpanKind::Text)
+                || bytes[i] != b'$'
+                || escaped_before(src, spans, si, i)
+            {
+                i += 1;
+                continue;
+            }
+            let formula = if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                let mut j = i + 2;
+                let mut res = None;
+                while j + 1 < bytes.len() {
+                    if bytes[j] == b'\n' && bytes[j + 1] == b'\n' {
+                        break;
+                    }
+                    if bytes[j] == b'$' && bytes[j + 1] == b'$' {
+                        let Some(sj) = span_index(spans, si, j) else {
+                            break;
+                        };
+                        if escaped_before(src, spans, sj, j) {
+                            j += 1;
+                            continue;
+                        }
+                        let body = i + 2..j;
+                        let whole = i..j + 2;
+                        if body_has_text(src, body.clone()) && naive_can_mark(spans, whole, si) {
+                            res = Some(Formula {
+                                open: i..i + 2,
+                                body,
+                                close: j..j + 2,
+                            });
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                res
+            } else {
+                let mut res = None;
+                if src[i + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace())
+                {
+                    let mut j = i + 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\n' {
+                            break;
+                        }
+                        if bytes[j] == b'$' {
+                            let Some(sj) = span_index(spans, si, j) else {
+                                break;
+                            };
+                            if escaped_before(src, spans, sj, j) {
+                                j += 1;
+                                continue;
+                            }
+                            if j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+                                j += 1;
+                                continue;
+                            }
+                            let preceded_by_space = src[..j]
+                                .chars()
+                                .next_back()
+                                .is_some_and(char::is_whitespace);
+                            let doubled = j + 1 < bytes.len() && bytes[j + 1] == b'$';
+                            if !preceded_by_space
+                                && !doubled
+                                && j > i + 1
+                                && naive_can_mark(spans, i..j + 1, si)
+                            {
+                                res = Some(Formula {
+                                    open: i..i + 1,
+                                    body: i + 1..j,
+                                    close: j..j + 1,
+                                });
+                            }
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                res
+            };
+            if let Some(formula) = formula {
+                i = formula.close.end;
+                out.push(formula);
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
 
-        // Display scanner with many escaped `\$$` and unclosed `$$`.
-        let src = format!(
-            "$${}\n\n$${}\n",
-            " \\$$".repeat(3_000),
-            " \\$$".repeat(3_000)
-        );
-        let out = GfmParser.parse(&src);
-        out.map.validate(src.len()).unwrap();
-        assert!(marked(&src).is_empty());
-
-        // CRO-242: many formulas previously rescanned nested_styles from span 0.
-        let src = "$a$\n\n".repeat(5_000);
-        let out = GfmParser.parse(&src);
-        out.map.validate(src.len()).unwrap();
-        let count = out
-            .map
-            .iter()
-            .filter(|s| s.style.contains(Style::MATH) && matches!(s.kind, SpanKind::Text))
-            .count();
-        assert_eq!(count, 5_000);
-
-        // Many formulas inside one surrounding emphasis run stay linear.
-        let src = format!("*{}*\n", "$a$ ".repeat(2_000));
-        let out = GfmParser.parse(&src);
-        out.map.validate(src.len()).unwrap();
-        let count = out
-            .map
-            .iter()
-            .filter(|s| s.style.contains(Style::MATH) && matches!(s.kind, SpanKind::Text))
-            .count();
-        assert_eq!(count, 2_000);
+    #[test]
+    fn fast_find_matches_naive_reference_on_random_inputs() {
+        const TOKENS: &[&str] = &[
+            "$", "$$", "\\$", "$1", "$a", "a$", " ", "a", "1", "*", "**", "~~", "[", "]", "(u)",
+            "`", "\n", "\n\n", "é",
+        ];
+        let mut seed = 0x51a7_9e3b_c0de_1234u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize
+        };
+        for case in 0..2_000 {
+            let len = 4 + (next() % 28);
+            let mut src = String::new();
+            for _ in 0..len {
+                src.push_str(TOKENS[next() % TOKENS.len()]);
+            }
+            let out = crate::pulldown::gfm_before_math(&src);
+            let spans: Vec<Span> = out.map.iter().collect();
+            let got = find(&src, &spans);
+            let want = naive_find(&src, &spans);
+            assert_eq!(got, want, "case {case} mismatch on {src:?}");
+        }
     }
 }

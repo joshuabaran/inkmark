@@ -3915,22 +3915,17 @@ impl App {
                     self.remember(here);
                 }
             }
-            links::Target::File { path, .. }
-                if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) =>
-            {
-                let msg = match std::fs::metadata(&path) {
-                    Ok(_) => format!("{} isn't a regular file", display_name(&path)),
-                    Err(_) => format!("{} doesn't exist", display_name(&path)),
-                };
-                self.show_hint(msg);
-            }
-            links::Target::File { path, anchor } => {
-                let jump = anchor.map(Jump::Anchor);
-                self.open_tab(path.clone(), pin);
-                if self.open_landed(&path).is_some() {
-                    self.remember_open(path, jump, Some((here, Travel::Follow)));
+            links::Target::File { path, anchor } => match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    let jump = anchor.map(Jump::Anchor);
+                    self.open_tab(path.clone(), pin);
+                    if self.open_landed(&path).is_some() {
+                        self.remember_open(path, jump, Some((here, Travel::Follow)));
+                    }
                 }
-            }
+                Ok(_) => self.show_hint(format!("{} isn't a regular file", display_name(&path))),
+                Err(_) => self.show_hint(format!("{} doesn't exist", display_name(&path))),
+            },
             links::Target::Refused(reason) => self.show_hint(reason),
         }
     }
@@ -4169,32 +4164,30 @@ impl App {
     /// default app.
     fn open_external(&mut self, target: impl AsRef<std::ffi::OsStr>) {
         let target = target.as_ref();
+        // Defense in depth: external URLs start with a scheme and local
+        // documents are canonicalized, so a leading `-` is never valid.
+        if !is_safe_external_target(target) {
+            self.show_hint(format!(
+                "Refused to open {}: starts with '-'",
+                Path::new(target).display()
+            ));
+            return;
+        }
         #[cfg(test)]
         {
             self.opened_urls.push(target.to_string_lossy().into_owned());
         }
         #[cfg(not(test))]
-        {
-            // Defense in depth: external URLs start with a scheme and local
-            // documents are canonicalized, so a leading `-` is never valid.
-            if target.as_encoded_bytes().starts_with(b"-") {
-                self.show_hint(format!(
-                    "Refused to open {}: starts with '-'",
+        match std::process::Command::new("xdg-open").arg(target).spawn() {
+            // Reaped on a thread so it doesn't linger as a zombie.
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+            }
+            Err(e) => {
+                self.error = Some(format!(
+                    "Couldn't open {}: {e}",
                     Path::new(target).display()
                 ));
-                return;
-            }
-            match std::process::Command::new("xdg-open").arg(target).spawn() {
-                // Reaped on a thread so it doesn't linger as a zombie.
-                Ok(mut child) => {
-                    std::thread::spawn(move || child.wait());
-                }
-                Err(e) => {
-                    self.error = Some(format!(
-                        "Couldn't open {}: {e}",
-                        Path::new(target).display()
-                    ));
-                }
             }
         }
     }
@@ -4612,6 +4605,12 @@ fn display_name(path: &Path) -> String {
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
+}
+
+/// External targets passed to `xdg-open` must never start with `-`, which
+/// could be parsed as an option flag.
+fn is_safe_external_target(target: &std::ffi::OsStr) -> bool {
+    !target.as_encoded_bytes().starts_with(b"-")
 }
 
 /// A small dialog asking for a name. Returns (submit, cancel); Enter
@@ -8177,6 +8176,18 @@ mod tests {
             app.opened_urls,
             vec![dash_pdf.canonicalize().unwrap().display().to_string()]
         );
+
+        // Defense-in-depth guard refuses any leading-dash external target directly.
+        assert!(!is_safe_external_target(std::ffi::OsStr::new("--help")));
+        assert!(is_safe_external_target(std::ffi::OsStr::new(
+            "/tmp/--help.pdf"
+        )));
+        assert!(is_safe_external_target(std::ffi::OsStr::new(
+            "https://example.org"
+        )));
+        app.open_external("--help");
+        assert_eq!(app.opened_urls.len(), 1);
+        assert!(app.hint.as_ref().unwrap().0.contains("starts with '-'"));
     }
 
     #[test]

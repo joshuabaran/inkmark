@@ -17,6 +17,21 @@ const EXCLUDED: [Style; 6] = [
     Style::HTML,
 ];
 
+#[cfg(test)]
+thread_local! {
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn tick() {
+    STEPS.with(|s| s.set(s.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn tick() {}
+
 pub(crate) fn mark(src: &str, map: &mut SourceMap) {
     let spans: Vec<Span> = map.iter().collect();
     // GFM recognizes autolinks on the raw text, before emphasis or entities
@@ -135,6 +150,7 @@ pub(crate) fn find(src: &str, range: Range<usize>) -> Vec<Range<usize>> {
     // the same run before the second-to-last segment.
     let mut failed_domain_until = 0;
     while i < b.len() {
+        tick();
         let abs = range.start + i;
         // `www.` is literal; only URL schemes are case-insensitive.
         let found = if b[i..].starts_with(b"www.") && preceded_ok(src, abs) {
@@ -232,6 +248,7 @@ fn domain_end(b: &[u8], start: usize) -> Result<usize, usize> {
         let seg_start = end;
         let mut has_underscore = false;
         while end < b.len() && is_domain_char(b[end]) {
+            tick();
             if b[end] == b'_' {
                 has_underscore = true;
             }
@@ -268,6 +285,7 @@ fn domain_end(b: &[u8], start: usize) -> Result<usize, usize> {
 fn path_end(b: &[u8], from: usize) -> usize {
     let mut end = from;
     while end < b.len() && !b[end].is_ascii_whitespace() && b[end] != b'<' {
+        tick();
         end += 1;
     }
     end
@@ -278,6 +296,7 @@ fn path_end(b: &[u8], from: usize) -> usize {
 fn trim_trailing(b: &[u8], start: usize, mut end: usize) -> usize {
     let mut parens: Option<(usize, usize)> = None;
     loop {
+        tick();
         let Some(&last) = b[start..end].last() else {
             return end;
         };
@@ -288,6 +307,7 @@ fn trim_trailing(b: &[u8], start: usize, mut end: usize) -> usize {
                     let mut open = 0usize;
                     let mut close = 0usize;
                     for &c in &b[start..end] {
+                        tick();
                         if c == b'(' {
                             open += 1;
                         } else if c == b')' {
@@ -480,17 +500,24 @@ mod tests {
         assert_eq!(links("www._www.a_b.com"), Vec::<&str>::new());
     }
 
+    fn measure_links(text: &str) -> (Vec<&str>, usize) {
+        STEPS.with(|s| s.set(0));
+        let found = links(text);
+        let steps = STEPS.with(std::cell::Cell::get);
+        (found, steps)
+    }
+
     #[test]
-    fn pathological_autolink_inputs_stay_linear() {
+    fn pathological_autolink_inputs_scale_linearly() {
         // CRO-203 vector 1: trailing unbalanced `)` previously rescanned O(N^2).
-        let trailing = format!("https://a.b/{}", ")".repeat(100_000));
+        let trailing = format!("https://a.b/{}", ")".repeat(20_000));
         assert_eq!(links(&trailing), vec!["https://a.b/"]);
 
-        let balanced = format!("https://a.b/(ok){}", ")".repeat(100_000));
+        let balanced = format!("https://a.b/(ok){}", ")".repeat(20_000));
         assert_eq!(links(&balanced), vec!["https://a.b/(ok)"]);
 
         // CRO-203 vector 2: repeated `www._` previously retried domain_end O(K^2).
-        let repeated = "www._".repeat(20_000);
+        let repeated = "www._".repeat(10_000);
         assert!(links(&repeated).is_empty());
 
         let repeated_then_valid = format!("{repeated}www.example.com");
@@ -498,5 +525,34 @@ mod tests {
             links(&repeated_then_valid),
             vec![repeated_then_valid.as_str()]
         );
+
+        type Case = (&'static str, fn(usize) -> String);
+        let cases: &[Case] = &[
+            ("trailing_parens", |n| {
+                format!("https://a.b/{}", ")".repeat(n))
+            }),
+            ("trailing_paren_dot", |n| {
+                format!("https://a.b/{}", ").".repeat(n))
+            }),
+            ("trailing_entity", |n| {
+                format!("https://a.b/{}", "&a;".repeat(n))
+            }),
+            ("www_underscore", |n| "www._".repeat(n)),
+            ("underscore_www", |n| "_www.".repeat(n)),
+            ("paren_www", |n| "(www.".repeat(n)),
+            ("email_dots", |n| format!("{}@", "a.".repeat(n))),
+            ("email_at_runs", |n| "a@".repeat(n)),
+        ];
+
+        for &(name, build) in cases {
+            let small = build(1_000);
+            let large = build(4_000);
+            let (_, steps_s) = measure_links(&small);
+            let (_, steps_l) = measure_links(&large);
+            assert!(
+                steps_l <= steps_s * 5,
+                "{name}: non-linear scaling: 1000 -> {steps_s} steps, 4000 -> {steps_l} steps"
+            );
+        }
     }
 }
