@@ -130,17 +130,37 @@ pub(crate) fn find(src: &str, range: Range<usize>) -> Vec<Range<usize>> {
     let mut i = 0;
     // No link may start inside the previous one.
     let mut floor = 0;
+    // Domain runs that failed because of `_` in the last two segments (or too
+    // few segments) cannot produce a valid domain from any earlier start inside
+    // the same run before the second-to-last segment.
+    let mut failed_domain_until = 0;
     while i < b.len() {
         let abs = range.start + i;
         // `www.` is literal; only URL schemes are case-insensitive.
         let found = if b[i..].starts_with(b"www.") && preceded_ok(src, abs) {
-            domain_end(b, i).map(|end| path_end(b, end))
+            if i < failed_domain_until {
+                None
+            } else {
+                match domain_end(b, i) {
+                    Ok(end) => Some(path_end(b, end)),
+                    Err(skip_until) => {
+                        failed_domain_until = failed_domain_until.max(skip_until);
+                        None
+                    }
+                }
+            }
         } else if let Some(scheme) = [&b"https://"[..], b"http://", b"ftp://"]
             .into_iter()
             .find(|s| starts_with_ci(&b[i..], s))
             && preceded_ok(src, abs)
         {
-            domain_end(b, i + scheme.len()).map(|end| path_end(b, end))
+            match domain_end(b, i + scheme.len()) {
+                Ok(end) => Some(path_end(b, end)),
+                Err(skip_until) => {
+                    failed_domain_until = failed_domain_until.max(skip_until);
+                    None
+                }
+            }
         } else if b[i] == b'@' {
             email(b, i, floor).map(|(start, end)| {
                 // Email links start at the local part, before `i`.
@@ -199,32 +219,49 @@ fn is_domain_char(c: u8) -> bool {
 
 /// End of a valid domain starting at `start`: segments of alphanumerics,
 /// `_` and `-` separated by periods, at least one period, and no `_` in the
-/// last two segments.
-fn domain_end(b: &[u8], start: usize) -> Option<usize> {
+/// last two segments. On failure, returns the byte offset before which no
+/// later `www.` inside the same contiguous domain run can succeed.
+fn domain_end(b: &[u8], start: usize) -> Result<usize, usize> {
     let mut end = start;
-    let mut segments: Vec<Range<usize>> = Vec::new();
+    let mut seg_count = 0usize;
+    let mut prev_seg_start = start;
+    let mut curr_seg_start = start;
+    let mut prev_has_underscore = false;
+    let mut curr_has_underscore = false;
     loop {
         let seg_start = end;
+        let mut has_underscore = false;
         while end < b.len() && is_domain_char(b[end]) {
+            if b[end] == b'_' {
+                has_underscore = true;
+            }
             end += 1;
         }
         if end == seg_start {
             break;
         }
-        segments.push(seg_start..end);
+        prev_seg_start = curr_seg_start;
+        curr_seg_start = seg_start;
+        prev_has_underscore = curr_has_underscore;
+        curr_has_underscore = has_underscore;
+        seg_count += 1;
         if end + 1 < b.len() && b[end] == b'.' && is_domain_char(b[end + 1]) {
             end += 1;
         } else {
             break;
         }
     }
-    if segments.len() < 2 {
-        return None;
+    if seg_count < 2 {
+        return Err(end);
     }
-    let tail_ok = segments[segments.len() - 2..]
-        .iter()
-        .all(|s| !b[s.clone()].contains(&b'_'));
-    tail_ok.then_some(end)
+    if !prev_has_underscore && !curr_has_underscore {
+        Ok(end)
+    } else {
+        // Any start before the second-to-last segment shares the same final
+        // two segments and must also fail. A start inside the second-to-last
+        // segment (e.g. `www._www.com` -> `www.com`) may still succeed.
+        Err(prev_seg_start)
+    }
 }
 
 /// A link's path runs until whitespace or `<`.
@@ -239,6 +276,7 @@ fn path_end(b: &[u8], from: usize) -> usize {
 /// Trailing punctuation, unbalanced `)` and an entity-like `&name;` at the
 /// end aren't part of the link.
 fn trim_trailing(b: &[u8], start: usize, mut end: usize) -> usize {
+    let mut parens: Option<(usize, usize)> = None;
     loop {
         let Some(&last) = b[start..end].last() else {
             return end;
@@ -246,10 +284,20 @@ fn trim_trailing(b: &[u8], start: usize, mut end: usize) -> usize {
         match last {
             b'?' | b'!' | b'.' | b',' | b':' | b'*' | b'_' | b'~' => end -= 1,
             b')' => {
-                let link = &b[start..end];
-                let open = link.iter().filter(|&&c| c == b'(').count();
-                let close = link.iter().filter(|&&c| c == b')').count();
-                if close > open {
+                let (open, close) = parens.get_or_insert_with(|| {
+                    let mut open = 0usize;
+                    let mut close = 0usize;
+                    for &c in &b[start..end] {
+                        if c == b'(' {
+                            open += 1;
+                        } else if c == b')' {
+                            close += 1;
+                        }
+                    }
+                    (open, close)
+                });
+                if *close > *open {
+                    *close -= 1;
                     end -= 1;
                 } else {
                     return end;
@@ -424,5 +472,31 @@ mod tests {
         let out = GfmParser.parse("*see www.x.com*\n");
         out.map.validate(16).unwrap();
         assert_eq!(linked("*see www.x.com*\n"), vec!["www.x.com"]);
+    }
+
+    #[test]
+    fn underscored_domain_suffix_still_matches_valid_inner_url() {
+        assert_eq!(links("www._www.com"), vec!["www.com"]);
+        assert_eq!(links("www._www.a_b.com"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn pathological_autolink_inputs_stay_linear() {
+        // CRO-203 vector 1: trailing unbalanced `)` previously rescanned O(N^2).
+        let trailing = format!("https://a.b/{}", ")".repeat(100_000));
+        assert_eq!(links(&trailing), vec!["https://a.b/"]);
+
+        let balanced = format!("https://a.b/(ok){}", ")".repeat(100_000));
+        assert_eq!(links(&balanced), vec!["https://a.b/(ok)"]);
+
+        // CRO-203 vector 2: repeated `www._` previously retried domain_end O(K^2).
+        let repeated = "www._".repeat(20_000);
+        assert!(links(&repeated).is_empty());
+
+        let repeated_then_valid = format!("{repeated}www.example.com");
+        assert_eq!(
+            links(&repeated_then_valid),
+            vec![repeated_then_valid.as_str()]
+        );
     }
 }
