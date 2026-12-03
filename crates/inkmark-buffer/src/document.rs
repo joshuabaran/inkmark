@@ -80,8 +80,8 @@ impl Document {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, OpenError> {
         let path = path.as_ref();
-        let stamp = DiskStamp::of(path)?;
-        let (text, encoding) = file::decode(std::fs::read(path)?)?;
+        let (bytes, stamp) = file::read_regular_bounded(path, file::MAX_FILE_BYTES)?;
+        let (text, encoding) = file::decode(bytes)?;
         Ok(Self {
             encoding,
             path: Some(path.to_path_buf()),
@@ -690,5 +690,33 @@ mod tests {
         std::fs::rename(&new, &newer).unwrap();
         doc.moved_to(&newer, false);
         assert_eq!(doc.disk_status().unwrap(), DiskStatus::Modified);
+    }
+
+    #[test]
+    fn open_refuses_fifo_and_dev_zero() {
+        assert!(matches!(
+            Document::open("/dev/zero"),
+            Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.md");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Document::open(&fifo));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("Document::open on FIFO should return immediately without blocking");
+        assert!(matches!(
+            result,
+            Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
     }
 }

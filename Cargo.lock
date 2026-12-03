@@ -1984,6 +1984,7 @@ dependencies = [
  "proptest",
  "regex-cursor",
  "ropey",
+ "rustix 1.1.6",
  "tempfile",
 ]
 
