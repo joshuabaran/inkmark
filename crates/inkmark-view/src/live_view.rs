@@ -79,7 +79,7 @@ impl Body {
         let at = vec2(local.x, local.y - self.seg_tops[seg]);
         let (d, upstream) = self.geometry[seg].hit_affine(at);
         if let Some(src) =
-            crate::math::formula_hit(&self.layout.segments[seg], &self.geometry[seg], at.x, d)
+            crate::math::formula_hit(&self.layout.segments[seg], &self.geometry[seg], at, d)
         {
             return (src, false);
         }
@@ -597,7 +597,6 @@ impl LiveView {
         self.focused = response.has_focus();
 
         self.ctx = Some(ui.ctx().clone());
-        self.math.begin_frame();
         let ppp = ui.ctx().pixels_per_point();
         let config_for = |width: f32| TextConfig {
             monospace: false,
@@ -623,6 +622,7 @@ impl LiveView {
         if state.output().map.len() != doc.len() {
             return response;
         }
+        self.math.begin_frame();
         if let Some(images) = &self.images {
             images.begin_frame();
         }
@@ -1228,28 +1228,26 @@ impl LiveView {
     /// `[label]`, or as much of the label as fits in `width` followed by
     /// an ellipsis.
     fn fit_marker(&mut self, label: &str, width: f32) -> String {
-        let fits =
-            |this: &mut Self, text: &str| this.text.geometry(text).caret_x(0, text.len()) <= width;
-        let full = format!("[{label}]");
-        if fits(self, &full) {
-            return full;
-        }
-        let chars: Vec<char> = label.chars().collect();
-        for n in (1..chars.len()).rev() {
-            let short = format!("[{}…]", chars[..n].iter().collect::<String>());
-            if fits(self, &short) {
-                return short;
-            }
-        }
-        "[…]".into()
+        fit_marker_with(label, |text| {
+            self.text.geometry(text).caret_x(0, text.len()) <= width
+        })
     }
 
     fn paint_for(&self, wrap: f32) -> crate::math::Paint {
+        let max_side = self
+            .ctx
+            .as_ref()
+            .map(|ctx| {
+                u32::try_from(ctx.input(|i| i.max_texture_side)).unwrap_or(crate::math::MAX_SIDE)
+            })
+            .filter(|&s| s > 0)
+            .map_or(crate::math::MAX_SIDE, |s| s.min(crate::math::MAX_SIDE));
         crate::math::Paint {
             wrap,
             color: self.theme.text,
             row: self.text.row_height().max(self.line_height).max(1.0),
             ppp: self.text.pixels_per_point().max(0.01),
+            max_side,
         }
     }
 
@@ -3019,7 +3017,6 @@ impl LiveView {
         self.focused = false;
         self.preedit.clear();
         self.ctx = Some(ui.ctx().clone());
-        self.math.begin_frame();
         let shows_image = parse
             .map
             .iter()
@@ -3048,6 +3045,7 @@ impl LiveView {
             self.text.end_frame(GlyphMeshes::default(), &painter);
             return response;
         }
+        self.math.begin_frame();
         let pieces = self.layout_snippet(doc, parse, width);
         let height = pieces
             .iter()
@@ -3372,6 +3370,52 @@ fn list_marker(
     ["•", "◦", "▪"][depth.saturating_sub(1) % 3].to_owned()
 }
 
+/// Maximum prefix grapheme clusters and bytes considered for a footnote gutter
+/// marker so 999-byte footnote labels (including long combining-mark sequences)
+/// cannot thrash the line cache (`CRO-204`).
+const MAX_MARKER_GRAPHEMES: usize = 64;
+const MAX_MARKER_BYTES: usize = 256;
+
+fn fit_marker_with(label: &str, mut fits: impl FnMut(&str) -> bool) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let grapheme_ends: Vec<usize> = label
+        .grapheme_indices(true)
+        .map(|(i, g)| i + g.len())
+        .take(MAX_MARKER_GRAPHEMES)
+        .take_while(|&end| end <= MAX_MARKER_BYTES)
+        .collect();
+    let truncated = grapheme_ends.last().copied().unwrap_or(0) < label.len();
+    if !truncated {
+        let full = format!("[{label}]");
+        if fits(&full) {
+            return full;
+        }
+    }
+    let mut hi = if truncated {
+        grapheme_ends.len()
+    } else {
+        grapheme_ends.len().saturating_sub(1)
+    };
+    let mut lo = 1usize;
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let short = format!("[{}…]", &label[..grapheme_ends[mid - 1]]);
+        if fits(&short) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best == 0 {
+        "[…]".into()
+    } else {
+        format!("[{}…]", &label[..grapheme_ends[best - 1]])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use inkmark_parse::{MarkdownParser, PulldownParser};
@@ -3662,5 +3706,138 @@ mod tests {
             assert_eq!(view.checkboxes.len(), 0);
         }
         assert!(saw_mark, "the task sample did not paint");
+    }
+
+    #[test]
+    fn fit_marker_caps_and_binary_searches_long_labels() {
+        // CRO-204: 999-char footnote labels must never linearly shape every
+        // prefix or blow up the line cache.
+        let long_ascii = "a".repeat(999);
+        let mut probes = 0usize;
+        let out = fit_marker_with(&long_ascii, |s| {
+            probes += 1;
+            s.chars().count() <= 6
+        });
+        assert_eq!(out, "[aaa…]");
+        assert!(
+            probes <= 7,
+            "expected O(log 64) probes on 999-char label, got {probes}"
+        );
+
+        // Short label that fits returns `[label]` in a single probe.
+        let mut short_probes = 0usize;
+        assert_eq!(
+            fit_marker_with("fn1", |s| {
+                short_probes += 1;
+                s.chars().count() <= 6
+            }),
+            "[fn1]"
+        );
+        assert_eq!(short_probes, 1);
+
+        // Truncation respects grapheme cluster boundaries (never splits
+        // combining marks or ZWJ sequences), and a giant combining-mark
+        // cluster is rejected without invoking shaping.
+        use unicode_segmentation::UnicodeSegmentation;
+        assert_eq!(
+            fit_marker_with("e\u{0301}abc", |s| s.graphemes(true).count() <= 4),
+            "[e\u{0301}…]"
+        );
+        assert_eq!(
+            fit_marker_with("👨\u{200d}👩\u{200d}👧\u{200d}👦ab", |s| {
+                s.graphemes(true).count() <= 4
+            }),
+            "[👨\u{200d}👩\u{200d}👧\u{200d}👦…]"
+        );
+        let giant_cluster = format!("a{}", "\u{0301}".repeat(500));
+        let mut cluster_probes = 0usize;
+        assert_eq!(
+            fit_marker_with(&giant_cluster, |_| {
+                cluster_probes += 1;
+                true
+            }),
+            "[…]"
+        );
+        assert_eq!(cluster_probes, 0);
+
+        // Verify with real TextRenderer shaping on ASCII and multibyte UTF-8.
+        let ctx = egui::Context::default();
+        let mut view = LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("fn"));
+        view.text.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: view.font_size,
+                line_height: view.line_height,
+                wrap_width: Some(400.0),
+            },
+            1.0,
+        );
+        let width = FOOTNOTE_INDENT - 6.0;
+        assert_eq!(view.fit_marker("1", width), "[1]");
+        for label in [long_ascii, "界".repeat(999)] {
+            let marker = view.fit_marker(&label, width);
+            assert!(
+                marker.starts_with('[') && marker.ends_with("…]"),
+                "{marker}"
+            );
+            if marker != "[…]" {
+                let drawn = view.text.geometry(&marker).caret_x(0, marker.len());
+                assert!(drawn <= width, "marker {marker} width {drawn} > {width}");
+                // One more character must exceed width, confirming exact fit.
+                let prefix_chars = marker.chars().count() - 3; // strip `[`, `…`, `]`
+                let next_prefix: String = label.chars().take(prefix_chars + 1).collect();
+                let next = format!("[{next_prefix}…]");
+                let next_w = view.text.geometry(&next).caret_x(0, next.len());
+                assert!(
+                    next_w > width,
+                    "expected {next} ({next_w}) to exceed {width} (chose {marker})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_click_below_inline_formula_does_not_hijack_caret() {
+        // CRO-219: clicking a wrapped row below an inline formula at the same
+        // x-coordinate must place the caret on the clicked row, not jump into
+        // the formula on the row above.
+        use inkmark_parse::GfmParser;
+
+        let ctx = egui::Context::default();
+        let mut view = LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("hit"));
+        let width = 180.0;
+        view.text.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: view.font_size,
+                line_height: view.line_height,
+                wrap_width: Some(width),
+            },
+            1.0,
+        );
+        let src = "See $E=mc^2$ and then plenty of wrapped prose on the second line here.\n";
+        view.selection = Selection::caret(src.len());
+        let doc = Document::from_text(src);
+        let parse = GfmParser.parse(src);
+        let placed = view.place(
+            &doc,
+            &parse,
+            parse.blocks.leaves_from(0).next().unwrap(),
+            width,
+        );
+        let seg = &placed.body.layout.segments[0];
+        let geo = &placed.body.geometry[0];
+        assert!(geo.rows.len() >= 2, "expected wrapped paragraph");
+        let math = &seg.maths[0];
+        let formula_box =
+            crate::math::formula_rect(geo, math.display.clone(), vec2(10.0, 10.0)).expect("rect");
+        let row1 = &geo.rows[1];
+        let click_row1 = vec2(formula_box.center().x, row1.top + row1.height * 0.5);
+        let (offset, _) = placed.body.hit(click_row1);
+        assert!(
+            offset > math.source.end,
+            "click on wrapped row 1 landed inside/before row 0 formula: offset={offset}, formula={:?}",
+            math.source
+        );
     }
 }

@@ -92,3 +92,26 @@ pub(crate) fn middle_clicked_link(
 pub use code_view::CodeView;
 pub use lines::ScrollPos;
 pub use live_view::LiveView;
+
+thread_local! {
+    static CATCHING_PANIC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// True on a thread currently inside a `catch_unwind` boundary around a
+/// third-party decoder (LaTeX/SVG/image), so the app's panic hook can record a
+/// single line without capturing a full backtrace on the UI thread.
+pub fn is_catching_panic() -> bool {
+    CATCHING_PANIC.with(|depth| depth.get() > 0)
+}
+
+pub(crate) fn catch_decoder_panic<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CATCHING_PANIC.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+    CATCHING_PANIC.with(|depth| depth.set(depth.get() + 1));
+    let _guard = Guard;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+}

@@ -529,7 +529,7 @@ fn serve(shared: Arc<Shared>, ctx: egui::Context) {
         }
         let max_side = ctx.input(|i| i.max_texture_side) as u32;
         // A decoder bug on a bad file must not take the thread down.
-        let decoded = std::panic::catch_unwind(|| decode(&job.path, MAX_DIMENSION.min(max_side)))
+        let decoded = crate::catch_decoder_panic(|| decode(&job.path, MAX_DIMENSION.min(max_side)))
             .unwrap_or_else(|_| Err("the image decoder crashed on this file".into()));
         if !still_wanted(&shared, &job) {
             continue;

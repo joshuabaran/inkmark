@@ -15,7 +15,20 @@ use crate::live_layout::{LeafLayout, Segment};
 /// Inline formulas sit in the text row. Display formulas take a taller row.
 const INLINE_OF_ROW: f32 = 0.9;
 const DISPLAY_ROWS: f32 = 2.2;
-const MAX_SIDE: u32 = 4096;
+pub(crate) const MAX_SIDE: u32 = 4096;
+/// Maximum LaTeX source length rasterized on the UI thread. Longer formulas
+/// fall back to showing their raw source rather than stalling layout.
+pub(crate) const MAX_TEX_BYTES: usize = 2 * 1024;
+/// Maximum SVG payload size passed to `usvg`.
+const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum pixel count for a single rasterized formula (~16 MiB RGBA).
+const MAX_RASTER_PIXELS: u64 = 4_000_000;
+/// Total resident RGBA byte budget across cached formula bitmaps/textures.
+const MATH_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+/// Hard cap on cached entries (applied independently to ready slots and failed keys).
+const MAX_CACHED_SLOTS: usize = 512;
+
+const _: () = assert!(MAX_RASTER_PIXELS * 4 <= MATH_BYTE_BUDGET as u64);
 
 /// What the gap is sized against. The same values must be used to paint.
 #[derive(Clone, Copy)]
@@ -24,6 +37,7 @@ pub(crate) struct Paint {
     pub color: Color32,
     pub row: f32,
     pub ppp: f32,
+    pub max_side: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -33,6 +47,7 @@ struct Key {
     rgba: [u8; 4],
     target_px: u32,
     max_px: u32,
+    max_side: u32,
 }
 
 struct Slot {
@@ -41,23 +56,47 @@ struct Slot {
     texture: Option<TextureHandle>,
 }
 
-enum Cached {
-    Ready(Slot),
-    Failed,
-}
-
 struct Stored {
     /// Frame that last laid this formula out or painted it.
     used: u64,
-    body: Cached,
+    /// Monotonic access sequence for LRU eviction within the byte/slot budget.
+    last_used: u64,
+    /// Resident RGBA bytes accounted against `MathCache::budget`.
+    bytes: usize,
+    slot: Slot,
 }
 
-#[derive(Default)]
+struct FailedEntry {
+    used: u64,
+    last_used: u64,
+}
+
 pub(crate) struct MathCache {
     slots: HashMap<Key, Stored>,
+    /// Failed or panicking formulas remembered by `(tex, display)` only so
+    /// resize, zoom, or theme changes never re-run failing/panicking inputs.
+    failed: HashMap<(String, bool), FailedEntry>,
+    bytes: usize,
+    budget: usize,
+    max_slots: usize,
     /// Bumped from the live pane once per frame. Zero until then, so a
     /// headless layout keeps what it rasterized.
     frame: u64,
+    clock: u64,
+}
+
+impl Default for MathCache {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+            failed: HashMap::new(),
+            bytes: 0,
+            budget: MATH_BYTE_BUDGET,
+            max_slots: MAX_CACHED_SLOTS,
+            frame: 0,
+            clock: 0,
+        }
+    }
 }
 
 impl MathCache {
@@ -66,7 +105,15 @@ impl MathCache {
     pub(crate) fn begin_frame(&mut self) {
         self.frame = self.frame.saturating_add(1);
         let previous = self.frame - 1;
-        self.slots.retain(|_, slot| slot.used >= previous);
+        let bytes = &mut self.bytes;
+        self.slots.retain(|_, slot| {
+            let keep = slot.used >= previous;
+            if !keep {
+                *bytes = bytes.saturating_sub(slot.bytes);
+            }
+            keep
+        });
+        self.failed.retain(|_, entry| entry.used >= previous);
     }
 
     /// Widen each formula's stand-in to its drawing. Returns the source
@@ -100,10 +147,10 @@ impl MathCache {
 
     /// Point size of a formula already prepared for `paint`, if it parsed.
     pub(crate) fn size(&self, tex: &str, display: bool, paint: &Paint) -> Option<Vec2> {
-        match &self.slots.get(&key(tex, display, paint))?.body {
-            Cached::Ready(slot) => Some(slot.size),
-            Cached::Failed => None,
+        if tex.len() > MAX_TEX_BYTES {
+            return None;
         }
+        Some(self.slots.get(&key(tex, display, paint))?.slot.size)
     }
 
     /// The formula's texture, uploaded on first use.
@@ -114,69 +161,202 @@ impl MathCache {
         display: bool,
         paint: &Paint,
     ) -> Option<(TextureHandle, Vec2)> {
+        if tex.len() > MAX_TEX_BYTES {
+            return None;
+        }
         let key = key(tex, display, paint);
+        self.clock = self.clock.wrapping_add(1);
         let stored = self.slots.get_mut(&key)?;
         stored.used = self.frame;
-        let Cached::Ready(slot) = &mut stored.body else {
-            return None;
-        };
-        if slot.texture.is_none() {
-            let image = slot.image.take()?;
-            slot.texture = Some(ctx.load_texture(
+        stored.last_used = self.clock;
+        if stored.slot.texture.is_none() {
+            let image = stored.slot.image.take()?;
+            stored.slot.texture = Some(ctx.load_texture(
                 format!("inkmark-math-{}-{}", key.target_px, key.max_px),
                 image,
                 TextureOptions::LINEAR,
             ));
         }
-        Some((slot.texture.clone()?, slot.size))
+        Some((stored.slot.texture.clone()?, stored.slot.size))
     }
 
     fn prepare(&mut self, tex: &str, display: bool, paint: &Paint) -> Option<Vec2> {
+        self.prepare_with(tex, display, paint, raster)
+    }
+
+    fn prepare_with<F>(
+        &mut self,
+        tex: &str,
+        display: bool,
+        paint: &Paint,
+        render: F,
+    ) -> Option<Vec2>
+    where
+        F: FnOnce(&str, bool, &Paint) -> Option<(ColorImage, Vec2)>,
+    {
+        if tex.len() > MAX_TEX_BYTES {
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        if !self.failed.is_empty()
+            && let Some(entry) = self.failed.get_mut(&(tex.to_owned(), display))
+        {
+            entry.used = self.frame;
+            entry.last_used = self.clock;
+            return None;
+        }
         let key = key(tex, display, paint);
         if let Some(stored) = self.slots.get_mut(&key) {
             stored.used = self.frame;
-            return match &stored.body {
-                Cached::Ready(slot) => Some(slot.size),
-                Cached::Failed => None,
-            };
+            stored.last_used = self.clock;
+            return Some(stored.slot.size);
         }
-        let cached = match raster(tex, display, paint) {
-            Some((image, size)) => Cached::Ready(Slot {
-                size,
-                image: Some(image),
-                texture: None,
-            }),
-            None => Cached::Failed,
+        if self.budget == 0 || self.max_slots == 0 || !self.make_room(1) {
+            return None;
+        }
+        let Some((image, size)) = run_guarded(|| render(tex, display, paint)) else {
+            self.record_failed(key.tex, display);
+            return None;
         };
-        let size = match &cached {
-            Cached::Ready(slot) => Some(slot.size),
-            Cached::Failed => None,
-        };
+        let entry_bytes = image
+            .width()
+            .saturating_mul(image.height())
+            .saturating_mul(4);
+        if entry_bytes > self.budget {
+            // Larger than the entire cache budget on its own: cache the
+            // failure so it is not rasterized again every frame.
+            self.record_failed(key.tex, display);
+            return None;
+        }
+        if !self.make_room(entry_bytes) {
+            // Current-frame entries fill the budget; fall back to raw source
+            // for this formula instead of evicting already-visible formulas.
+            return None;
+        }
+        self.bytes = self.bytes.saturating_add(entry_bytes);
         self.slots.insert(
             key,
             Stored {
                 used: self.frame,
-                body: cached,
+                last_used: self.clock,
+                bytes: entry_bytes,
+                slot: Slot {
+                    size,
+                    image: Some(image),
+                    texture: None,
+                },
             },
         );
-        size
+        Some(size)
+    }
+
+    /// Evicts entries from earlier frames (or any entry in headless `frame == 0`
+    /// mode) until `needed` bytes and one slot are available. Never evicts
+    /// entries already used in the current frame (`used == self.frame`).
+    fn make_room(&mut self, needed: usize) -> bool {
+        while self.bytes.saturating_add(needed) > self.budget || self.slots.len() >= self.max_slots
+        {
+            let victim = self
+                .slots
+                .iter()
+                .filter(|(_, s)| self.frame == 0 || s.used < self.frame)
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
+                return false;
+            };
+            if let Some(removed) = self.slots.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+        true
+    }
+
+    fn record_failed(&mut self, tex: String, display: bool) {
+        if self.max_slots == 0 {
+            return;
+        }
+        while self.failed.len() >= self.max_slots {
+            let victim = self
+                .failed
+                .iter()
+                .min_by_key(|(_, f)| {
+                    (
+                        u8::from(self.frame > 0 && f.used == self.frame),
+                        f.last_used,
+                    )
+                })
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.failed.remove(&victim);
+        }
+        self.failed.insert(
+            (tex, display),
+            FailedEntry {
+                used: self.frame,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn stored(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    fn failed_count(&self) -> usize {
+        self.failed.len()
+    }
+
+    #[cfg(test)]
+    fn resident_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    fn set_limits(&mut self, budget: usize, max_slots: usize) {
+        self.budget = budget;
+        self.max_slots = max_slots;
+    }
+}
+
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+fn side_cap(paint: &Paint) -> u32 {
+    if paint.max_side == 0 {
+        MAX_SIDE
+    } else {
+        paint.max_side.min(MAX_SIDE)
     }
 }
 
 fn key(tex: &str, display: bool, paint: &Paint) -> Key {
+    let row = finite_or(paint.row, 16.0).max(1.0);
+    let wrap = finite_or(paint.wrap, 400.0).max(1.0);
+    let ppp = finite_or(paint.ppp, 1.0).max(0.01);
+    let cap = side_cap(paint);
     let target_pt = if display {
-        paint.row * DISPLAY_ROWS
+        row * DISPLAY_ROWS
     } else {
-        paint.row * INLINE_OF_ROW
+        row * INLINE_OF_ROW
     };
-    let ppp = paint.ppp.max(0.01);
     Key {
         tex: tex.to_owned(),
         display,
         rgba: paint.color.to_array(),
-        target_px: (target_pt * ppp).round().max(1.0) as u32,
-        max_px: (paint.wrap * ppp).round().clamp(1.0, MAX_SIDE as f32) as u32,
+        target_px: (target_pt * ppp).round().clamp(1.0, cap as f32) as u32,
+        max_px: (wrap * ppp).round().clamp(1.0, cap as f32) as u32,
+        max_side: cap,
     }
+}
+
+fn run_guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
+    crate::catch_decoder_panic(f).ok().flatten()
 }
 
 fn font() -> Option<&'static MathFont> {
@@ -195,47 +375,80 @@ fn formula_svg(tex: &str, display: bool, color: Color32, font_pt: i64) -> Option
 }
 
 fn raster(tex: &str, display: bool, paint: &Paint) -> Option<(ColorImage, Vec2)> {
+    if tex.len() > MAX_TEX_BYTES {
+        return None;
+    }
     let spec = key(tex, display, paint);
-    let target_pt = spec.target_px as f32 / paint.ppp.max(0.01);
-    let svg = formula_svg(tex, display, paint.color, target_pt.round().max(8.0) as i64)?;
-    let image = raster_svg(svg.as_bytes(), spec.target_px, spec.max_px)?;
-    let ppp = paint.ppp.max(0.01);
+    let ppp = finite_or(paint.ppp, 1.0).max(0.01);
+    let target_pt = spec.target_px as f32 / ppp;
+    let font_pt = target_pt.round().max(8.0) as i64;
+    let color = paint.color;
+    let image = run_guarded(|| {
+        let svg = formula_svg(tex, display, color, font_pt)?;
+        if svg.len() > MAX_SVG_BYTES {
+            return None;
+        }
+        raster_svg(svg.as_bytes(), spec.target_px, spec.max_px, spec.max_side)
+    })?;
     let size = vec2(image.width() as f32 / ppp, image.height() as f32 / ppp);
     Some((image, size))
 }
 
-fn raster_svg(data: &[u8], target_h: u32, max_w: u32) -> Option<ColorImage> {
+fn raster_svg(data: &[u8], target_h: u32, max_w: u32, max_side: u32) -> Option<ColorImage> {
     use resvg::{tiny_skia, usvg};
 
+    if data.len() > MAX_SVG_BYTES {
+        return None;
+    }
     let options = usvg::Options {
         fontdb: Arc::new(usvg::fontdb::Database::new()),
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_data: Box::new(|_, _, _| None),
             resolve_string: Box::new(|_, _| None),
         },
         ..Default::default()
     };
     let tree = usvg::Tree::from_data(data, &options).ok()?;
     let size = tree.size();
-    if size.width() <= 0.0 || size.height() <= 0.0 {
+    if !size.width().is_finite()
+        || !size.height().is_finite()
+        || size.width() <= 0.0
+        || size.height() <= 0.0
+    {
         return None;
     }
-    let mut scale = target_h.max(1) as f32 / size.height();
+    let cap = max_side.clamp(1, MAX_SIDE) as f32;
+    let max_w = (max_w.max(1) as f32).min(cap);
+    let mut scale = (target_h.max(1) as f32).min(cap) / size.height();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
     let mut w = (size.width() * scale).ceil().max(1.0);
-    let max_w = max_w.max(1) as f32;
     if w > max_w {
         scale *= max_w / w;
         w = max_w;
     }
     let mut h = (size.height() * scale).ceil().max(1.0);
-    let cap = MAX_SIDE as f32;
     if w > cap || h > cap {
         let k = cap / w.max(h);
         scale *= k;
-        w = (size.width() * scale).ceil().max(1.0);
-        h = (size.height() * scale).ceil().max(1.0);
+        w = (size.width() * scale).ceil().clamp(1.0, cap);
+        h = (size.height() * scale).ceil().clamp(1.0, cap);
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > MAX_RASTER_PIXELS {
+        let k = (MAX_RASTER_PIXELS as f64 / pixels as f64).sqrt() as f32;
+        scale *= k;
+        w = (size.width() * scale).floor().clamp(1.0, cap);
+        h = (size.height() * scale).floor().clamp(1.0, cap);
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
     }
     let (w, h) = (w as u32, h as u32);
+    if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > MAX_RASTER_PIXELS {
+        return None;
+    }
     let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
     resvg::render(
         &tree,
@@ -364,28 +577,34 @@ pub(crate) fn formula_rect(
 /// Where a pointer on a typeset formula lands. The left half is the
 /// formula's first byte, so a click there shows the source. The right half
 /// is the byte after it, so a drag or a shift-click can cover the formula.
-pub(crate) fn formula_hit(seg: &Segment, geo: &LineGeometry, x: f32, d: usize) -> Option<usize> {
+pub(crate) fn formula_hit(seg: &Segment, geo: &LineGeometry, at: Vec2, d: usize) -> Option<usize> {
+    let hit_row = geo
+        .rows
+        .iter()
+        .position(|r| at.y < r.top + r.height)
+        .unwrap_or(geo.rows.len().saturating_sub(1));
+    let row = geo.rows.get(hit_row)?;
     for math in &seg.maths {
         let mut union: Option<Rect> = None;
         let mut on_ink = false;
-        for row in &geo.rows {
-            for cluster in &row.clusters {
-                if cluster.end <= math.display.start || cluster.start >= math.display.end {
-                    continue;
-                }
-                let rect =
-                    Rect::from_min_size(pos2(cluster.x, row.top), vec2(cluster.w, row.height));
-                union = Some(union.map_or(rect, |u| u.union(rect)));
-                if x >= cluster.x && x < cluster.x + cluster.w {
-                    on_ink = true;
-                }
+        for cluster in &row.clusters {
+            if cluster.end <= math.display.start || cluster.start >= math.display.end {
+                continue;
+            }
+            let rect = Rect::from_min_size(pos2(cluster.x, row.top), vec2(cluster.w, row.height));
+            union = Some(union.map_or(rect, |u| u.union(rect)));
+            if at.x >= cluster.x && at.x < cluster.x + cluster.w {
+                on_ink = true;
             }
         }
+        let Some(union) = union else {
+            continue;
+        };
         let in_gap = math.display.start <= d && d < math.display.end;
         if !in_gap && !on_ink {
             continue;
         }
-        let on_the_right = union.is_some_and(|u| x >= u.center().x);
+        let on_the_right = at.x >= union.center().x;
         return Some(if on_the_right {
             math.source.end
         } else {
@@ -427,6 +646,7 @@ mod tests {
             color: Color32::BLACK,
             row: 26.0,
             ppp: 1.0,
+            max_side: MAX_SIDE,
         };
         let (image, size) = raster(r"\frac{1}{2}", true, &paint).expect("fraction");
         assert!(image.width() > 1 && image.height() > 1);
@@ -465,10 +685,330 @@ mod tests {
                 ends_in_space: false,
             }],
         };
-        assert_eq!(formula_hit(&seg, &geo, 5.0, 1), Some(10));
-        assert_eq!(formula_hit(&seg, &geo, 20.0, 2), Some(20));
+        assert_eq!(formula_hit(&seg, &geo, vec2(5.0, 5.0), 1), Some(10));
+        assert_eq!(formula_hit(&seg, &geo, vec2(20.0, 5.0), 2), Some(20));
         // The right half of the last cluster reports the gap's end byte.
-        assert_eq!(formula_hit(&seg, &geo, 24.0, 3), Some(20));
+        assert_eq!(formula_hit(&seg, &geo, vec2(24.0, 5.0), 3), Some(20));
+    }
+
+    #[test]
+    fn formula_hit_ignores_clicks_on_other_wrapped_rows() {
+        // CRO-219: clicking another visual row at the same x as an inline
+        // formula must not hijack the caret into that formula.
+        use inkmark_text::{ClusterSpan, Row};
+
+        use crate::live_layout::{MathAtom, Segment};
+
+        let seg = Segment {
+            maths: vec![
+                MathAtom {
+                    display: 3..6,
+                    source: 10..20,
+                    tex: "x".to_owned(),
+                    display_style: false,
+                },
+                MathAtom {
+                    display: 9..12,
+                    source: 30..40,
+                    tex: "y".to_owned(),
+                    display_style: false,
+                },
+            ],
+            ..Segment::default()
+        };
+        let geo = LineGeometry {
+            rows: vec![
+                Row {
+                    top: 0.0,
+                    height: 20.0,
+                    start: 0,
+                    end: 9,
+                    clusters: vec![
+                        ClusterSpan {
+                            start: 0,
+                            end: 3,
+                            x: 0.0,
+                            w: 30.0,
+                        },
+                        ClusterSpan {
+                            start: 3,
+                            end: 6,
+                            x: 30.0,
+                            w: 30.0,
+                        },
+                        ClusterSpan {
+                            start: 6,
+                            end: 9,
+                            x: 60.0,
+                            w: 30.0,
+                        },
+                    ],
+                    ends_in_space: false,
+                },
+                Row {
+                    top: 20.0,
+                    height: 20.0,
+                    start: 9,
+                    end: 15,
+                    clusters: vec![
+                        ClusterSpan {
+                            start: 9,
+                            end: 12,
+                            x: 0.0,
+                            w: 30.0,
+                        },
+                        ClusterSpan {
+                            start: 12,
+                            end: 15,
+                            x: 30.0,
+                            w: 30.0,
+                        },
+                    ],
+                    ends_in_space: false,
+                },
+            ],
+        };
+        // Row 1 below the first formula (x = 40..50, y = 30) must NOT hit it.
+        assert_eq!(formula_hit(&seg, &geo, vec2(40.0, 30.0), 13), None);
+        // Row 0 above the second formula (x = 15, y = 10) must NOT hit it.
+        assert_eq!(formula_hit(&seg, &geo, vec2(15.0, 10.0), 1), None);
+        // Clicking past the right end of Row 0 returns d == 9 (start of Row 1's
+        // formula) with upstream = true: must NOT hijack onto Row 1's formula.
+        assert_eq!(formula_hit(&seg, &geo, vec2(120.0, 10.0), 9), None);
+        // Clicking directly on each formula on its own row still hits it.
+        assert_eq!(formula_hit(&seg, &geo, vec2(35.0, 10.0), 4), Some(10));
+        assert_eq!(formula_hit(&seg, &geo, vec2(55.0, 10.0), 6), Some(20));
+        assert_eq!(formula_hit(&seg, &geo, vec2(5.0, 30.0), 10), Some(30));
+        assert_eq!(formula_hit(&seg, &geo, vec2(25.0, 30.0), 12), Some(40));
+    }
+
+    #[test]
+    fn oversized_tex_and_svg_are_rejected_without_caching() {
+        // CRO-202: formulas exceeding MAX_TEX_BYTES must be refused before
+        // running latex-rust or storing the huge string as a cache key.
+        let paint = Paint {
+            wrap: 400.0,
+            color: Color32::BLACK,
+            row: 20.0,
+            ppp: 1.0,
+            max_side: MAX_SIDE,
+        };
+        let huge_tex = "x+".repeat(MAX_TEX_BYTES / 2 + 10);
+        assert!(huge_tex.len() > MAX_TEX_BYTES);
+        let mut cache = MathCache::default();
+        assert!(cache.prepare(&huge_tex, false, &paint).is_none());
+        assert_eq!(
+            cache.stored(),
+            0,
+            "oversized formula must not allocate a cache slot"
+        );
+        assert!(raster(&huge_tex, true, &paint).is_none());
+
+        // Oversized SVG payload must be rejected before usvg parsing.
+        let huge_svg = vec![b' '; MAX_SVG_BYTES + 1];
+        assert!(raster_svg(&huge_svg, 64, 400, MAX_SIDE).is_none());
+    }
+
+    #[test]
+    fn raster_svg_clamps_to_max_side_and_pixel_budget() {
+        // CRO-202: respect GPU max_texture_side and cap single-formula pixels.
+        let square_svg =
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="4000"><rect width="4000" height="4000" fill="#000"/></svg>"##;
+        let clamped = raster_svg(square_svg, 4000, 4000, 512).expect("clamped to 512");
+        assert!(clamped.width() <= 512 && clamped.height() <= 512);
+
+        let capped = raster_svg(square_svg, 4096, 4096, MAX_SIDE).expect("capped by pixels");
+        assert!(capped.width() <= MAX_SIDE as usize && capped.height() <= MAX_SIDE as usize);
+        assert!(
+            (capped.width() as u64) * (capped.height() as u64) <= MAX_RASTER_PIXELS,
+            "single formula raster exceeded MAX_RASTER_PIXELS: {}x{}",
+            capped.width(),
+            capped.height()
+        );
+    }
+
+    #[test]
+    fn panicking_rasterizer_is_caught_and_cached_as_failed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let paint = Paint {
+            wrap: 400.0,
+            color: Color32::BLACK,
+            row: 20.0,
+            ppp: 1.0,
+            max_side: MAX_SIDE,
+        };
+        let resized = Paint {
+            wrap: 240.0,
+            color: Color32::WHITE,
+            row: 24.0,
+            ppp: 2.0,
+            max_side: MAX_SIDE,
+        };
+        let calls = AtomicUsize::new(0);
+        let saw_guard = AtomicBool::new(false);
+        let mut cache = MathCache::default();
+        assert!(!crate::is_catching_panic());
+        assert!(
+            cache
+                .prepare_with("boom", false, &paint, |_, _, _| {
+                    saw_guard.store(crate::is_catching_panic(), Ordering::Relaxed);
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    panic!("simulated decoder panic");
+                })
+                .is_none()
+        );
+        assert!(
+            saw_guard.load(Ordering::Relaxed),
+            "panic hook guard must be active inside catch_decoder_panic"
+        );
+        assert!(
+            !crate::is_catching_panic(),
+            "panic hook guard must reset after unwinding"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Failure is keyed by (tex, display) only, so resize/zoom/theme
+        // changes must not re-invoke the panicking rasterizer.
+        for p in [&paint, &resized] {
+            assert!(
+                cache
+                    .prepare_with("boom", false, p, |_, _, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        panic!("must not be called twice");
+                    })
+                    .is_none()
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn math_cache_enforces_byte_and_slot_budgets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let paint = Paint {
+            wrap: 400.0,
+            color: Color32::BLACK,
+            row: 20.0,
+            ppp: 1.0,
+            max_side: MAX_SIDE,
+        };
+        let fake_image = |w: usize, h: usize| {
+            (
+                ColorImage::filled([w, h], Color32::WHITE),
+                vec2(w as f32, h as f32),
+            )
+        };
+
+        // Each 10×10 RGBA image is 400 bytes; budget 900 fits 2, not 3.
+        let mut cache = MathCache::default();
+        cache.set_limits(900, 10);
+        cache.begin_frame();
+        assert!(
+            cache
+                .prepare_with("a", false, &paint, |_, _, _| Some(fake_image(10, 10)))
+                .is_some()
+        );
+        assert!(
+            cache
+                .prepare_with("b", false, &paint, |_, _, _| Some(fake_image(10, 10)))
+                .is_some()
+        );
+        assert_eq!(cache.resident_bytes(), 800);
+        assert_eq!(cache.stored(), 2);
+
+        // Same frame: `c` exceeds remaining budget, so it must fall back to
+        // source WITHOUT evicting `a` or `b` mid-frame.
+        assert!(
+            cache
+                .prepare_with("c", false, &paint, |_, _, _| Some(fake_image(10, 10)))
+                .is_none()
+        );
+        assert_eq!(cache.resident_bytes(), 800);
+        assert_eq!(cache.stored(), 2);
+        assert!(cache.size("a", false, &paint).is_some());
+        assert!(cache.size("b", false, &paint).is_some());
+
+        // Next frame: keep `b` alive while `a` stays on the prior frame; now
+        // `c` can evict prior-frame `a` and render normally.
+        cache.begin_frame();
+        assert!(
+            cache
+                .prepare_with("b", false, &paint, |_, _, _| panic!("should hit cache"))
+                .is_some()
+        );
+        assert!(
+            cache
+                .prepare_with("c", false, &paint, |_, _, _| Some(fake_image(10, 10)))
+                .is_some()
+        );
+        assert_eq!(cache.resident_bytes(), 800);
+        assert_eq!(cache.stored(), 2);
+        assert!(cache.size("a", false, &paint).is_none());
+        assert!(cache.size("b", false, &paint).is_some());
+        assert!(cache.size("c", false, &paint).is_some());
+
+        // A single formula larger than the entire budget is refused AND cached
+        // as failed so it is not rasterized again every frame.
+        let giant_calls = AtomicUsize::new(0);
+        assert!(
+            cache
+                .prepare_with("giant", false, &paint, |_, _, _| {
+                    giant_calls.fetch_add(1, Ordering::Relaxed);
+                    Some(fake_image(50, 50))
+                })
+                .is_none()
+        );
+        assert!(
+            cache
+                .prepare_with("giant", false, &paint, |_, _, _| {
+                    giant_calls.fetch_add(1, Ordering::Relaxed);
+                    Some(fake_image(50, 50))
+                })
+                .is_none()
+        );
+        assert_eq!(giant_calls.load(Ordering::Relaxed), 1);
+        assert!(cache.resident_bytes() <= 900);
+
+        // `begin_frame()` reclaims aged entries and updates resident_bytes().
+        cache.begin_frame();
+        cache.begin_frame();
+        assert_eq!(cache.stored(), 0);
+        assert_eq!(cache.failed_count(), 0);
+        assert_eq!(cache.resident_bytes(), 0);
+
+        // Slot cap bounds both same-frame ready slots (skipping render) and failed keys.
+        cache.set_limits(10_000, 2);
+        cache.begin_frame();
+        assert!(
+            cache
+                .prepare_with("s1", false, &paint, |_, _, _| Some(fake_image(2, 2)))
+                .is_some()
+        );
+        assert!(
+            cache
+                .prepare_with("s2", false, &paint, |_, _, _| Some(fake_image(2, 2)))
+                .is_some()
+        );
+        assert!(
+            cache
+                .prepare_with("s3", false, &paint, |_, _, _| {
+                    panic!("slot-capped same-frame overflow must skip rasterization")
+                })
+                .is_none()
+        );
+        assert_eq!(cache.stored(), 2);
+
+        for i in 0..5 {
+            let tex = format!("bad_{i}");
+            assert!(
+                cache
+                    .prepare_with(&tex, false, &paint, |_, _, _| None)
+                    .is_none()
+            );
+        }
+        assert!(cache.failed_count() <= 2);
     }
 
     #[test]
@@ -493,6 +1033,7 @@ mod tests {
             color: Color32::BLACK,
             row: 20.0,
             ppp: 1.0,
+            max_side: MAX_SIDE,
         };
         let layout = || LeafLayout {
             style: LeafStyle::Paragraph,
