@@ -3893,12 +3893,13 @@ impl App {
         let parent = open_path
             .as_deref()
             .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf);
         let base = parent.unwrap_or_else(|| self.browser.root().to_path_buf());
         match links::resolve(&dest, &base) {
             links::Target::External(url) => self.open_external(url),
             links::Target::Document(path) => {
-                self.open_external(path.to_string_lossy().into_owned());
+                self.open_external(path);
             }
             links::Target::Anchor(anchor) => {
                 self.pin_if(pin);
@@ -3914,16 +3915,17 @@ impl App {
                     self.remember(here);
                 }
             }
-            links::Target::File { path, .. } if !path.exists() => {
-                self.show_hint(format!("{} doesn't exist", display_name(&path)));
-            }
-            links::Target::File { path, anchor } => {
-                let jump = anchor.map(Jump::Anchor);
-                self.open_tab(path.clone(), pin);
-                if self.open_landed(&path).is_some() {
-                    self.remember_open(path, jump, Some((here, Travel::Follow)));
+            links::Target::File { path, anchor } => match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    let jump = anchor.map(Jump::Anchor);
+                    self.open_tab(path.clone(), pin);
+                    if self.open_landed(&path).is_some() {
+                        self.remember_open(path, jump, Some((here, Travel::Follow)));
+                    }
                 }
-            }
+                Ok(_) => self.show_hint(format!("{} isn't a regular file", display_name(&path))),
+                Err(_) => self.show_hint(format!("{} doesn't exist", display_name(&path))),
+            },
             links::Target::Refused(reason) => self.show_hint(reason),
         }
     }
@@ -4158,19 +4160,35 @@ impl App {
         }
     }
 
-    /// Opens an `http(s)` or `mailto` link in the default app.
-    fn open_external(&mut self, url: String) {
+    /// Opens an `http(s)` or `mailto` link, or a safe local document, in the
+    /// default app.
+    fn open_external(&mut self, target: impl AsRef<std::ffi::OsStr>) {
+        let target = target.as_ref();
+        // Defense in depth: external URLs start with a scheme and local
+        // documents are canonicalized, so a leading `-` is never valid.
+        if !is_safe_external_target(target) {
+            self.show_hint(format!(
+                "Refused to open {}: starts with '-'",
+                Path::new(target).display()
+            ));
+            return;
+        }
         #[cfg(test)]
         {
-            self.opened_urls.push(url);
+            self.opened_urls.push(target.to_string_lossy().into_owned());
         }
         #[cfg(not(test))]
-        match std::process::Command::new("xdg-open").arg(&url).spawn() {
+        match std::process::Command::new("xdg-open").arg(target).spawn() {
             // Reaped on a thread so it doesn't linger as a zombie.
             Ok(mut child) => {
                 std::thread::spawn(move || child.wait());
             }
-            Err(e) => self.error = Some(format!("Couldn't open {url}: {e}")),
+            Err(e) => {
+                self.error = Some(format!(
+                    "Couldn't open {}: {e}",
+                    Path::new(target).display()
+                ));
+            }
         }
     }
 
@@ -4587,6 +4605,12 @@ fn display_name(path: &Path) -> String {
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
+}
+
+/// External targets passed to `xdg-open` must never start with `-`, which
+/// could be parsed as an option flag.
+fn is_safe_external_target(target: &std::ffi::OsStr) -> bool {
+    !target.as_encoded_bytes().starts_with(b"-")
 }
 
 /// A small dialog asking for a name. Returns (submit, cancel); Enter
@@ -8133,6 +8157,37 @@ mod tests {
         assert_eq!(app.opened_urls.len(), 1, "a script isn't opened");
         assert!(app.hint.as_ref().unwrap().0.contains("tool.sh"));
         assert_eq!(app.tab().doc.path(), Some(a.as_path()));
+    }
+
+    #[test]
+    fn relative_tab_path_uses_browser_root_and_canonicalizes_dash_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.md");
+        let dash_pdf = dir.path().join("--help.pdf");
+        fs::write(&a, "[doc](--help.pdf)\n").unwrap();
+        fs::write(&dash_pdf, "").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app(dir.path(), Some(a));
+        app.tabs[0].doc.set_path(PathBuf::from("note.md"));
+        let mut time = 0.0;
+        settle(&ctx, &mut app, &mut time);
+        app.follow(offset_of(&app, "doc"));
+        assert_eq!(
+            app.opened_urls,
+            vec![dash_pdf.canonicalize().unwrap().display().to_string()]
+        );
+
+        // Defense-in-depth guard refuses any leading-dash external target directly.
+        assert!(!is_safe_external_target(std::ffi::OsStr::new("--help")));
+        assert!(is_safe_external_target(std::ffi::OsStr::new(
+            "/tmp/--help.pdf"
+        )));
+        assert!(is_safe_external_target(std::ffi::OsStr::new(
+            "https://example.org"
+        )));
+        app.open_external("--help");
+        assert_eq!(app.opened_urls.len(), 1);
+        assert!(app.hint.as_ref().unwrap().0.contains("starts with '-'"));
     }
 
     #[test]

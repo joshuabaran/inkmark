@@ -31,6 +31,13 @@ impl MarkdownParser for GfmParser {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn gfm_before_math(src: &str) -> ParseOutput {
+    let mut out = Builder::new(src, GFM_OPTIONS).run();
+    crate::autolinks::mark(src, &mut out.map);
+    out
+}
+
 /// pulldown-cmark's extensions that make up GFM (autolinks are ours).
 pub(crate) const GFM_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
