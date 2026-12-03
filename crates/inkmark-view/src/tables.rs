@@ -144,13 +144,20 @@ impl Table {
         let range = doc.line_to_byte(first)..doc.line_range(last).end;
         let text = doc.slice(range.clone()).into_owned();
         let table = Self::parse(&text, range.clone())?;
-        // The caret's cell.
-        let line = doc.byte_to_line(offset.min(range.end)) - first;
+        let cell = table.cell_at_offset(doc, offset);
+        Some((table, cell))
+    }
+
+    /// Which `(row, col)` `offset` lies in (the delimiter row maps to row 0).
+    fn cell_at_offset(&self, doc: &Document, offset: usize) -> Cell {
+        let first = doc.byte_to_line(self.range.start);
+        let abs_line = doc.byte_to_line(offset.min(self.range.end));
+        let line = abs_line.saturating_sub(first);
         let row = line.saturating_sub(1);
-        let line_text = text.lines().nth(line).unwrap_or_default();
-        let line_start = text.lines().take(line).map(|l| l.len() + 1).sum::<usize>();
-        let within = offset - range.start - line_start;
-        let prefix = prefix_len(line_text, line == 0);
+        let line_range = doc.line_range(abs_line);
+        let line_text = doc.slice(line_range.clone()).into_owned();
+        let within = offset.saturating_sub(line_range.start);
+        let prefix = prefix_len(&line_text, line == 0);
         let col = if within <= prefix {
             0
         } else {
@@ -159,8 +166,7 @@ impl Table {
             let leading = line_text[prefix..].trim_start().starts_with('|');
             pipes.saturating_sub(usize::from(leading))
         };
-        let cell = (row.min(table.rows.len() - 1), col.min(table.columns() - 1));
-        Some((table, cell))
+        (row.min(self.rows.len() - 1), col.min(self.columns() - 1))
     }
 
     fn parse(text: &str, range: Range<usize>) -> Option<Self> {
@@ -429,23 +435,58 @@ pub(crate) fn table_edit(
 }
 
 /// Re-pads the table starting at `start` (the one the caret just left), if
-/// it's still there and needs it. Returns the edit and how much longer the
-/// table got, to move a caret after it.
+/// it's still there and needs it. Returns the edit and `selection` mapped
+/// through the re-pad so interior endpoints stay on the same cell character
+/// (and always on valid UTF-8 boundaries) while endpoints after it shift by
+/// the size delta.
 pub(crate) fn format_table(
     doc: &Document,
     parse: &ParseOutput,
     start: usize,
-) -> Option<(Edit, isize)> {
+    selection: Selection,
+) -> Option<(Edit, Selection)> {
     let (table, _) = Table::at(doc, parse, start)?;
     if table.range.start != start {
         return None;
     }
-    let (text, _) = table.render();
+    let (text, starts) = table.render();
     if text == doc.slice(table.range.clone()) {
         return None;
     }
     let grew = text.len() as isize - table.range.len() as isize;
-    Some((Edit::replace(table.range, text), grew))
+    let first = doc.byte_to_line(table.range.start);
+    let map = |at: usize| {
+        if at >= table.range.end {
+            (at as isize + grew).max(0) as usize
+        } else if at > table.range.start {
+            let line = doc.byte_to_line(at).saturating_sub(first);
+            let rel = if line == 1 {
+                text.find('\n').map_or(0, |i| i + 1)
+            } else {
+                let cell = table.cell_at_offset(doc, at);
+                let in_cell = cell_offset(doc, &table, cell, at);
+                let cell_start = starts
+                    .get(cell.0)
+                    .and_then(|r| r.get(cell.1))
+                    .copied()
+                    .unwrap_or(0);
+                let cell_len = table
+                    .rows
+                    .get(cell.0)
+                    .and_then(|r| r.get(cell.1))
+                    .map_or(0, String::len);
+                cell_start + in_cell.min(cell_len)
+            };
+            table.range.start + text.floor_char_boundary(rel.min(text.len()))
+        } else {
+            at
+        }
+    };
+    let after = Selection {
+        anchor: map(selection.anchor),
+        head: map(selection.head),
+    };
+    Some((Edit::replace(table.range, text), after))
 }
 
 /// A new 3×3 table (a header and two rows) on its own after the caret's
@@ -506,15 +547,15 @@ fn cell_offset(doc: &Document, table: &Table, (row, col): Cell, offset: usize) -
     offset.saturating_sub(text_start).min(text.len())
 }
 
-/// The container markup before a table line: `> `, indentation, and on
-/// the table's first line a list marker (`- `, `1. `, `- [x] `) for a table
-/// that starts a list item.
 /// Leading blockquote/indentation prefix copied onto continuation rows of a
 /// nested table (excludes list markers that belong only to the first line).
 pub(crate) fn continuation_prefix(line: &str) -> &str {
     &line[..prefix_len(line, false)]
 }
 
+/// The container markup before a table line: `> `, indentation, and on
+/// the table's first line a list marker (`- `, `1. `, `- [x] `) for a table
+/// that starts a list item.
 fn prefix_len(line: &str, first: bool) -> usize {
     let bytes = line.as_bytes();
     let spaces = |mut i: usize| {

@@ -439,10 +439,7 @@ impl CodeView {
         self.sync(doc, true);
         if self.pending_reveal {
             self.pending_reveal = false;
-            if self.reveal_selection(doc) {
-                self.lines.invalidate();
-                self.fold_resync = true;
-            }
+            self.reveal_selection(doc);
         }
         if let Some(pos) = self.pending_scroll.take() {
             self.apply_scroll_pos(pos);
@@ -540,10 +537,10 @@ impl CodeView {
         // A selection set from outside is already in current offsets.
         let map_selection = map_selection && !std::mem::take(&mut self.selection_current);
         let synced = self.lines.sync(doc, |chars| text.estimate_height(chars));
-        let mut folds_dropped = false;
+        let mut exposed = Vec::new();
         if let Synced::Changed(changes) = &synced {
-            folds_dropped |= self.folds.rebase(changes);
-            folds_dropped |= self.folds.align_lines(doc);
+            exposed.extend(self.folds.rebase(doc, changes));
+            exposed.extend(self.folds.align_lines(doc));
             self.rebase_regions(doc, changes);
             if map_selection {
                 for c in changes {
@@ -553,13 +550,8 @@ impl CodeView {
             }
         }
         self.clamp_selection(doc);
-        if folds_dropped {
-            // Restore estimated heights for lines that were previously hidden
-            // at 0.0 before re-applying any remaining folds.
-            self.lines.invalidate();
-            let text = &self.text;
-            self.lines.sync(doc, |chars| text.estimate_height(chars));
-            self.apply_fold_heights(doc);
+        if !exposed.is_empty() {
+            self.restore_fold_heights(doc, &exposed);
         } else if !matches!(synced, Synced::Unchanged) {
             self.apply_fold_heights(doc);
         }
@@ -681,6 +673,44 @@ impl CodeView {
         }
     }
 
+    /// Re-estimates only the lines covered by `ranges` (dropped or opened
+    /// folds) so measured heights elsewhere stay intact, then re-applies any
+    /// remaining folds.
+    fn restore_fold_heights(&mut self, doc: &Document, ranges: &[Range<usize>]) {
+        let len = self.lines.heights.len().min(doc.line_count());
+        if len == 0 {
+            return;
+        }
+        for body in ranges {
+            if body.start >= body.end || body.start >= doc.len() {
+                continue;
+            }
+            let first = doc.byte_to_line(body.start).min(len);
+            let end_byte = body.end.min(doc.len());
+            let last = if end_byte >= doc.len() {
+                len
+            } else {
+                let at = doc.byte_to_line(end_byte);
+                let end = if doc.line_to_byte(at) < end_byte {
+                    at + 1
+                } else {
+                    at
+                };
+                end.min(len)
+            };
+            if first < last {
+                let text = &self.text;
+                let estimates: Vec<f32> = (first..last)
+                    .map(|l| text.estimate_height(doc.rope().line(l).len_chars()))
+                    .collect();
+                self.lines
+                    .heights
+                    .splice(first..last, estimates.into_iter());
+            }
+        }
+        self.apply_fold_heights(doc);
+    }
+
     fn clamp_selection(&mut self, doc: &Document) {
         self.selection.anchor = self.selection.anchor.min(doc.len());
         self.selection.head = self.selection.head.min(doc.len());
@@ -692,10 +722,7 @@ impl CodeView {
         self.sync(doc, false);
         // Edits such as Undo/Redo or deleting across a fold edge must never
         // leave the caret inside a closed fold.
-        if self.reveal_selection(doc) {
-            self.lines.invalidate();
-            self.sync(doc, false);
-        }
+        self.reveal_selection(doc);
         self.preferred_x = None;
         self.reveal_caret = REVEAL_FRAMES;
     }
@@ -840,18 +867,25 @@ impl CodeView {
         self.preferred_x = None;
         self.reveal_caret = REVEAL_FRAMES;
         doc.seal_undo_step();
-        if self.reveal_selection(doc) {
+        self.reveal_selection(doc);
+    }
+
+    /// Opens every fold hiding the head or the anchor and restores only their
+    /// line heights. Both calls run: `||` would skip the anchor once the
+    /// head's fold opens.
+    fn reveal_selection(&mut self, doc: &Document) -> bool {
+        let mut dropped = self.folds.reveal(doc, self.selection.head);
+        dropped.extend(self.folds.reveal(doc, self.selection.anchor));
+        if dropped.is_empty() {
+            return false;
+        }
+        if self.lines.heights.len() == doc.line_count() {
+            self.restore_fold_heights(doc, &dropped);
+        } else {
             self.lines.invalidate();
             self.fold_resync = true;
         }
-    }
-
-    /// Opens every fold hiding the head or the anchor. Both calls run:
-    /// `||` would skip the anchor once the head's fold opens.
-    fn reveal_selection(&mut self, doc: &Document) -> bool {
-        let head = self.folds.reveal(doc, self.selection.head);
-        let anchor = self.folds.reveal(doc, self.selection.anchor);
-        head || anchor
+        true
     }
 
     fn move_to(&mut self, doc: &mut Document, target: usize, extend: bool) {
@@ -864,10 +898,7 @@ impl CodeView {
         self.reveal_caret = REVEAL_FRAMES;
         doc.seal_undo_step();
         // A jump that lands in a folded body opens it, so the caret is visible.
-        if self.reveal_selection(doc) {
-            self.lines.invalidate();
-            self.fold_resync = true;
-        }
+        self.reveal_selection(doc);
     }
 
     fn upstream(&self) -> bool {
@@ -1297,13 +1328,11 @@ impl CodeView {
         // or place the caret inside hidden text; map to the nearest visible
         // line instead.
         let (line, offset) = if self.folds.hides_line(doc, at.line) {
-            if let Some(vis) = (0..at.line).rev().find(|&l| !self.folds.hides_line(doc, l)) {
+            if let Some(vis) = self.folds.visible_before(doc, at.line) {
                 let height = self.line_height_of(doc, vis);
                 self.lines.heights.set_measured(vis, height);
                 (vis, height)
-            } else if let Some(vis) =
-                (at.line + 1..doc.line_count()).find(|&l| !self.folds.hides_line(doc, l))
-            {
+            } else if let Some(vis) = self.folds.visible_after(doc, at.line) {
                 let height = self.line_height_of(doc, vis);
                 self.lines.heights.set_measured(vis, height);
                 (vis, 0.0)
@@ -1924,6 +1953,7 @@ mod tests {
         init_code_view(&mut view, &doc);
 
         // Edit inside the body, then close the fold and move caret to line 0.
+        view.lines.heights.set_measured(0, 42.0);
         view.selection = Selection::caret(10);
         view.insert(&mut doc, "!", EditKind::Typing);
         assert_eq!(doc.slice(0..doc.len()).as_ref(), "# One\nbody! one\n");
@@ -1933,13 +1963,16 @@ mod tests {
         assert!(view.folds.hides_line(&doc, 1));
         assert_eq!(view.lines.heights.height(1), 0.0);
 
-        // Undo moves the caret back into line 1 and must open the fold.
+        // Undo moves the caret back into line 1 and must open the fold without
+        // throwing away measured heights outside the fold.
         view.undo(&mut doc);
         let caret_line = doc.byte_to_line(view.selection.head);
         assert_eq!(caret_line, 1);
         assert!(!view.folds.hides_line(&doc, caret_line));
         assert!(view.folds.ranges().is_empty());
         assert!(view.lines.heights.height(1) > 0.0);
+        assert!(view.lines.heights.is_measured(0));
+        assert_eq!(view.lines.heights.height(0), 42.0);
     }
 
     #[test]

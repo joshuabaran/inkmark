@@ -1833,19 +1833,28 @@ impl LiveView {
             top + f64::from(height) + 1.0 + f64::from(dy - 1.0).max(0.0)
         };
         // Padding around headings, tables, and code blocks maps back to the
-        // same row; creep in small steps first (clearing row/cell gaps), then
-        // jump past the rest of any tall non-text block (such as an image
-        // taller than 128 pt) so the caret is never trapped.
-        let mut target = self.selection.head;
+        // same row (or behind the caret on a revealed image line); creep in
+        // small steps first, then jump past the rest of any tall non-text
+        // block so the caret never oscillates or gets trapped.
+        let head = self.selection.head;
+        let mut target = head;
         for step in 0..32 {
-            target = if y < 0.0 {
-                0
-            } else if y >= self.lines.heights.total() {
-                doc.len()
+            if y < 0.0 {
+                target = 0;
+                break;
+            }
+            if y >= self.lines.heights.total() {
+                target = doc.len();
+                break;
+            }
+            let candidate = self.offset_at_doc(doc, parse, frame, y, x);
+            let progressed = if dy > 0.0 {
+                candidate > head
             } else {
-                self.offset_at_doc(doc, parse, frame, y, x)
+                candidate < head
             };
-            if target != self.selection.head {
+            if progressed {
+                target = candidate;
                 break;
             }
             if step < 8 {
@@ -1874,7 +1883,6 @@ impl LiveView {
         // Into a long-line notice from outside it: on the edge facing the
         // caret, whichever of its glyphs is under x, as the code pane enters
         // the line's first or last row.
-        let head = self.selection.head;
         if let Some(block) = notice_at(doc, parse, target)
             && !block.contains(&head)
             && head != block.end
@@ -2131,28 +2139,11 @@ impl LiveView {
         }
         let changed = tables::table_text(doc, parse, start).is_some_and(|now| now != entered);
         let format = if changed {
-            tables::format_table(doc, parse, start)
+            tables::format_table(doc, parse, start, self.selection)
         } else {
             None
         };
-        if let Some((edit, grew)) = format {
-            let table_start = edit.range.start;
-            let table_end = edit.range.end;
-            let inserted = &edit.insert;
-            let shift = |at: usize| {
-                if at >= table_end {
-                    (at as isize + grew).max(0) as usize
-                } else if at > table_start {
-                    let rel = (at - table_start).min(inserted.len());
-                    table_start + inserted.floor_char_boundary(rel)
-                } else {
-                    at
-                }
-            };
-            let after = Selection {
-                anchor: shift(self.selection.anchor),
-                head: shift(self.selection.head),
-            };
+        if let Some((edit, after)) = format {
             doc.seal_undo_step();
             if doc
                 .apply(vec![edit], self.selection, after, EditKind::Other)
@@ -3917,17 +3908,16 @@ mod tests {
             state.update(&doc);
             std::thread::yield_now();
         }
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(500.0, 300.0));
-
         let run_frame = |ctx: &egui::Context,
                          view: &mut LiveView,
                          doc: &mut Document,
                          state: &mut ParseState,
                          events: Vec<Event>,
+                         width: f32,
                          show_modal: bool| {
             let mut out = ctx.run_ui(
                 RawInput {
-                    screen_rect: Some(screen),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 300.0))),
                     events,
                     ..RawInput::default()
                 },
@@ -3945,59 +3935,166 @@ mod tests {
             out.textures_delta.clear();
         };
 
+        let click = |ctx: &egui::Context,
+                     view: &mut LiveView,
+                     doc: &mut Document,
+                     state: &mut ParseState,
+                     pos: Pos2,
+                     width: f32,
+                     show_modal: bool| {
+            run_frame(
+                ctx,
+                view,
+                doc,
+                state,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                width,
+                show_modal,
+            );
+            run_frame(
+                ctx,
+                view,
+                doc,
+                state,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                width,
+                show_modal,
+            );
+        };
+
         // Paint once to populate `checkboxes`.
-        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], false);
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, false);
         assert_eq!(view.checkboxes.len(), 1);
 
         // `reset()` clears stale checkbox hitboxes.
         view.reset();
         assert!(view.checkboxes.is_empty());
 
-        // Repopulate checkboxes, then edit the document externally so the old
-        // offset no longer points at `[ ]` (Split-mode edit in the code pane).
-        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], false);
+        // 1. Pins `sync()` clearing `checkboxes` independently of the `[ ]`
+        // marker guard: bytes 2..5 in `"xx[ ] plain text\n"` are still `[ ]`,
+        // so only clearing `checkboxes` on `Synced::Changed` stops the toggle.
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, false);
         assert_eq!(view.checkboxes.len(), 1);
         let box_pos = view.checkboxes[0].0.center();
         let len = doc.len();
         doc.apply(
-            vec![Edit::replace(0..len, "hello world\n")],
+            vec![Edit::replace(0..len, "xx[ ] plain text\n")],
             Selection::caret(0),
             Selection::caret(0),
             EditKind::Other,
         )
         .unwrap();
-        let click = vec![
-            Event::PointerMoved(box_pos),
-            Event::PointerButton {
-                pos: box_pos,
-                button: PointerButton::Primary,
-                pressed: true,
-                modifiers: Modifiers::NONE,
-            },
-        ];
-        run_frame(&ctx, &mut view, &mut doc, &mut state, click, false);
+        click(&ctx, &mut view, &mut doc, &mut state, box_pos, 500.0, false);
+        assert_eq!(
+            doc.slice(0..doc.len()).as_ref(),
+            "xx[ ] plain text\n",
+            "stale checkbox click after external edit must not overwrite matching `[ ]` bytes"
+        );
+
+        // 2. Pins `rewrapped` clearing `checkboxes` independently of `sync()`
+        // and the `[ ]` guard: document is unchanged, only viewport width
+        // shrinks so the checkbox moves away from its previous rect.
+        let mut wrap_doc = Document::from_text(&format!("{}\n\n- [ ] below\n", "word ".repeat(30)));
+        let mut wrap_state = ParseState::new(Arc::new(GfmParser), &wrap_doc, || {});
+        while !wrap_state.is_settled() {
+            wrap_state.update(&wrap_doc);
+            std::thread::yield_now();
+        }
+        view.reset();
         run_frame(
             &ctx,
             &mut view,
-            &mut doc,
-            &mut state,
-            vec![Event::PointerButton {
-                pos: box_pos,
-                button: PointerButton::Primary,
-                pressed: false,
-                modifiers: Modifiers::NONE,
-            }],
+            &mut wrap_doc,
+            &mut wrap_state,
+            vec![],
+            600.0,
+            false,
+        );
+        assert_eq!(view.checkboxes.len(), 1);
+        let old_pos = view.checkboxes[0].0.center();
+        let before_wrap = wrap_doc.slice(0..wrap_doc.len()).into_owned();
+        click(
+            &ctx,
+            &mut view,
+            &mut wrap_doc,
+            &mut wrap_state,
+            old_pos,
+            200.0,
             false,
         );
         assert_eq!(
-            doc.slice(0..doc.len()).as_ref(),
-            "hello world\n",
-            "stale checkbox click must not overwrite edited document bytes"
+            wrap_doc.slice(0..wrap_doc.len()).as_ref(),
+            before_wrap,
+            "click at pre-rewrap checkbox position must not toggle moved checkbox"
         );
 
-        // Restore checkbox, show a modal overlay covering it, then click through
-        // the overlay on the next frame: overlay must absorb the click so the
-        // checkbox is not toggled.
+        // 3. Pins the live-bytes / UTF-8 boundary check independently of
+        // clears: `doc` is unchanged (`Synced::Unchanged`), while cached
+        // `checkboxes` carries a stale `checked` bool or mid-UTF-8 offset.
+        let mut doc = Document::from_text("- [x] task\n");
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        while !state.is_settled() {
+            state.update(&doc);
+            std::thread::yield_now();
+        }
+        view.reset();
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, false);
+        assert_eq!(view.checkboxes.len(), 1);
+        let cb_pos = view.checkboxes[0].0.center();
+        view.checkboxes[0].2 = false; // Stale `checked` flag; live bytes are `[x]`.
+        click(&ctx, &mut view, &mut doc, &mut state, cb_pos, 500.0, false);
+        assert_eq!(
+            doc.slice(0..doc.len()).as_ref(),
+            "- [ ] task\n",
+            "toggle must derive replacement from current `[x]` bytes, not stale bool"
+        );
+
+        let mut utf8_doc = Document::from_text("日本語\n");
+        let mut utf8_state = ParseState::new(Arc::new(GfmParser), &utf8_doc, || {});
+        while !utf8_state.is_settled() {
+            utf8_state.update(&utf8_doc);
+            std::thread::yield_now();
+        }
+        view.reset();
+        run_frame(
+            &ctx,
+            &mut view,
+            &mut utf8_doc,
+            &mut utf8_state,
+            vec![],
+            500.0,
+            false,
+        );
+        view.checkboxes.push((
+            Rect::from_min_size(pos2(10.0, 10.0), vec2(20.0, 20.0)),
+            1,
+            false,
+        ));
+        click(
+            &ctx,
+            &mut view,
+            &mut utf8_doc,
+            &mut utf8_state,
+            pos2(20.0, 20.0),
+            500.0,
+            false,
+        );
+        assert_eq!(utf8_doc.slice(0..utf8_doc.len()).as_ref(), "日本語\n");
+
+        // 4. Modal overlay covering the checkbox absorbs the click.
         let mut doc = Document::from_text("- [ ] task\n");
         let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
         while !state.is_settled() {
@@ -4005,29 +4102,27 @@ mod tests {
             std::thread::yield_now();
         }
         view.reset();
-        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], false);
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, false);
         assert_eq!(view.checkboxes.len(), 1);
         let cb_rect = view.checkboxes[0].0;
         // Paint two frames with the modal open so egui finishes centering and
         // registers its backdrop layer before the user clicks on it.
-        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], true);
-        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], true);
-        let click = vec![
-            Event::PointerMoved(cb_rect.center()),
-            Event::PointerButton {
-                pos: cb_rect.center(),
-                button: PointerButton::Primary,
-                pressed: true,
-                modifiers: Modifiers::NONE,
-            },
-        ];
-        run_frame(&ctx, &mut view, &mut doc, &mut state, click, true);
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, true);
+        run_frame(&ctx, &mut view, &mut doc, &mut state, vec![], 500.0, true);
+        click(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            cb_rect.center(),
+            500.0,
+            true,
+        );
         assert_eq!(
             doc.slice(0..doc.len()).as_ref(),
             "- [ ] task\n",
             "click on an overlay above a checkbox must not toggle it"
         );
-        let _ = box_pos;
     }
 
     #[test]
@@ -4035,62 +4130,98 @@ mod tests {
         use inkmark_parse::GfmParser;
         use std::sync::Arc;
 
-        let ctx = egui::Context::default();
-        let mut view = LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("repad"));
-        view.text.begin_frame(
-            TextConfig {
-                monospace: false,
-                font_size: view.font_size,
-                line_height: view.line_height,
-                wrap_width: Some(500.0),
-            },
-            1.0,
-        );
-        let src = "| a | b |\n|---|---|\n| 1 | 日本語 |\n\nafter\n";
-        let mut doc = Document::from_text(src);
-        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
-        while !state.is_settled() {
-            state.update(&doc);
-            std::thread::yield_now();
-        }
-        view.sync(&doc, false);
-        view.focused = true;
-
-        // Visit the table, then edit cell `a` so re-padding shifts multi-byte UTF-8.
-        view.selection = Selection::caret(src.find('a').unwrap());
-        view.repad_left_table(&mut doc, &mut state);
-        let a_at = src.find('a').unwrap();
-        doc.apply(
-            vec![Edit::replace(a_at..a_at + 1, "longheader")],
-            Selection::caret(a_at),
-            Selection::caret(a_at + 10),
-            EditKind::Typing,
-        )
-        .unwrap();
-        state.update(&doc);
-        view.sync(&doc, false);
-
-        // Anchor inside the table (at a byte offset where multi-byte `日本語`
-        // will shift across after re-padding) and move head past the table.
-        let cur = doc.slice(0..doc.len()).into_owned();
-        let jp_at = cur.find('日').unwrap();
-        view.selection = Selection {
-            anchor: jp_at,
-            head: doc.len(),
+        // Over-padded table that *shrinks* when re-padded; previously, raw
+        // byte offsets inside `日本語` landed mid-UTF-8 and panicked in ropey.
+        let src = "| a    | b |\n|---------|---|\n| 1       | 日本語 |\n\nafter\n";
+        let edited_table_end = {
+            let mut d = Document::from_text(src);
+            let one = src.find('1').unwrap();
+            d.apply(
+                vec![Edit::insert(one + 1, "xy")],
+                Selection::caret(one + 1),
+                Selection::caret(one + 3),
+                EditKind::Typing,
+            )
+            .unwrap();
+            d.slice(0..d.len()).find("\n\nafter").unwrap()
         };
-        view.repad_left_table(&mut doc, &mut state);
-        assert!(
-            doc.is_char_boundary(view.selection.anchor),
-            "anchor {} is mid-UTF-8",
-            view.selection.anchor
-        );
-        assert!(
-            doc.is_char_boundary(view.selection.head),
-            "head {} is mid-UTF-8",
-            view.selection.head
-        );
-        // Slicing the resulting selection must not panic.
-        let _ = doc.slice(view.selection.range());
+
+        let ctx = egui::Context::default();
+        let edited_src = {
+            let mut d = Document::from_text(src);
+            let one = src.find('1').unwrap();
+            d.apply(
+                vec![Edit::insert(one + 1, "xy")],
+                Selection::caret(one + 1),
+                Selection::caret(one + 3),
+                EditKind::Typing,
+            )
+            .unwrap();
+            d.slice(0..d.len()).into_owned()
+        };
+
+        // Test every valid UTF-8 boundary inside the shrinking table.
+        for (anchor, ch) in edited_src[..edited_table_end].char_indices() {
+            let mut view =
+                LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("repad"));
+            view.text.begin_frame(
+                TextConfig {
+                    monospace: false,
+                    font_size: view.font_size,
+                    line_height: view.line_height,
+                    wrap_width: Some(500.0),
+                },
+                1.0,
+            );
+            let mut doc = Document::from_text(src);
+            let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+            while !state.is_settled() {
+                state.update(&doc);
+                std::thread::yield_now();
+            }
+            view.sync(&doc, false);
+            view.focused = true;
+
+            view.selection = Selection::caret(src.find('1').unwrap());
+            view.repad_left_table(&mut doc, &mut state);
+            let one = src.find('1').unwrap();
+            doc.apply(
+                vec![Edit::insert(one + 1, "xy")],
+                Selection::caret(one + 1),
+                Selection::caret(one + 3),
+                EditKind::Typing,
+            )
+            .unwrap();
+            while !state.is_settled() {
+                state.update(&doc);
+                std::thread::yield_now();
+            }
+            view.sync(&doc, false);
+
+            view.selection = Selection {
+                anchor,
+                head: doc.len(),
+            };
+            view.repad_left_table(&mut doc, &mut state);
+            assert!(
+                doc.is_char_boundary(view.selection.anchor),
+                "anchor {} (from {anchor}, {ch:?}) is mid-UTF-8",
+                view.selection.anchor
+            );
+            assert!(
+                doc.is_char_boundary(view.selection.head),
+                "head {} is mid-UTF-8",
+                view.selection.head
+            );
+            // Slicing the resulting selection must not panic.
+            let sliced = doc.slice(view.selection.range()).into_owned();
+            if matches!(ch, '日' | '本' | '語') {
+                assert!(
+                    sliced.starts_with(ch),
+                    "expected anchor to stay on {ch:?}, got {sliced:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -90,54 +90,132 @@ impl Folds {
         Some(next.max(line + 1))
     }
 
-    /// Drops every fold that hides the line containing `offset`.
-    pub(crate) fn reveal(&mut self, doc: &Document, offset: usize) -> bool {
+    /// The last visible line strictly before `line`, or `None` when none
+    /// exists. Mirrors [`Self::hidden_until`]: jumps across each covering
+    /// fold in one pass over the folds instead of scanning line by line.
+    pub(crate) fn visible_before(&self, doc: &Document, line: usize) -> Option<usize> {
+        let mut cur = line.min(doc.line_count());
+        while cur > 0 {
+            let candidate = cur - 1;
+            let start = doc.line_to_byte(candidate);
+            let Some(min_start) = self
+                .bodies
+                .iter()
+                .filter(|range| range.start <= start && start < range.end)
+                .map(|range| range.start)
+                .min()
+            else {
+                return Some(candidate);
+            };
+            cur = doc.byte_to_line(min_start);
+        }
+        None
+    }
+
+    /// The first visible line strictly after `line`, or `None` when none
+    /// exists.
+    pub(crate) fn visible_after(&self, doc: &Document, line: usize) -> Option<usize> {
+        let mut cur = line + 1;
+        while cur < doc.line_count() {
+            match self.hidden_until(doc, cur) {
+                Some(next) => cur = next,
+                None => return Some(cur),
+            }
+        }
+        None
+    }
+
+    /// Drops every fold that hides the line containing `offset`, returning
+    /// the dropped ranges.
+    pub(crate) fn reveal(&mut self, doc: &Document, offset: usize) -> Vec<Range<usize>> {
         if doc.line_count() == 0 {
-            return false;
+            return Vec::new();
         }
         let line = doc.byte_to_line(offset.min(doc.len()));
         let start = doc.line_to_byte(line);
-        let before = self.bodies.len();
-        self.bodies
-            .retain(|range| !(range.start <= start && start < range.end));
-        self.bodies.len() != before
+        let mut dropped = Vec::new();
+        let mut kept = Vec::with_capacity(self.bodies.len());
+        for range in self.bodies.drain(..) {
+            if range.start <= start && start < range.end {
+                dropped.push(range);
+            } else {
+                kept.push(range);
+            }
+        }
+        self.bodies = kept;
+        dropped
     }
 
-    /// Moves the ranges through edits, oldest first. A range an edit
-    /// removes — or whose leading line break is deleted (joining the visible
-    /// heading line above into the folded body) — is dropped. Returns whether
-    /// any fold was dropped.
-    pub(crate) fn rebase(&mut self, changes: &[Change]) -> bool {
-        let before = self.bodies.len();
-        for change in changes {
-            self.bodies.retain_mut(|range| {
-                // Deleting across `range.start` removes the line break
-                // separating the heading from its folded body; aligning that
-                // start backward would hide the heading line itself.
+    /// Moves the ranges through edits, oldest first. A range an edit removes
+    /// — or whose leading line break is removed without being replaced by a
+    /// line break before the mapped start — is dropped. Returns the mapped
+    /// byte ranges of dropped folds (when still nonempty in `doc`) so callers
+    /// can restore only those lines' heights.
+    pub(crate) fn rebase(&mut self, doc: &Document, changes: &[Change]) -> Vec<Range<usize>> {
+        let mut dropped = Vec::new();
+        let mut next = Vec::with_capacity(self.bodies.len());
+        for mut range in self.bodies.drain(..) {
+            let mut drop_fold = false;
+            let mut crossed_start = false;
+            for change in changes {
                 if change.start < range.start && range.start <= change.old_end {
-                    return false;
+                    if change.new_end == change.start {
+                        // Pure deletion across `range.start` removed the
+                        // separating newline (or the whole heading line).
+                        drop_fold = true;
+                    } else {
+                        // Replacement across `range.start`: keep the fold if
+                        // the replacement preserved a line break right before
+                        // the mapped start (e.g. `One\n` -> `Uno\n`).
+                        crossed_start = true;
+                    }
                 }
                 let start = change.map(range.start, Bias::Right);
                 let end = change.map(range.end, Bias::Left).max(start);
-                *range = start..end;
-                range.start < range.end
-            });
+                range = start..end;
+            }
+            if !drop_fold && crossed_start {
+                let at_line_start = range.start > 0
+                    && range.start < doc.len()
+                    && doc.line_to_byte(doc.byte_to_line(range.start)) == range.start;
+                if !at_line_start {
+                    drop_fold = true;
+                }
+            }
+            if drop_fold || range.start >= range.end {
+                if range.start < range.end {
+                    dropped.push(range);
+                }
+            } else {
+                next.push(range);
+            }
         }
-        self.bodies.len() != before
+        self.bodies = next;
+        dropped
     }
 
     /// Pulls each range onto whole lines. A start that landed mid-line
     /// moves back to that line, so the line stays hidden. An end that
     /// landed mid-line moves back to that line's start, so the partial
     /// line stays visible. A newline inserted at a boundary is already on
-    /// the next line and stays outside. Returns whether any fold was dropped.
-    pub(crate) fn align_lines(&mut self, doc: &Document) -> bool {
-        let before = self.bodies.len();
-        for range in &mut self.bodies {
-            *range = line_aligned(doc, range.start, range.end);
+    /// the next line and stays outside. Returns any ranges exposed by
+    /// dropping or shrinking a fold.
+    pub(crate) fn align_lines(&mut self, doc: &Document) -> Vec<Range<usize>> {
+        let mut exposed = Vec::new();
+        let mut next = Vec::with_capacity(self.bodies.len());
+        for range in self.bodies.drain(..) {
+            let aligned = line_aligned(doc, range.start, range.end);
+            if aligned.start < aligned.end {
+                if aligned.end < range.end {
+                    exposed.push(aligned.end..range.end);
+                }
+                next.push(aligned);
+            } else if range.start < range.end {
+                exposed.push(range);
+            }
         }
-        self.bodies.retain(|range| range.start < range.end);
-        self.bodies.len() != before
+        self.bodies = next;
+        exposed
     }
 }
 
@@ -188,21 +266,23 @@ mod tests {
 
     #[test]
     fn an_insert_before_a_fold_shifts_it_and_one_inside_grows_it() {
+        let doc = Document::from_text(&"x".repeat(40));
         let mut folds = Folds::default();
         folds.toggle(10..20, None);
-        folds.rebase(&[change(0, 0, 3)]);
+        folds.rebase(&doc, &[change(0, 0, 3)]);
         let shifted = 13..23;
         assert_eq!(folds.ranges(), std::slice::from_ref(&shifted));
-        folds.rebase(&[change(15, 15, 18)]);
+        folds.rebase(&doc, &[change(15, 15, 18)]);
         let grown = 13..26;
         assert_eq!(folds.ranges(), std::slice::from_ref(&grown));
     }
 
     #[test]
     fn deleting_the_body_drops_the_fold() {
+        let doc = Document::from_text(&"x".repeat(40));
         let mut folds = Folds::default();
         folds.toggle(10..20, None);
-        folds.rebase(&[change(10, 20, 10)]);
+        folds.rebase(&doc, &[change(10, 20, 10)]);
         assert!(folds.ranges().is_empty());
     }
 
@@ -229,7 +309,7 @@ mod tests {
         )
         .unwrap();
         let changes: Vec<_> = doc.log().changes_since(0).unwrap().copied().collect();
-        folds.rebase(&changes);
+        folds.rebase(&doc, &changes);
         folds.align_lines(&doc);
         assert_eq!(folds.ranges().len(), 1);
         assert_eq!(folds.ranges()[0], 4..11);
@@ -245,7 +325,7 @@ mod tests {
         )
         .unwrap();
         let changes: Vec<_> = doc.log().changes_since(0).unwrap().copied().collect();
-        folds.rebase(&changes);
+        folds.rebase(&doc, &changes);
         folds.align_lines(&doc);
         assert_eq!(folds.ranges().len(), 1);
         assert_eq!(folds.ranges()[0], 5..10);
@@ -278,9 +358,31 @@ mod tests {
         )
         .unwrap();
         let changes: Vec<_> = doc.log().changes_since(0).unwrap().copied().collect();
-        assert!(folds.rebase(&changes));
+        assert!(!folds.rebase(&doc, &changes).is_empty());
         folds.align_lines(&doc);
         assert!(folds.ranges().is_empty(), "{:?}", folds.ranges());
         assert!(!folds.hides_line(&doc, 0));
+    }
+
+    #[test]
+    fn replacing_heading_text_while_keeping_newline_preserves_fold() {
+        let mut doc = Document::from_text("# One\nbody one\nbody two\n");
+        let mut folds = Folds::default();
+        folds.toggle(6..24, None);
+        // Replacing `One\n` with `Uno\n` crosses the fold boundary but keeps
+        // the line break, so the fold stays intact.
+        doc.apply(
+            vec![inkmark_buffer::Edit::replace(2..6, "Uno\n")],
+            Selection::caret(2),
+            Selection::caret(6),
+            EditKind::Other,
+        )
+        .unwrap();
+        let changes: Vec<_> = doc.log().changes_since(0).unwrap().copied().collect();
+        assert!(folds.rebase(&doc, &changes).is_empty());
+        folds.align_lines(&doc);
+        assert_eq!(folds.ranges(), std::slice::from_ref(&(6..24)));
+        assert!(!folds.hides_line(&doc, 0));
+        assert!(folds.hides_line(&doc, 1));
     }
 }

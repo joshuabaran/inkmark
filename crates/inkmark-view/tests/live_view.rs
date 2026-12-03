@@ -305,6 +305,85 @@ fn image_paragraphs_show_the_loaded_image() {
         head >= outro,
         "second ArrowDown should reach Outro: head={head}, outro={outro}"
     );
+
+    // Arriving on the image line from "Intro" (caret mid-source) must cross
+    // the image on the very next ArrowDown instead of stepping backwards to
+    // `![` first.
+    h.view.set_selection(Selection::caret(3));
+    h.frame(vec![]);
+    h.frame(vec![down()]);
+    h.frame(vec![down()]);
+    let on_image = h.view.selection().head;
+    assert!(
+        on_image >= at && on_image <= at + "![tall](tall.png)".len(),
+        "expected caret on image line, got {on_image}"
+    );
+    // Also place caret mid-source explicitly so we cover non-zero x hits
+    // that map back to `at` inside the image body.
+    let mid = at + 3;
+    h.view.set_selection(Selection::caret(mid));
+    h.frame(vec![]);
+    h.frame(vec![down()]);
+    let crossed = h.view.selection().head;
+    assert!(
+        crossed > at + "![tall](tall.png)".len(),
+        "ArrowDown from mid-image source must cross image in one press: mid={mid}, head={crossed}"
+    );
+}
+
+#[test]
+fn arrow_down_past_trailing_tall_image_without_newline_does_not_oscillate() {
+    let dir = tempfile::tempdir().unwrap();
+    image::RgbaImage::from_pixel(100, 300, image::Rgba([0, 128, 255, 255]))
+        .save(dir.path().join("tall.png"))
+        .unwrap();
+    let path = dir.path().join("doc.md");
+    std::fs::write(&path, "Intro\n\n![t](tall.png)").unwrap();
+
+    let ctx = egui::Context::default();
+    let doc = Document::open(&path).unwrap();
+    let parse = ParseState::new(Arc::new(PulldownParser), &doc, || {});
+    let mut h = Harness {
+        view: LiveView::new(&ctx, Id::unique("live-tail-img")),
+        ctx,
+        doc,
+        parse,
+        time: 0.0,
+        screen: SCREEN,
+    };
+    h.view.request_focus(&h.ctx);
+    for _ in 0..500 {
+        h.frame(vec![]);
+        if h.view.content_height() > 300.0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.view.content_height() > 300.0);
+
+    let at = h.doc.slice(0..h.doc.len()).find("![").unwrap();
+    let down = || Event::Key {
+        key: Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    // Place caret mid-source on the trailing image line (no trailing newline).
+    h.view.set_selection(Selection::caret(at + 2));
+    h.frame(vec![]);
+    h.frame(vec![down()]);
+    assert_eq!(
+        h.view.selection().head,
+        h.doc.len(),
+        "ArrowDown on trailing tall image should reach document end"
+    );
+    // Repeated ArrowDown at document end must stay at doc.len(), never jump
+    // backwards to the start of the image line.
+    for _ in 0..3 {
+        h.frame(vec![down()]);
+        assert_eq!(h.view.selection().head, h.doc.len());
+    }
 }
 
 #[test]
