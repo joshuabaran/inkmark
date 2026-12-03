@@ -1,13 +1,16 @@
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use ropey::Rope;
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// Maximum file size `Document::open` will read into memory (64 MiB).
+pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Line-ending style written on save. The buffer itself always holds `\n`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -134,15 +137,68 @@ pub struct DiskStamp {
 
 impl DiskStamp {
     pub fn of(path: &Path) -> io::Result<Self> {
+        let meta = fs::metadata(path)?;
+        Self::from_metadata(&meta)
+    }
+
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
 
-        let meta = fs::metadata(path)?;
         Ok(Self {
             modified: meta.modified()?,
             len: meta.len(),
             file_id: (meta.dev(), meta.ino()),
             changed: (meta.ctime(), meta.ctime_nsec()),
         })
+    }
+}
+
+/// Opens `path` once with `O_NONBLOCK`, verifies it is a regular file within
+/// `max_bytes`, reads its bytes through a bounded reader, and returns those
+/// bytes together with the `DiskStamp` from the same open file descriptor.
+pub(crate) fn read_regular_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<(Vec<u8>, DiskStamp)> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "path is a directory",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(too_large_error(max_bytes));
+    }
+    let stamp = DiskStamp::from_metadata(&meta)?;
+    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large_error(max_bytes));
+    }
+    Ok((bytes, stamp))
+}
+
+fn too_large_error(max_bytes: u64) -> io::Error {
+    const MIB: u64 = 1024 * 1024;
+    if max_bytes >= MIB && max_bytes.is_multiple_of(MIB) {
+        io::Error::other(format!("file is larger than {} MiB", max_bytes / MIB))
+    } else {
+        io::Error::other(format!("file is larger than {max_bytes} bytes"))
     }
 }
 
@@ -185,31 +241,106 @@ fn resolve_target(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other("too many levels of symbolic links"))
 }
 
-/// `.{name}.inkmark-{pid}-{n}.tmp`, with `name` shortened so the whole
-/// stays within the 255-byte file name limit.
-fn temp_name(name: &std::ffi::OsStr, pid: u32, n: u64) -> std::ffi::OsString {
+/// `.{name}.inkmark-{pid}-{rand}.tmp`, with `name` shortened on a UTF-8 char
+/// boundary (when UTF-8) so the whole stays within the 255-byte file name limit.
+fn temp_name(name: &OsStr, pid: u32, rand_hex: &str) -> OsString {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     const NAME_MAX: usize = 255;
-    let suffix = format!(".inkmark-{pid}-{n}.tmp");
-    let room = NAME_MAX - 1 - suffix.len();
-    let name = name.as_bytes();
-    let mut bytes = Vec::with_capacity(NAME_MAX);
+    let suffix = format!(".inkmark-{pid}-{rand_hex}.tmp");
+    let room = NAME_MAX.saturating_sub(1 + suffix.len());
+    let prefix: &[u8] = match name.to_str() {
+        Some(s) => {
+            let mut cut = s.len().min(room);
+            while cut > 0 && !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            &s.as_bytes()[..cut]
+        }
+        None => {
+            let raw = name.as_bytes();
+            &raw[..raw.len().min(room)]
+        }
+    };
+    let mut bytes = Vec::with_capacity(1 + prefix.len() + suffix.len());
     bytes.push(b'.');
-    bytes.extend_from_slice(&name[..name.len().min(room)]);
+    bytes.extend_from_slice(prefix);
     bytes.extend_from_slice(suffix.as_bytes());
-    std::ffi::OsString::from_vec(bytes)
+    OsString::from_vec(bytes)
+}
+
+/// 128 bits of OS randomness encoded as 32 lowercase hex characters.
+fn random_hex_128() -> String {
+    let mut buf = [0u8; 16];
+    let ok = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok();
+    if !ok {
+        use std::hash::{BuildHasher, RandomState};
+        let a = RandomState::new()
+            .hash_one(std::process::id())
+            .to_le_bytes();
+        let b = RandomState::new().hash_one(SystemTime::now()).to_le_bytes();
+        buf[..8].copy_from_slice(&a);
+        buf[8..].copy_from_slice(&b);
+    }
+    let mut out = String::with_capacity(32);
+    for byte in buf {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Unlinks a temp file we created if the save fails before rename succeeds.
+/// Constructed only *after* `create_new(true)` succeeds so a pre-existing file
+/// is never deleted on collision.
+struct TempGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("guard still armed")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Replaces `path` with whatever `write` produces, all or nothing.
 ///
-/// Writes a temp file in the same directory, fsyncs it, renames it over the
-/// target and fsyncs the directory. Symlinks are followed so the link itself
-/// survives, and the original file's permissions are kept.
+/// Writes a `0o600` temp file with a random name in the same directory, fsyncs
+/// it, applies the original file's `0o777` permission bits via `fchmod` (new
+/// files keep `0o600`), renames it over the target and fsyncs the directory.
+/// Symlinks are followed so the link itself survives.
 pub fn write_atomic(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>,
 ) -> io::Result<DiskStamp> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    write_atomic_with_suffix(path, write, random_hex_128)
+}
+
+fn write_atomic_with_suffix(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>,
+    mut make_suffix: impl FnMut() -> String,
+) -> io::Result<DiskStamp> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    const MAX_ATTEMPTS: usize = 16;
 
     let target = resolve_target(path)?;
     let dir = match target.parent() {
@@ -219,34 +350,56 @@ pub fn write_atomic(
     let name = target
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let tmp = dir.join(temp_name(
-        name,
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed),
-    ));
+    let pid = std::process::id();
 
-    let result = (|| {
-        let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        if let Ok(meta) = fs::metadata(&target) {
-            fs::set_permissions(&tmp, meta.permissions())?;
+    let (file, mut guard) = {
+        let mut created = None;
+        let mut last_err = None;
+        for _ in 0..MAX_ATTEMPTS {
+            let tmp = dir.join(temp_name(name, pid, &make_suffix()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+            {
+                Ok(file) => {
+                    created = Some((file, TempGuard::new(tmp)));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let mut out = BufWriter::new(&file);
-        write(&mut out)?;
-        out.flush()?;
-        drop(out);
-        file.sync_all()?;
-        fs::rename(&tmp, &target)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        match created {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::AlreadyExists, "temp file already exists")
+                }));
+            }
+        }
+    };
+
+    let mut out = BufWriter::new(&file);
+    write(&mut out)?;
+    out.flush()?;
+    drop(out);
+    if let Ok(meta) = fs::metadata(&target) {
+        let mode = meta.permissions().mode() & 0o777;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
-    result?;
+    file.sync_all()?;
+    fs::rename(guard.path(), &target)?;
+    guard.disarm();
     // The new bytes are in place once the rename succeeds. Syncing the
     // directory makes the rename itself durable; if that can't be done (a
     // directory without read permission can't be opened), the save still
     // happened, so it isn't reported as failed.
     let _ = File::open(&dir).and_then(|d| d.sync_all());
-    DiskStamp::of(&target)
+    DiskStamp::from_metadata(&file.metadata()?)
 }
 
 #[cfg(test)]
@@ -465,5 +618,133 @@ mod tests {
         let stamp = result.expect("the bytes were saved");
         assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
         assert_eq!(disk_status(&path, stamp).unwrap(), DiskStatus::Unchanged);
+    }
+
+    #[test]
+    fn create_new_collision_does_not_delete_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "old").unwrap();
+
+        let sentinel_name = temp_name(OsStr::new("note.md"), std::process::id(), "fixed");
+        let sentinel = dir.path().join(sentinel_name);
+        fs::write(&sentinel, "do not delete").unwrap();
+
+        // Exhausting retries returns AlreadyExists without deleting the pre-existing file.
+        let err = write_atomic_with_suffix(&path, |w| w.write_all(b"new"), || "fixed".to_owned())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do not delete");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+
+        // Retrying with a fresh suffix succeeds and still preserves the colliding file.
+        let mut attempt = 0;
+        write_atomic_with_suffix(
+            &path,
+            |w| w.write_all(b"new"),
+            || {
+                attempt += 1;
+                if attempt == 1 {
+                    "fixed".to_owned()
+                } else {
+                    "fresh".to_owned()
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do not delete");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[test]
+    fn temp_file_starts_0600_and_masks_special_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.md");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o1640)).unwrap();
+
+        let mut observed_tmp_mode = None;
+        write_atomic(&path, |w| {
+            for entry in fs::read_dir(dir.path()).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() != OsStr::new("secret.md") {
+                    observed_tmp_mode =
+                        Some(entry.metadata().unwrap().permissions().mode() & 0o777);
+                }
+            }
+            w.write_all(b"new")
+        })
+        .unwrap();
+
+        assert_eq!(observed_tmp_mode, Some(0o600));
+        // Sticky bit is masked off; only permission bits 0o777 are copied.
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+
+        let a = random_hex_128();
+        let b = random_hex_128();
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn temp_name_truncates_multibyte_utf8_on_char_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        for long_name in [
+            format!("{}.md", "あ".repeat(84)),
+            format!("{}.md", "🦀".repeat(62)),
+        ] {
+            let tmp = temp_name(OsStr::new(&long_name), std::process::id(), &"a".repeat(32));
+            assert!(tmp.len() <= 255);
+            assert!(
+                tmp.to_str().is_some(),
+                "temp_name produced invalid UTF-8: {tmp:?}"
+            );
+
+            let path = dir.path().join(&long_name);
+            write_atomic(&path, |w| w.write_all(b"ok")).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "ok");
+        }
+    }
+
+    #[test]
+    fn read_regular_bounded_rejects_fifo_device_dir_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Exact cap succeeds; one byte over fails.
+        let ok_file = dir.path().join("exact.md");
+        fs::write(&ok_file, "0123456789abcdef").unwrap();
+        let (bytes, stamp) = read_regular_bounded(&ok_file, 16).unwrap();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(stamp.len, 16);
+
+        let big_file = dir.path().join("big.md");
+        fs::write(&big_file, "0123456789abcdefX").unwrap();
+        let err = read_regular_bounded(&big_file, 16).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+
+        // Directory is refused.
+        let err = read_regular_bounded(dir.path(), 16).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::IsADirectory);
+
+        // Character device (/dev/zero) is refused immediately.
+        let err = read_regular_bounded(Path::new("/dev/zero"), 16).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // FIFO is opened with O_NONBLOCK and refused immediately without hanging.
+        let fifo = dir.path().join("pipe.md");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let err = read_regular_bounded(&fifo, 16).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }
