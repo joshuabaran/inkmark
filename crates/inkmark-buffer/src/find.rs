@@ -651,21 +651,44 @@ mod tests {
 
     #[test]
     fn next_at_offset_preserves_anchors_across_rope_chunks() {
-        let mut text = "filler line\n".repeat(4_000);
-        let target_at = text.len();
-        text.push_str("needle here\n");
-        text.push_str(&"more text\n".repeat(1_000));
+        let text = "alpha beta\ngamma delta\n".repeat(1_000);
         let rope = rope(&text);
 
-        // Seeking directly to a mid-document offset keeps `^`, `\b`, and `$`.
-        let anchored = regex(r"^needle\b");
-        assert_eq!(
-            anchored.next(&rope, target_at),
-            Some(target_at..target_at + 6)
+        // Collect real ropey chunk boundaries so look-behind across chunk edges is exercised.
+        let mut boundaries = Vec::new();
+        let mut offset = 0;
+        for chunk in rope.chunks() {
+            offset += chunk.len();
+            if offset < rope.len_bytes() {
+                boundaries.push(offset);
+            }
+        }
+        assert!(
+            boundaries.len() >= 10,
+            "expected multi-chunk rope, got {} boundaries",
+            boundaries.len()
         );
-        // Starting inside "needle" must not falsely match `^needle` or `\beedle`.
-        assert_eq!(anchored.next(&rope, target_at + 1), None);
-        assert_eq!(regex(r"\beedle").next(&rope, target_at + 1), None);
+
+        let finders = [
+            regex(r"^alpha\b"),
+            regex(r"^gamma\b"),
+            regex(r"\bdelta$"),
+            regex(r"\bbeta\b"),
+        ];
+        for finder in &finders {
+            for &b in boundaries.iter().take(10) {
+                for from in b.saturating_sub(2)..=(b + 2).min(rope.len_bytes()) {
+                    let got = finder.next(&rope, from);
+                    let mut ref_input = Input::new(RopeyCursor::new(rope.slice(..)));
+                    ref_input.set_range(from..rope.len_bytes());
+                    let want = finder.regex.find(ref_input).map(|m| m.start()..m.end());
+                    assert_eq!(
+                        got, want,
+                        "mismatch around chunk boundary {b} at offset {from}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

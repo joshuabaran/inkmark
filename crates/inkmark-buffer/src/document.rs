@@ -707,8 +707,15 @@ mod tests {
             rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
         )
         .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Document::open(&fifo));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("Document::open on FIFO should return immediately without blocking");
         assert!(matches!(
-            Document::open(&fifo),
+            result,
             Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
         ));
     }

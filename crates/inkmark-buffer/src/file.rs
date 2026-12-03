@@ -153,20 +153,46 @@ impl DiskStamp {
     }
 }
 
-/// Opens `path` once with `O_NONBLOCK`, verifies it is a regular file within
-/// `max_bytes`, reads its bytes through a bounded reader, and returns those
-/// bytes together with the `DiskStamp` from the same open file descriptor.
+/// Pre-checks `path`, opens it once with `O_NONBLOCK | O_NOCTTY`, re-verifies
+/// on the open fd that it is a regular file within `max_bytes`, clears
+/// `O_NONBLOCK`, reads through a bounded reader, and returns the bytes together
+/// with the `DiskStamp` from that same fd.
 pub(crate) fn read_regular_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> io::Result<(Vec<u8>, DiskStamp)> {
     use std::os::unix::fs::OpenOptionsExt;
 
+    // Pre-check avoids open(2) side effects on device nodes while the post-open
+    // `fstat` below closes any TOCTOU path swap.
+    check_regular_metadata(&fs::metadata(path)?, max_bytes)?;
+
+    let flags = (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY).bits() as i32;
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .custom_flags(flags)
         .open(path)?;
     let meta = file.metadata()?;
+    check_regular_metadata(&meta, max_bytes)?;
+
+    // Clear O_NONBLOCK once we know the fd is a regular file so FUSE mounts
+    // that honor O_NONBLOCK on reads don't surface EAGAIN to `read_to_end`.
+    if let Ok(cur) = rustix::fs::fcntl_getfl(&file) {
+        let _ = rustix::fs::fcntl_setfl(&file, cur.difference(rustix::fs::OFlags::NONBLOCK));
+    }
+
+    let stamp = DiskStamp::from_metadata(&meta)?;
+    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large_error(max_bytes));
+    }
+    Ok((bytes, stamp))
+}
+
+fn check_regular_metadata(meta: &fs::Metadata, max_bytes: u64) -> io::Result<()> {
     if meta.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::IsADirectory,
@@ -182,24 +208,17 @@ pub(crate) fn read_regular_bounded(
     if meta.len() > max_bytes {
         return Err(too_large_error(max_bytes));
     }
-    let stamp = DiskStamp::from_metadata(&meta)?;
-    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(cap);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(too_large_error(max_bytes));
-    }
-    Ok((bytes, stamp))
+    Ok(())
 }
 
 fn too_large_error(max_bytes: u64) -> io::Error {
     const MIB: u64 = 1024 * 1024;
-    if max_bytes >= MIB && max_bytes.is_multiple_of(MIB) {
-        io::Error::other(format!("file is larger than {} MiB", max_bytes / MIB))
+    let msg = if max_bytes >= MIB && max_bytes.is_multiple_of(MIB) {
+        format!("file is larger than {} MiB", max_bytes / MIB)
     } else {
-        io::Error::other(format!("file is larger than {max_bytes} bytes"))
-    }
+        format!("file is larger than {max_bytes} bytes")
+    };
+    io::Error::new(io::ErrorKind::FileTooLarge, msg)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,9 +341,10 @@ impl Drop for TempGuard {
 
 /// Replaces `path` with whatever `write` produces, all or nothing.
 ///
-/// Writes a `0o600` temp file with a random name in the same directory, fsyncs
-/// it, applies the original file's `0o777` permission bits via `fchmod` (new
-/// files keep `0o600`), renames it over the target and fsyncs the directory.
+/// Writes a temp file with a random name in the same directory, fsyncs it,
+/// renames it over the target and fsyncs the directory. Existing targets use
+/// mode `0o600` during the write and then copy the target's `0o777` permission
+/// bits via `fchmod`; new files use `0o666` so the process umask applies.
 /// Symlinks are followed so the link itself survives.
 pub fn write_atomic(
     path: &Path,
@@ -351,6 +371,14 @@ fn write_atomic_with_suffix(
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
     let pid = std::process::id();
+    let existing_mode = fs::metadata(&target)
+        .ok()
+        .map(|meta| meta.permissions().mode() & 0o777);
+    let create_mode = if existing_mode.is_some() {
+        0o600
+    } else {
+        0o666
+    };
 
     let (file, mut guard) = {
         let mut created = None;
@@ -360,7 +388,7 @@ fn write_atomic_with_suffix(
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(0o600)
+                .mode(create_mode)
                 .open(&tmp)
             {
                 Ok(file) => {
@@ -387,8 +415,7 @@ fn write_atomic_with_suffix(
     write(&mut out)?;
     out.flush()?;
     drop(out);
-    if let Ok(meta) = fs::metadata(&target) {
-        let mode = meta.permissions().mode() & 0o777;
+    if let Some(mode) = existing_mode {
         file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
     file.sync_all()?;
@@ -654,6 +681,21 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do not delete");
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+
+        // A colliding dangling symlink is neither followed nor unlinked.
+        let dangling_name = temp_name(OsStr::new("note.md"), std::process::id(), "symlink");
+        let dangling = dir.path().join(dangling_name);
+        std::os::unix::fs::symlink(dir.path().join("nonexistent_target"), &dangling).unwrap();
+        let err = write_atomic_with_suffix(&path, |w| w.write_all(b"v2"), || "symlink".to_owned())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!dir.path().join("nonexistent_target").exists());
     }
 
     #[test]
@@ -685,6 +727,17 @@ mod tests {
             0o640
         );
 
+        // Saving a brand-new file respects the process umask, matching File::create.
+        let reference = dir.path().join("ref.md");
+        File::create(&reference).unwrap();
+        let expected_new_mode = fs::metadata(&reference).unwrap().permissions().mode() & 0o777;
+        let fresh = dir.path().join("fresh.md");
+        write_atomic(&fresh, |w| w.write_all(b"hello")).unwrap();
+        assert_eq!(
+            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            expected_new_mode
+        );
+
         let a = random_hex_128();
         let b = random_hex_128();
         assert_eq!(a.len(), 32);
@@ -695,16 +748,20 @@ mod tests {
     #[test]
     fn temp_name_truncates_multibyte_utf8_on_char_boundary() {
         let dir = tempfile::tempdir().unwrap();
+        let suffix = "a".repeat(32);
         for long_name in [
             format!("{}.md", "あ".repeat(84)),
             format!("{}.md", "🦀".repeat(62)),
         ] {
-            let tmp = temp_name(OsStr::new(&long_name), std::process::id(), &"a".repeat(32));
-            assert!(tmp.len() <= 255);
-            assert!(
-                tmp.to_str().is_some(),
-                "temp_name produced invalid UTF-8: {tmp:?}"
-            );
+            // Test PIDs of every digit length 1..=7 so every cut offset mod 3 and mod 4 is hit.
+            for pid in [1u32, 12, 123, 1_234, 12_345, 123_456, 1_234_567] {
+                let tmp = temp_name(OsStr::new(&long_name), pid, &suffix);
+                assert!(tmp.len() <= 255);
+                assert!(
+                    tmp.to_str().is_some(),
+                    "temp_name produced invalid UTF-8 for pid {pid}: {tmp:?}"
+                );
+            }
 
             let path = dir.path().join(&long_name);
             write_atomic(&path, |w| w.write_all(b"ok")).unwrap();
@@ -716,7 +773,7 @@ mod tests {
     fn read_regular_bounded_rejects_fifo_device_dir_and_oversized() {
         let dir = tempfile::tempdir().unwrap();
 
-        // Exact cap succeeds; one byte over fails.
+        // Exact cap succeeds; one byte over fails with FileTooLarge.
         let ok_file = dir.path().join("exact.md");
         fs::write(&ok_file, "0123456789abcdef").unwrap();
         let (bytes, stamp) = read_regular_bounded(&ok_file, 16).unwrap();
@@ -726,6 +783,7 @@ mod tests {
         let big_file = dir.path().join("big.md");
         fs::write(&big_file, "0123456789abcdefX").unwrap();
         let err = read_regular_bounded(&big_file, 16).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
         assert!(err.to_string().contains("larger than"), "{err}");
 
         // Directory is refused.
@@ -736,7 +794,8 @@ mod tests {
         let err = read_regular_bounded(Path::new("/dev/zero"), 16).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        // FIFO is opened with O_NONBLOCK and refused immediately without hanging.
+        // FIFO is refused immediately without hanging (bounded with a timeout so
+        // a regression fails cleanly instead of blocking CI).
         let fifo = dir.path().join("pipe.md");
         rustix::fs::mkfifoat(
             rustix::fs::CWD,
@@ -744,7 +803,14 @@ mod tests {
             rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
         )
         .unwrap();
-        let err = read_regular_bounded(&fifo, 16).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let fifo_path = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_regular_bounded(&fifo_path, 16).map_err(|e| e.kind()));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("FIFO open should return immediately without blocking");
+        assert_eq!(result.unwrap_err(), io::ErrorKind::InvalidInput);
     }
 }
