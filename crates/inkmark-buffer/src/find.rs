@@ -168,14 +168,24 @@ impl Finder {
 
     /// The text that would replace this match.
     pub fn replacement(&self, rope: &Rope, range: &Range<usize>, template: &str) -> String {
-        if self.literal {
+        if self.literal || !template.contains('$') {
             return template.to_string();
         }
         let caps = self.captures(rope, range);
+        self.interpolate_captures(rope, &caps, range, template)
+    }
+
+    fn interpolate_captures(
+        &self,
+        rope: &Rope,
+        caps: &Captures,
+        range: &Range<usize>,
+        template: &str,
+    ) -> String {
         let mut out = String::new();
         interpolate::string(
             template,
-            |index, dst| dst.push_str(&group_text(rope, &caps, range, index)),
+            |index, dst| dst.push_str(&group_text(rope, caps, range, index)),
             |name| {
                 let pattern = caps.pattern()?;
                 caps.group_info().to_index(pattern, name)
@@ -193,6 +203,19 @@ impl Finder {
         template: &str,
         selection: Selection,
     ) -> Result<Selection, String> {
+        let len = doc.len();
+        if range.start > range.end || range.end > len {
+            return Err(format!(
+                "edit range {}..{} out of bounds (len {len})",
+                range.start, range.end
+            ));
+        }
+        if !doc.is_char_boundary(range.start) || !doc.is_char_boundary(range.end) {
+            return Err(format!(
+                "edit range {}..{} is not on UTF-8 char boundaries",
+                range.start, range.end
+            ));
+        }
         let insert = self.replacement(doc.rope(), &range, template);
         let after = Selection::caret(range.start + insert.len());
         if doc.slice(range.clone()).as_ref() == insert {
@@ -219,18 +242,37 @@ impl Finder {
         template: &str,
         selection: Selection,
     ) -> Result<Option<Selection>, String> {
-        let ranges: Vec<Range<usize>> = self.iter(doc.rope(), 0).collect();
         let mut first_end = None;
         let mut edits = Vec::new();
-        for range in ranges {
-            let insert = self.replacement(doc.rope(), &range, template);
-            if doc.slice(range.clone()).as_ref() == insert {
-                continue;
+        if !self.literal && template.contains('$') {
+            let rope = doc.rope();
+            for caps in self
+                .regex
+                .captures_iter(self.input(rope, 0..rope.len_bytes()))
+            {
+                let Some(m) = caps.get_match() else {
+                    continue;
+                };
+                let range = m.start()..m.end();
+                let insert = self.interpolate_captures(rope, &caps, &range, template);
+                if doc.slice(range.clone()).as_ref() == insert {
+                    continue;
+                }
+                if first_end.is_none() {
+                    first_end = Some(range.start + insert.len());
+                }
+                edits.push(Edit::replace(range, insert));
             }
-            if first_end.is_none() {
-                first_end = Some(range.start + insert.len());
+        } else {
+            for range in self.iter(doc.rope(), 0) {
+                if doc.slice(range.clone()).as_ref() == template {
+                    continue;
+                }
+                if first_end.is_none() {
+                    first_end = Some(range.start + template.len());
+                }
+                edits.push(Edit::replace(range, template));
             }
-            edits.push(Edit::replace(range, insert));
         }
         let Some(end) = first_end else {
             return Ok(None);
@@ -267,7 +309,9 @@ impl Finder {
     }
 
     fn input<'a>(&self, rope: &'a Rope, range: Range<usize>) -> Input<RopeyCursor<'a>> {
-        let mut input = Input::new(RopeyCursor::new(rope.slice(..)));
+        let len = rope.len_bytes();
+        let at = range.start.min(len);
+        let mut input = Input::new(RopeyCursor::at(rope.slice(..), at));
         input.set_range(range);
         input
     }
@@ -586,5 +630,81 @@ mod tests {
         let finder = plain("a");
         assert_eq!(finder.first_matches(&rope, 2), vec![0..1, 2..3]);
         assert_eq!(finder.first_matches(&rope, 10).len(), 3);
+    }
+
+    #[test]
+    fn replace_one_returns_err_on_invalid_range() {
+        let mut doc = Document::from_text("aé\n");
+        let finder = plain("a");
+        let sel = Selection::caret(0);
+        // Reversed range, out-of-bounds range, and mid-UTF-8 boundaries.
+        #[allow(clippy::reversed_empty_ranges)]
+        let bad_ranges = [2..1, 0..100, 1..2, 2..3];
+        for bad in bad_ranges {
+            assert!(
+                finder.replace_one(&mut doc, bad.clone(), "x", sel).is_err(),
+                "expected Err for {bad:?}"
+            );
+        }
+        assert_eq!(doc.slice(0..doc.len()), "aé\n");
+    }
+
+    #[test]
+    fn next_at_offset_preserves_anchors_across_rope_chunks() {
+        let mut text = "filler line\n".repeat(4_000);
+        let target_at = text.len();
+        text.push_str("needle here\n");
+        text.push_str(&"more text\n".repeat(1_000));
+        let rope = rope(&text);
+
+        // Seeking directly to a mid-document offset keeps `^`, `\b`, and `$`.
+        let anchored = regex(r"^needle\b");
+        assert_eq!(
+            anchored.next(&rope, target_at),
+            Some(target_at..target_at + 6)
+        );
+        // Starting inside "needle" must not falsely match `^needle` or `\beedle`.
+        assert_eq!(anchored.next(&rope, target_at + 1), None);
+        assert_eq!(regex(r"\beedle").next(&rope, target_at + 1), None);
+    }
+
+    #[test]
+    fn replace_all_single_pass_handles_captures_and_large_documents() {
+        // Regex with no `$` skips captures entirely.
+        let mut doc = Document::from_text(&"foo bar\n".repeat(10_000));
+        let finder = regex(r"\bfoo\b");
+        let after = finder
+            .replace_all(&mut doc, "baz", Selection::caret(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, Selection::caret(3));
+        assert!(doc.slice(0..8).as_ref() == "baz bar\n");
+        assert_eq!(finder.census(doc.rope(), None).0, 0);
+
+        // Regex with `$1` captures runs in a single `captures_iter` pass.
+        let mut doc = Document::from_text(&"k1=v1 k2=v2\n".repeat(5_000));
+        let finder = regex(r"(k\d)=(v\d)");
+        let after = finder
+            .replace_all(&mut doc, "$2:$1", Selection::caret(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, Selection::caret(5));
+        assert_eq!(doc.slice(0..12).as_ref(), "v1:k1 v2:k2\n");
+        assert_eq!(
+            doc.slice(doc.len() - 12..doc.len()).as_ref(),
+            "v1:k1 v2:k2\n"
+        );
+        // Single undo restores the whole document.
+        doc.undo().unwrap();
+        assert_eq!(doc.slice(0..12).as_ref(), "k1=v1 k2=v2\n");
+
+        // Empty-match regex with `$` captures works identically in single-pass mode.
+        let mut doc = Document::from_text("a\nb\n");
+        let finder = regex("^");
+        finder
+            .replace_all(&mut doc, "$0> ", Selection::caret(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc.slice(0..doc.len()).as_ref(), "> a\n> b\n> ");
     }
 }
