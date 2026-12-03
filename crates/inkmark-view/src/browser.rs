@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use egui::{
     Align2, EventFilter, FontId, Id, Key, Modifiers, Rect, Response, RichText, ScrollArea, Sense,
@@ -20,6 +21,8 @@ use crate::keys::{self, Action};
 use crate::theme::{self, Theme};
 
 const ROW_H: f32 = 22.0;
+/// Cooldown before retrying `Watch::new` after a transient OS watch limit error.
+const WATCH_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 /// A file the sidebar asked to open. `pin` is a double click; a single
 /// click or Enter leaves it false so the app can use the preview tab.
@@ -79,7 +82,9 @@ enum Job {
 enum WatchState {
     Uninit,
     Active(Watch),
-    Unavailable,
+    /// Watcher creation failed at this instant; retried on `set_root`,
+    /// `refresh`, or after `WATCH_RETRY_BACKOFF`.
+    Unavailable(Instant),
 }
 
 /// Shared immutable row-painting state borrowed beside cached rows in `rows_ui`.
@@ -212,6 +217,9 @@ impl FileBrowser {
         self.scroll_to = Some(0.0);
         self.revealed = false;
         self.reveal_path = None;
+        if matches!(self.watch, WatchState::Unavailable(_)) {
+            self.watch = WatchState::Uninit;
+        }
         self.bump_epoch();
         self.wake();
     }
@@ -461,7 +469,14 @@ impl FileBrowser {
         while let Ok(done) = self.rx.try_recv() {
             self.inflight.remove(&(done.index, done.generation));
             if done.ticket == self.ticket {
+                let interrupted = done
+                    .result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted);
                 self.tree.apply(done.index, done.generation, done.result);
+                if interrupted {
+                    self.pending_checked_revision = 0;
+                }
             }
         }
         if self.pending_checked_revision != self.tree.revision() {
@@ -516,10 +531,18 @@ impl FileBrowser {
     }
 
     fn init_watch_with(&mut self, make: impl FnOnce() -> io::Result<Watch>) {
-        if matches!(self.watch, WatchState::Uninit) {
+        let should_try = match self.watch {
+            WatchState::Uninit => true,
+            WatchState::Unavailable(at) => at.elapsed() >= WATCH_RETRY_BACKOFF,
+            WatchState::Active(_) => false,
+        };
+        if should_try {
             self.watch = match make() {
-                Ok(watch) => WatchState::Active(watch),
-                Err(_) => WatchState::Unavailable,
+                Ok(watch) => {
+                    self.watch_synced_revision = 0;
+                    WatchState::Active(watch)
+                }
+                Err(_) => WatchState::Unavailable(Instant::now()),
             };
         }
     }
@@ -627,6 +650,9 @@ impl FileBrowser {
     }
 
     fn refresh(&mut self) {
+        if matches!(self.watch, WatchState::Unavailable(_)) {
+            self.watch = WatchState::Uninit;
+        }
         let dirs = self.tree.expanded_dirs();
         let mut indexes = Vec::new();
         for path in &dirs {
@@ -1394,7 +1420,8 @@ mod tests {
         let mut browser = FileBrowser::new(dir.path());
         browser.tree.load_pending();
 
-        // A failed watcher init transitions to Unavailable and never retries.
+        // A failed watcher init backs off instead of retrying every frame,
+        // and recovers when the user refreshes or switches roots.
         let mut attempts = 0usize;
         for _ in 0..5 {
             browser.init_watch_with(|| {
@@ -1403,7 +1430,15 @@ mod tests {
             });
         }
         assert_eq!(attempts, 1);
-        assert!(matches!(browser.watch, WatchState::Unavailable));
+        assert!(matches!(browser.watch, WatchState::Unavailable(_)));
+
+        browser.refresh();
+        browser.init_watch_with(|| {
+            attempts += 1;
+            Err(io::Error::other("still busy"))
+        });
+        assert_eq!(attempts, 2);
+        assert!(matches!(browser.watch, WatchState::Unavailable(_)));
 
         // When `missing` is empty, `rows()` borrows `tree.cached_rows()` directly.
         let ptr_rows = browser.rows().as_ptr();

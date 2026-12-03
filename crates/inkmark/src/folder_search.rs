@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, FontId, Key, Modifiers, RichText, ScrollArea, Sense, TextEdit};
 use inkmark_buffer::Document;
 use inkmark_buffer::find::{Finder, SearchOptions};
-use inkmark_files::{NoteFile, walk_notes};
+use inkmark_files::{NoteFile, walk_notes_bounded};
 use inkmark_view::keys::{Action, KeyMap, Scope};
 use inkmark_view::theme;
 
@@ -684,8 +684,8 @@ fn run_job(job: &Job, cancel: &AtomicU64, reports: &Sender<Report>, on_result: &
             return;
         }
     };
-    let notes = match walk_notes(&job.root, job.show_all, Some((cancel, job.generation))) {
-        Ok(notes) => notes,
+    let walk = match walk_notes_bounded(&job.root, job.show_all, Some((cancel, job.generation))) {
+        Ok(walk) => walk,
         Err(error) if error.kind() == ErrorKind::Interrupted => return,
         Err(error) => {
             let _ = reports.send(Report::Failed {
@@ -696,6 +696,7 @@ fn run_job(job: &Job, cancel: &AtomicU64, reports: &Sender<Report>, on_result: &
             return;
         }
     };
+    let notes = walk.notes;
     if !live() {
         return;
     }
@@ -719,7 +720,7 @@ fn run_job(job: &Job, cancel: &AtomicU64, reports: &Sender<Report>, on_result: &
             generation: job.generation,
             hits: batch.hits,
             done: batch.done,
-            complete: batch.complete,
+            complete: batch.complete && !walk.truncated,
         });
         on_result();
     });
@@ -1168,6 +1169,8 @@ fn offset_to_reveal(row_y: f32, current: f32, viewport: f32) -> Option<f32> {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+
+    use inkmark_files::walk_notes;
 
     use super::*;
 

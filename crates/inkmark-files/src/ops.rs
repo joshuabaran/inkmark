@@ -2,6 +2,7 @@
 //! of these overwrite anything: an existing name is refused, atomically.
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, CWD, RenameFlags, linkat, renameat_with};
@@ -153,16 +154,24 @@ fn rename_no_replace_fallback(from: &Path, to: &Path) -> Result<(), OpError> {
     match linkat(CWD, from, CWD, to, AtFlags::empty()) {
         Ok(()) => match std::fs::remove_file(from) {
             Ok(()) => Ok(()),
+            // If another process already removed `from`, `to` holds the only
+            // remaining copy—treat the move as complete instead of deleting it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => {
-                let _ = std::fs::remove_file(to);
+                // Only roll back `to` if it is still the exact inode we linked.
+                if std::fs::symlink_metadata(to)
+                    .is_ok_and(|m| m.dev() == meta.dev() && m.ino() == meta.ino())
+                {
+                    let _ = std::fs::remove_file(to);
+                }
                 Err(io_error(error))
             }
         },
         Err(Errno::EXIST) => Err(OpError::Exists(to.to_path_buf())),
         Err(Errno::XDEV) => Err(OpError::OtherFilesystem),
         Err(Errno::NOENT) => Err(OpError::NotFound),
-        // Filesystems without hard-link support (e.g. FAT/exFAT): fall back as
-        // a last resort.
+        // Mounts without hard-link support (e.g. FUSE/SMB/virtual mounts):
+        // fall back as a last resort.
         Err(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS) => {
             if std::fs::symlink_metadata(to).is_ok() {
                 return Err(OpError::Exists(to.to_path_buf()));

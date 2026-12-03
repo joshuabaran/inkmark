@@ -27,6 +27,14 @@ pub struct NoteFile {
     pub path: PathBuf,
 }
 
+/// Result of walking a folder for Markdown notes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkResult {
+    pub notes: Vec<NoteFile>,
+    /// `true` when the walk stopped early due to the depth or entry cap.
+    pub truncated: bool,
+}
+
 /// Markdown files under `root`. Dot-files and dot-directories are left out
 /// unless `show_all`, matching the sidebar. Symlinks pointing outside `root`
 /// are skipped, and symlink cycles are walked once.
@@ -38,6 +46,16 @@ pub fn walk_notes(
     show_all: bool,
     cancel: Option<(&AtomicU64, u64)>,
 ) -> io::Result<Vec<NoteFile>> {
+    walk_notes_bounded(root, show_all, cancel).map(|result| result.notes)
+}
+
+/// Like [`walk_notes`], also reporting whether the walk hit its depth or entry
+/// limits.
+pub fn walk_notes_bounded(
+    root: &Path,
+    show_all: bool,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> io::Result<WalkResult> {
     walk_notes_with_limits(root, show_all, cancel, MAX_DEPTH, MAX_ENTRIES)
 }
 
@@ -47,7 +65,7 @@ fn walk_notes_with_limits(
     cancel: Option<(&AtomicU64, u64)>,
     max_depth: usize,
     max_entries: usize,
-) -> io::Result<Vec<NoteFile>> {
+) -> io::Result<WalkResult> {
     let root_canon = root.canonicalize()?;
     let root_meta = fs::metadata(&root_canon)?;
     let mut seen_dirs = HashSet::new();
@@ -60,6 +78,7 @@ fn walk_notes_with_limits(
         depth: 0,
     }]);
     let mut scanned = 0usize;
+    let mut truncated = false;
 
     'walk: while let Some(dir) = queue.pop_front() {
         if cancelled(cancel) {
@@ -80,6 +99,7 @@ fn walk_notes_with_limits(
                 return Err(ErrorKind::Interrupted.into());
             }
             if scanned > max_entries {
+                truncated = true;
                 break;
             }
             let Ok(ent) = ent else { continue };
@@ -138,7 +158,9 @@ fn walk_notes_with_limits(
                 }
                 let id = file_id(&meta);
                 if meta.is_dir() {
-                    if dir.depth < max_depth && seen_dirs.insert(id) {
+                    if dir.depth >= max_depth {
+                        truncated = true;
+                    } else if seen_dirs.insert(id) {
                         queue.push_back(Dir {
                             path,
                             relative: join_rel(&dir.relative, &raw.name),
@@ -157,6 +179,7 @@ fn walk_notes_with_limits(
                 }
             } else if raw.is_dir {
                 if dir.depth >= max_depth {
+                    truncated = true;
                     continue;
                 }
                 let Ok(meta) = raw.ent.metadata() else {
@@ -205,7 +228,7 @@ fn walk_notes_with_limits(
             notes.push(candidate.note);
         }
     }
-    Ok(notes)
+    Ok(WalkResult { notes, truncated })
 }
 
 struct Dir {
@@ -256,11 +279,17 @@ mod tests {
         fs::write(dir.path().join("a/b/two.md"), "2\n").unwrap();
         fs::write(deep.join("three.md"), "3\n").unwrap();
 
+        let full = walk_notes_with_limits(dir.path(), false, None, MAX_DEPTH, MAX_ENTRIES).unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.notes.len(), 4);
+
         let shallow = walk_notes_with_limits(dir.path(), false, None, 1, MAX_ENTRIES).unwrap();
-        let rels: Vec<&str> = shallow.iter().map(|n| n.relative.as_str()).collect();
+        assert!(shallow.truncated);
+        let rels: Vec<&str> = shallow.notes.iter().map(|n| n.relative.as_str()).collect();
         assert_eq!(rels, vec!["a/one.md", "top.md"]);
 
         let capped = walk_notes_with_limits(dir.path(), false, None, MAX_DEPTH, 2).unwrap();
-        assert!(capped.len() <= 2);
+        assert!(capped.truncated);
+        assert!(capped.notes.len() < full.notes.len());
     }
 }
