@@ -88,3 +88,27 @@ fn an_unreadable_subdirectory_is_skipped() {
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].relative, "note.md");
 }
+
+#[test]
+fn symlinks_escaping_root_are_skipped_and_internal_dedup_is_deterministic() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write(&outside.path().join("secret.md"), "outside\n");
+    write(&outside.path().join("nested/more.md"), "outside\n");
+    write(&root.path().join("sub/note.md"), "inside\n");
+
+    // External directory and file symlinks must never be crawled or returned.
+    symlink(outside.path(), root.path().join("escape_dir")).unwrap();
+    symlink(
+        outside.path().join("secret.md"),
+        root.path().join("escape_file.md"),
+    )
+    .unwrap();
+    // An internal symlink whose name sorts before `sub` must still lose to the
+    // real directory `sub` deterministically.
+    symlink(root.path().join("sub"), root.path().join("aaa_link")).unwrap();
+
+    let notes = walk_notes(root.path(), false, None).unwrap();
+    let relative: Vec<_> = notes.iter().map(|note| note.relative.as_str()).collect();
+    assert_eq!(relative, vec!["sub/note.md"]);
+}

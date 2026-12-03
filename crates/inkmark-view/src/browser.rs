@@ -76,6 +76,22 @@ enum Job {
     Stop,
 }
 
+enum WatchState {
+    Uninit,
+    Active(Watch),
+    Unavailable,
+}
+
+/// Shared immutable row-painting state borrowed beside cached rows in `rows_ui`.
+struct RowView<'a> {
+    selected: &'a Option<PathBuf>,
+    current: &'a Option<PathBuf>,
+    dirty: &'a HashSet<PathBuf>,
+    changed: &'a HashSet<PathBuf>,
+    missing: &'a HashSet<PathBuf>,
+    theme: &'a Theme,
+}
+
 pub struct FileBrowser {
     tree: Tree,
     tx: Sender<Job>,
@@ -84,6 +100,8 @@ pub struct FileBrowser {
     epoch: Arc<AtomicU64>,
     ticket: u64,
     inflight: HashSet<(usize, u64)>,
+    /// Tree revision last scanned for pending directory listings.
+    pending_checked_revision: u64,
     selected: Option<PathBuf>,
     current: Option<PathBuf>,
     /// Open documents with unsaved edits. Every one of those rows is marked,
@@ -93,6 +111,10 @@ pub struct FileBrowser {
     changed: HashSet<PathBuf>,
     /// Open files that are gone from disk. Those rows show ✕.
     missing: HashSet<PathBuf>,
+    /// Cached merge of `tree.rows()` with `missing` when `missing` is non-empty.
+    merged_rows: Vec<Row>,
+    merged_revision: u64,
+    missing_dirty: bool,
     focus_next: bool,
     /// The open file was scrolled into view for the current path.
     revealed: bool,
@@ -110,7 +132,9 @@ pub struct FileBrowser {
     /// Cleared when the row appears, or when a finished listing shows it will
     /// not. A hidden name is never stored here.
     reveal_path: Option<PathBuf>,
-    watch: Option<Watch>,
+    watch: WatchState,
+    /// Tree revision last synced to `watch`.
+    watch_synced_revision: u64,
     /// The context the sidebar was last drawn in, so a change made between
     /// frames (the app opening a folder or creating a file) can ask for
     /// the frame that lists it. There is no timer to fall back on.
@@ -137,11 +161,15 @@ impl FileBrowser {
             epoch,
             ticket: 1,
             inflight: HashSet::new(),
+            pending_checked_revision: 0,
             selected: None,
             current: None,
             dirty: HashSet::new(),
             changed: HashSet::new(),
             missing: HashSet::new(),
+            merged_rows: Vec::new(),
+            merged_revision: 0,
+            missing_dirty: false,
             focus_next: false,
             revealed: false,
             id: Id::unique("file_browser"),
@@ -155,7 +183,8 @@ impl FileBrowser {
             new_folder_rect: None,
             search_rect: None,
             reveal_path: None,
-            watch: None,
+            watch: WatchState::Uninit,
+            watch_synced_revision: 0,
             ctx: None,
             theme: std::sync::Arc::new(Theme::dark()),
             keys: keys::KeyMap::builtin(),
@@ -224,6 +253,7 @@ impl FileBrowser {
     pub fn set_missing(&mut self, missing: &HashSet<PathBuf>) {
         if &self.missing != missing {
             self.missing.clone_from(missing);
+            self.missing_dirty = true;
             self.wake();
         }
     }
@@ -251,11 +281,11 @@ impl FileBrowser {
     }
 
     pub fn row_count(&mut self) -> usize {
-        self.snaps().len()
+        self.rows().len()
     }
 
     pub fn row_names(&mut self) -> Vec<String> {
-        self.snaps().into_iter().map(|row| row.name).collect()
+        self.rows().iter().map(|row| row.name.clone()).collect()
     }
 
     /// Where a row was drawn last frame, if it was in view.
@@ -293,9 +323,9 @@ impl FileBrowser {
         let Some(path) = self.selected.clone() else {
             return self.tree.root().to_path_buf();
         };
-        if let Some(row) = self.snaps().into_iter().find(|row| row.path == path) {
+        if let Some(row) = self.rows().iter().find(|row| row.path == path) {
             if row.kind.is_dir() {
-                return row.path;
+                return row.path.clone();
             }
             if let Some(parent) = row.path.parent() {
                 return parent.to_path_buf();
@@ -404,13 +434,15 @@ impl FileBrowser {
         // The header, keys and rows run after `poll`, so a folder they
         // expanded or a refresh they asked for has no listing in flight
         // yet. One more frame sends it; the in-flight poll then takes over.
-        let unsent = self
-            .tree
-            .pending()
-            .iter()
-            .any(|job| !self.inflight.contains(&(job.index, job.generation)));
-        if unsent {
-            ui.ctx().request_repaint();
+        if self.pending_checked_revision != self.tree.revision() {
+            let unsent = self
+                .tree
+                .pending()
+                .iter()
+                .any(|job| !self.inflight.contains(&(job.index, job.generation)));
+            if unsent {
+                ui.ctx().request_repaint();
+            }
         }
         output
     }
@@ -418,6 +450,7 @@ impl FileBrowser {
     fn bump_epoch(&mut self) {
         self.ticket = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.inflight.clear();
+        self.pending_checked_revision = 0;
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -431,24 +464,22 @@ impl FileBrowser {
                 self.tree.apply(done.index, done.generation, done.result);
             }
         }
-        let pending = self.tree.pending();
-        let mut loops = Vec::new();
-        for job in &pending {
-            if self.tree.is_loop(job.index) {
-                loops.push((job.index, job.generation));
+        if self.pending_checked_revision != self.tree.revision() {
+            let pending = self.tree.pending();
+            for job in pending {
+                if self.tree.is_loop(job.index) {
+                    self.tree.mark_loop(job.index, job.generation);
+                    continue;
+                }
+                let key = (job.index, job.generation);
+                if !self.inflight.insert(key) {
+                    continue;
+                }
+                if self.tx.send(Job::List(job, self.ticket)).is_err() {
+                    self.inflight.remove(&key);
+                }
             }
-        }
-        for (index, generation) in loops {
-            self.tree.mark_loop(index, generation);
-        }
-        for job in self.tree.pending() {
-            let key = (job.index, job.generation);
-            if !self.inflight.insert(key) {
-                continue;
-            }
-            if self.tx.send(Job::List(job, self.ticket)).is_err() {
-                self.inflight.remove(&key);
-            }
+            self.pending_checked_revision = self.tree.revision();
         }
         if !self.inflight.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -457,15 +488,19 @@ impl FileBrowser {
     }
 
     fn poll_watch(&mut self, ctx: &egui::Context) {
-        if self.watch.is_none() {
+        self.init_watch_with(|| {
             let ctx = ctx.clone();
-            self.watch = Watch::new(move || ctx.request_repaint()).ok();
-        }
-        let Some(watch) = &mut self.watch else {
+            Watch::new(move || ctx.request_repaint())
+        });
+        let WatchState::Active(watch) = &mut self.watch else {
             return;
         };
-        let dirs = self.tree.expanded_dirs();
-        watch.sync(&dirs);
+        let rev = self.tree.revision();
+        if self.watch_synced_revision != rev {
+            let dirs = self.tree.expanded_dirs();
+            watch.sync(&dirs);
+            self.watch_synced_revision = rev;
+        }
         let changed = watch.changed();
         let mut indexes = Vec::new();
         for path in &changed {
@@ -478,6 +513,15 @@ impl FileBrowser {
         // change, and the app repaints once a second for its disk check, so
         // a missed wake still shows within a second. A timer of its own
         // would wake an idle window several times a second (CRO-117).
+    }
+
+    fn init_watch_with(&mut self, make: impl FnOnce() -> io::Result<Watch>) {
+        if matches!(self.watch, WatchState::Uninit) {
+            self.watch = match make() {
+                Ok(watch) => WatchState::Active(watch),
+                Err(_) => WatchState::Unavailable,
+            };
+        }
     }
 
     fn reveal_if_listed(&mut self) {
@@ -641,7 +685,7 @@ impl FileBrowser {
     /// stays listed after the tree drops it.
     fn selected_path(&mut self) -> Option<PathBuf> {
         let selected = self.selected.clone()?;
-        self.snaps()
+        self.rows()
             .iter()
             .any(|row| row.path == selected)
             .then_some(selected)
@@ -657,8 +701,22 @@ impl FileBrowser {
         }
     }
 
-    fn snaps(&mut self) -> Vec<Row> {
-        let mut rows = self.tree.rows().to_vec();
+    /// Ensures the active row slice (`tree.cached_rows()` when `missing` is
+    /// empty, `merged_rows` otherwise) is up to date.
+    fn ensure_rows(&mut self) {
+        let _ = self.tree.rows();
+        if self.missing.is_empty() {
+            if !self.merged_rows.is_empty() {
+                self.merged_rows.clear();
+            }
+            self.missing_dirty = false;
+            return;
+        }
+        let rev = self.tree.revision();
+        if !self.missing_dirty && self.merged_revision == rev {
+            return;
+        }
+        let mut rows = self.tree.cached_rows().to_vec();
         let mut missing: Vec<PathBuf> = self
             .missing
             .iter()
@@ -699,20 +757,35 @@ impl FileBrowser {
                 },
             );
         }
-        rows
+        self.merged_rows = rows;
+        self.merged_revision = rev;
+        self.missing_dirty = false;
+    }
+
+    fn rows(&mut self) -> &[Row] {
+        self.ensure_rows();
+        if self.missing.is_empty() {
+            self.tree.cached_rows()
+        } else {
+            &self.merged_rows
+        }
     }
 
     fn selected_pos(&mut self) -> Option<usize> {
         let selected = self.selected.clone()?;
-        self.snaps().iter().position(|row| row.path == selected)
+        self.rows().iter().position(|row| row.path == selected)
     }
 
     fn move_by(&mut self, delta: isize) {
-        let rows = self.snaps();
+        let selected = self.selected.clone();
+        let rows = self.rows();
         if rows.is_empty() {
             return;
         }
-        let next = match self.selected_pos() {
+        let current = selected
+            .as_deref()
+            .and_then(|path| rows.iter().position(|row| row.path == path));
+        let next = match current {
             None => {
                 if delta < 0 {
                     rows.len() - 1
@@ -722,7 +795,8 @@ impl FileBrowser {
             }
             Some(index) => (index as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
         };
-        self.selected = Some(rows[next].path.clone());
+        let path = rows[next].path.clone();
+        self.selected = Some(path);
         self.scroll_to = Some(next as f32 * ROW_H);
     }
 
@@ -730,24 +804,37 @@ impl FileBrowser {
         let Some(pos) = self.selected_pos() else {
             return;
         };
-        let row = self.snaps()[pos].clone();
-        if row.kind.is_dir() && row.expanded {
-            self.tree.collapse(row.index);
+        let (index, depth, expanded, is_dir, parent) = {
+            let rows = self.rows();
+            let row = &rows[pos];
+            let parent = if row.depth == 0 || (row.kind.is_dir() && row.expanded) {
+                None
+            } else {
+                rows[..pos]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, candidate)| candidate.depth + 1 == row.depth)
+                    .map(|(i, p)| (i, p.path.clone()))
+            };
+            (
+                row.index,
+                row.depth,
+                row.expanded,
+                row.kind.is_dir(),
+                parent,
+            )
+        };
+        if is_dir && expanded {
+            self.tree.collapse(index);
             return;
         }
-        if row.depth == 0 {
+        if depth == 0 {
             return;
         }
-        let depth = row.depth;
-        let rows = self.snaps();
-        if let Some((index, parent)) = rows[..pos]
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, candidate)| candidate.depth + 1 == depth)
-        {
-            self.selected = Some(parent.path.clone());
-            self.scroll_to = Some(index as f32 * ROW_H);
+        if let Some((parent_index, parent_path)) = parent {
+            self.selected = Some(parent_path);
+            self.scroll_to = Some(parent_index as f32 * ROW_H);
         }
     }
 
@@ -755,17 +842,23 @@ impl FileBrowser {
         let Some(pos) = self.selected_pos() else {
             return;
         };
-        let row = self.snaps()[pos].clone();
-        if !row.kind.is_dir() || row.kind.looped() {
-            return;
-        }
-        if !row.expanded {
-            self.tree.set_expanded(row.index, true);
-            return;
-        }
-        let rows = self.snaps();
-        if rows.get(pos + 1).is_some_and(|next| next.depth > row.depth) {
-            self.selected = Some(rows[pos + 1].path.clone());
+        let action = {
+            let rows = self.rows();
+            let row = &rows[pos];
+            if !row.kind.is_dir() || row.kind.looped() {
+                None
+            } else if !row.expanded {
+                Some(Ok(row.index))
+            } else {
+                rows.get(pos + 1)
+                    .filter(|next| next.depth > row.depth)
+                    .map(|next| Err(next.path.clone()))
+            }
+        };
+        match action {
+            Some(Ok(index)) => self.tree.set_expanded(index, true),
+            Some(Err(child)) => self.selected = Some(child),
+            None => {}
         }
     }
 
@@ -773,23 +866,8 @@ impl FileBrowser {
         let Some(pos) = self.selected_pos() else {
             return;
         };
-        let row = self.snaps()[pos].clone();
+        let row = self.rows()[pos].clone();
         self.activate_row(&row, output, false);
-    }
-
-    /// Records a primary click on `path`. True when the previous primary
-    /// click was this same path and still inside the double-click window.
-    fn repeats_primary_click(&mut self, ui: &Ui, path: &Path) -> bool {
-        let now = ui.input(|input| input.time);
-        let delay = ui
-            .ctx()
-            .options(|options| options.input_options.max_double_click_delay);
-        let again = self
-            .last_primary_click
-            .as_ref()
-            .is_some_and(|(prev, at)| prev == path && now >= *at && now - *at < delay);
-        self.last_primary_click = Some((path.to_path_buf(), now));
-        again
     }
 
     fn activate_row(&mut self, row: &Row, output: &mut BrowserOutput, pin: bool) {
@@ -804,106 +882,126 @@ impl FileBrowser {
     }
 
     fn rows_ui(&mut self, ui: &mut Ui, output: &mut BrowserOutput) {
-        let rows = self.snaps();
+        self.ensure_rows();
         let scroll_to = self.scroll_to.take();
         self.row_rects.clear();
         self.painted = 0;
         let mut area = ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt(self.id);
-        let mut clicked: Option<(usize, bool)> = None;
+        let mut clicked: Option<(Row, bool)> = None;
         let mut menu = None;
         let mut dropped = None;
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            // Compare the row with the range on screen, not with the height
-            // alone. A row above the window has a small absolute offset, and
-            // a row one past the bottom should move by one row.
-            if let Some(row_y) = scroll_to {
-                let viewport = ui.available_height();
-                if viewport <= ROW_H {
-                    self.scroll_to = Some(row_y);
-                } else {
-                    // ScrollArea salts the id again, so load the same `IdSalt`.
-                    let scroll_id = ui.make_persistent_id(egui::IdSalt::new(self.id));
-                    let current = egui::containers::scroll_area::State::load(ui.ctx(), scroll_id)
-                        .map(|state| state.unclamped_offset().y)
-                        .unwrap_or(0.0);
-                    if let Some(offset) = offset_to_reveal(row_y, current, viewport) {
-                        area = area.vertical_scroll_offset(offset);
+        {
+            let rows: &[Row] = if self.missing.is_empty() {
+                self.tree.cached_rows()
+            } else {
+                &self.merged_rows
+            };
+            let row_view = RowView {
+                selected: &self.selected,
+                current: &self.current,
+                dirty: &self.dirty,
+                changed: &self.changed,
+                missing: &self.missing,
+                theme: &self.theme,
+            };
+            let painted = &mut self.painted;
+            let row_rects = &mut self.row_rects;
+            let last_primary_click = &mut self.last_primary_click;
+            let scroll_slot = &mut self.scroll_to;
+            let id = self.id;
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                // Compare the row with the range on screen, not with the height
+                // alone. A row above the window has a small absolute offset, and
+                // a row one past the bottom should move by one row.
+                if let Some(row_y) = scroll_to {
+                    let viewport = ui.available_height();
+                    if viewport <= ROW_H {
+                        *scroll_slot = Some(row_y);
+                    } else {
+                        // ScrollArea salts the id again, so load the same `IdSalt`.
+                        let scroll_id = ui.make_persistent_id(egui::IdSalt::new(id));
+                        let current =
+                            egui::containers::scroll_area::State::load(ui.ctx(), scroll_id)
+                                .map(|state| state.unclamped_offset().y)
+                                .unwrap_or(0.0);
+                        if let Some(offset) = offset_to_reveal(row_y, current, viewport) {
+                            area = area.vertical_scroll_offset(offset);
+                        }
                     }
                 }
-            }
-            area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
-                self.painted = range.len();
-                for index in range {
-                    let row = &rows[index];
-                    if let Some(response) = self.paint_row(ui, row) {
-                        self.row_rects.insert(row.path.clone(), response.rect);
-                        // A double click is two primary clicks on this path.
-                        // egui's count does not remember the row, and another
-                        // button inside the window advances it too.
-                        if response.clicked() {
-                            let path = row.path.clone();
-                            let openable = row.kind.openable();
-                            let again = self.repeats_primary_click(ui, &path);
-                            clicked = Some((index, again && openable));
-                        }
-                        response.dnd_set_drag_payload(Dragged(row.path.clone()));
-                        let target = Self::drop_dir(row);
-                        // A row can't go into itself or where it already is.
-                        let accepts = |dragged: &Dragged| {
-                            target.as_ref().is_some_and(|dir| {
-                                !dir.starts_with(&dragged.0) && dragged.0.parent() != Some(dir)
-                            })
-                        };
-                        if let Some(dragged) = response.dnd_hover_payload::<Dragged>()
-                            && accepts(&dragged)
-                        {
-                            ui.painter().rect_stroke(
-                                response.rect.shrink(1.0),
-                                2.0,
-                                egui::Stroke::new(1.5, self.theme.caret),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        if let Some(dragged) = response.dnd_release_payload::<Dragged>()
-                            && accepts(&dragged)
-                            && let Some(dir) = target.clone()
-                        {
-                            dropped = Some((dragged.0.clone(), dir));
-                        }
-                        response.context_menu(|ui| {
-                            let path = row.path.clone();
-                            if ui.button("Rename…").clicked() {
-                                menu = Some(MenuAction::Rename(path.clone()));
-                                ui.close();
+                area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
+                    *painted = range.len();
+                    for index in range {
+                        let row = &rows[index];
+                        if let Some(response) = row_view.paint_row(ui, row) {
+                            row_rects.insert(row.path.clone(), response.rect);
+                            // A double click is two primary clicks on this path.
+                            // egui's count does not remember the row, and another
+                            // button inside the window advances it too.
+                            if response.clicked() {
+                                let openable = row.kind.openable();
+                                let again =
+                                    repeats_primary_click(last_primary_click, ui, &row.path);
+                                clicked = Some((row.clone(), again && openable));
                             }
-                            if ui.button("Move to…").clicked() {
-                                menu = Some(MenuAction::MoveTo(path.clone()));
-                                ui.close();
+                            response.dnd_set_drag_payload(Dragged(row.path.clone()));
+                            let target = Self::drop_dir(row);
+                            // A row can't go into itself or where it already is.
+                            let accepts = |dragged: &Dragged| {
+                                target.as_ref().is_some_and(|dir| {
+                                    !dir.starts_with(&dragged.0) && dragged.0.parent() != Some(dir)
+                                })
+                            };
+                            if let Some(dragged) = response.dnd_hover_payload::<Dragged>()
+                                && accepts(&dragged)
+                            {
+                                ui.painter().rect_stroke(
+                                    response.rect.shrink(1.0),
+                                    2.0,
+                                    egui::Stroke::new(1.5, row_view.theme.caret),
+                                    egui::StrokeKind::Inside,
+                                );
                             }
-                            if ui.button("Move to Trash").clicked() {
-                                menu = Some(MenuAction::Trash(path.clone()));
-                                ui.close();
+                            if let Some(dragged) = response.dnd_release_payload::<Dragged>()
+                                && accepts(&dragged)
+                                && let Some(dir) = target.clone()
+                            {
+                                dropped = Some((dragged.0.clone(), dir));
                             }
-                            if let Some(dir) = Self::drop_dir(row) {
-                                if ui.button("New file here…").clicked() {
-                                    menu = Some(MenuAction::NewFileIn(dir.clone()));
+                            response.context_menu(|ui| {
+                                let path = row.path.clone();
+                                if ui.button("Rename…").clicked() {
+                                    menu = Some(MenuAction::Rename(path.clone()));
                                     ui.close();
                                 }
-                                if ui.button("New folder here…").clicked() {
-                                    menu = Some(MenuAction::NewFolderIn(dir));
+                                if ui.button("Move to…").clicked() {
+                                    menu = Some(MenuAction::MoveTo(path.clone()));
                                     ui.close();
                                 }
-                            }
-                        });
+                                if ui.button("Move to Trash").clicked() {
+                                    menu = Some(MenuAction::Trash(path.clone()));
+                                    ui.close();
+                                }
+                                if let Some(dir) = Self::drop_dir(row) {
+                                    if ui.button("New file here…").clicked() {
+                                        menu = Some(MenuAction::NewFileIn(dir.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button("New folder here…").clicked() {
+                                        menu = Some(MenuAction::NewFolderIn(dir));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
                     }
-                }
+                });
             });
-        });
-        if let Some((index, pin)) = clicked {
-            let row = rows[index].clone();
+        }
+        if let Some((row, pin)) = clicked {
             self.selected = Some(row.path.clone());
             ui.memory_mut(|m| m.request_focus(self.id));
             self.activate_row(&row, output, pin);
@@ -925,7 +1023,27 @@ impl FileBrowser {
             None => {}
         }
     }
+}
 
+/// Records a primary click on `path`. True when the previous primary
+/// click was this same path and still inside the double-click window.
+fn repeats_primary_click(
+    last_primary_click: &mut Option<(PathBuf, f64)>,
+    ui: &Ui,
+    path: &Path,
+) -> bool {
+    let now = ui.input(|input| input.time);
+    let delay = ui
+        .ctx()
+        .options(|options| options.input_options.max_double_click_delay);
+    let again = last_primary_click
+        .as_ref()
+        .is_some_and(|(prev, at)| prev == path && now >= *at && now - *at < delay);
+    *last_primary_click = Some((path.to_path_buf(), now));
+    again
+}
+
+impl RowView<'_> {
     fn paint_row(&self, ui: &mut Ui, row: &Row) -> Option<Response> {
         let width = ui.available_width();
         if !width.is_finite() {
@@ -1266,5 +1384,45 @@ mod tests {
             marks.iter().any(|mark| row.contains(*mark)),
             "the sidebar still shows ✕ after the listing drops the file"
         );
+    }
+
+    #[test]
+    fn watch_init_failure_is_not_retried_and_rows_avoid_cloning_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.md");
+        fs::write(&a, "a\n").unwrap();
+        let mut browser = FileBrowser::new(dir.path());
+        browser.tree.load_pending();
+
+        // A failed watcher init transitions to Unavailable and never retries.
+        let mut attempts = 0usize;
+        for _ in 0..5 {
+            browser.init_watch_with(|| {
+                attempts += 1;
+                Err(io::Error::other("inotify limit"))
+            });
+        }
+        assert_eq!(attempts, 1);
+        assert!(matches!(browser.watch, WatchState::Unavailable));
+
+        // When `missing` is empty, `rows()` borrows `tree.cached_rows()` directly.
+        let ptr_rows = browser.rows().as_ptr();
+        let ptr_tree = browser.tree.cached_rows().as_ptr();
+        assert_eq!(ptr_rows, ptr_tree);
+        assert!(browser.merged_rows.is_empty());
+
+        // When `missing` is non-empty, `merged_rows` is cached across repeated calls.
+        let ghost = dir.path().join("ghost.md");
+        let mut missing = HashSet::new();
+        missing.insert(ghost.clone());
+        browser.set_missing(&missing);
+        assert_eq!(browser.rows().len(), 2);
+        let merged_ptr = browser.merged_rows.as_ptr();
+        assert_eq!(browser.rows().as_ptr(), merged_ptr);
+
+        // Clearing `missing` returns to borrowing `tree.cached_rows()` directly.
+        browser.set_missing(&HashSet::new());
+        assert_eq!(browser.rows().as_ptr(), browser.tree.cached_rows().as_ptr());
+        assert!(browser.merged_rows.is_empty());
     }
 }
