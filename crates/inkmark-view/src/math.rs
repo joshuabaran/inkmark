@@ -18,15 +18,17 @@ const DISPLAY_ROWS: f32 = 2.2;
 pub(crate) const MAX_SIDE: u32 = 4096;
 /// Maximum LaTeX source length rasterized on the UI thread. Longer formulas
 /// fall back to showing their raw source rather than stalling layout.
-pub(crate) const MAX_TEX_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_TEX_BYTES: usize = 2 * 1024;
 /// Maximum SVG payload size passed to `usvg`.
 const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum pixel count for a single rasterized formula (~16 MiB RGBA).
 const MAX_RASTER_PIXELS: u64 = 4_000_000;
 /// Total resident RGBA byte budget across cached formula bitmaps/textures.
 const MATH_BYTE_BUDGET: usize = 32 * 1024 * 1024;
-/// Hard cap on cached entries (including `Failed` entries).
+/// Hard cap on cached entries (applied independently to ready slots and failed keys).
 const MAX_CACHED_SLOTS: usize = 512;
+
+const _: () = assert!(MAX_RASTER_PIXELS * 4 <= MATH_BYTE_BUDGET as u64);
 
 /// What the gap is sized against. The same values must be used to paint.
 #[derive(Clone, Copy)]
@@ -54,11 +56,6 @@ struct Slot {
     texture: Option<TextureHandle>,
 }
 
-enum Cached {
-    Ready(Slot),
-    Failed,
-}
-
 struct Stored {
     /// Frame that last laid this formula out or painted it.
     used: u64,
@@ -66,11 +63,19 @@ struct Stored {
     last_used: u64,
     /// Resident RGBA bytes accounted against `MathCache::budget`.
     bytes: usize,
-    body: Cached,
+    slot: Slot,
+}
+
+struct FailedEntry {
+    used: u64,
+    last_used: u64,
 }
 
 pub(crate) struct MathCache {
     slots: HashMap<Key, Stored>,
+    /// Failed or panicking formulas remembered by `(tex, display)` only so
+    /// resize, zoom, or theme changes never re-run failing/panicking inputs.
+    failed: HashMap<(String, bool), FailedEntry>,
     bytes: usize,
     budget: usize,
     max_slots: usize,
@@ -84,6 +89,7 @@ impl Default for MathCache {
     fn default() -> Self {
         Self {
             slots: HashMap::new(),
+            failed: HashMap::new(),
             bytes: 0,
             budget: MATH_BYTE_BUDGET,
             max_slots: MAX_CACHED_SLOTS,
@@ -107,6 +113,7 @@ impl MathCache {
             }
             keep
         });
+        self.failed.retain(|_, entry| entry.used >= previous);
     }
 
     /// Widen each formula's stand-in to its drawing. Returns the source
@@ -143,10 +150,7 @@ impl MathCache {
         if tex.len() > MAX_TEX_BYTES {
             return None;
         }
-        match &self.slots.get(&key(tex, display, paint))?.body {
-            Cached::Ready(slot) => Some(slot.size),
-            Cached::Failed => None,
-        }
+        Some(self.slots.get(&key(tex, display, paint))?.slot.size)
     }
 
     /// The formula's texture, uploaded on first use.
@@ -165,18 +169,15 @@ impl MathCache {
         let stored = self.slots.get_mut(&key)?;
         stored.used = self.frame;
         stored.last_used = self.clock;
-        let Cached::Ready(slot) = &mut stored.body else {
-            return None;
-        };
-        if slot.texture.is_none() {
-            let image = slot.image.take()?;
-            slot.texture = Some(ctx.load_texture(
+        if stored.slot.texture.is_none() {
+            let image = stored.slot.image.take()?;
+            stored.slot.texture = Some(ctx.load_texture(
                 format!("inkmark-math-{}-{}", key.target_px, key.max_px),
                 image,
                 TextureOptions::LINEAR,
             ));
         }
-        Some((slot.texture.clone()?, slot.size))
+        Some((stored.slot.texture.clone()?, stored.slot.size))
     }
 
     fn prepare(&mut self, tex: &str, display: bool, paint: &Paint) -> Option<Vec2> {
@@ -196,42 +197,42 @@ impl MathCache {
         if tex.len() > MAX_TEX_BYTES {
             return None;
         }
-        let key = key(tex, display, paint);
         self.clock = self.clock.wrapping_add(1);
+        if !self.failed.is_empty()
+            && let Some(entry) = self.failed.get_mut(&(tex.to_owned(), display))
+        {
+            entry.used = self.frame;
+            entry.last_used = self.clock;
+            return None;
+        }
+        let key = key(tex, display, paint);
         if let Some(stored) = self.slots.get_mut(&key) {
             stored.used = self.frame;
             stored.last_used = self.clock;
-            return match &stored.body {
-                Cached::Ready(slot) => Some(slot.size),
-                Cached::Failed => None,
-            };
+            return Some(stored.slot.size);
         }
-        let rendered = run_guarded(|| render(tex, display, paint));
-        let (cached, entry_bytes) = match rendered {
-            Some((image, size)) => {
-                let bytes = image
-                    .width()
-                    .saturating_mul(image.height())
-                    .saturating_mul(4);
-                (
-                    Cached::Ready(Slot {
-                        size,
-                        image: Some(image),
-                        texture: None,
-                    }),
-                    bytes,
-                )
-            }
-            None => (Cached::Failed, 0),
-        };
-        if entry_bytes > self.budget || self.max_slots == 0 {
+        if self.budget == 0 || self.max_slots == 0 || !self.make_room(1) {
             return None;
         }
-        self.evict_for(entry_bytes);
-        let size = match &cached {
-            Cached::Ready(slot) => Some(slot.size),
-            Cached::Failed => None,
+        let Some((image, size)) = run_guarded(|| render(tex, display, paint)) else {
+            self.record_failed(key.tex, display);
+            return None;
         };
+        let entry_bytes = image
+            .width()
+            .saturating_mul(image.height())
+            .saturating_mul(4);
+        if entry_bytes > self.budget {
+            // Larger than the entire cache budget on its own: cache the
+            // failure so it is not rasterized again every frame.
+            self.record_failed(key.tex, display);
+            return None;
+        }
+        if !self.make_room(entry_bytes) {
+            // Current-frame entries fill the budget; fall back to raw source
+            // for this formula instead of evicting already-visible formulas.
+            return None;
+        }
         self.bytes = self.bytes.saturating_add(entry_bytes);
         self.slots.insert(
             key,
@@ -239,37 +240,75 @@ impl MathCache {
                 used: self.frame,
                 last_used: self.clock,
                 bytes: entry_bytes,
-                body: cached,
+                slot: Slot {
+                    size,
+                    image: Some(image),
+                    texture: None,
+                },
             },
         );
-        size
+        Some(size)
     }
 
-    fn evict_for(&mut self, needed: usize) {
+    /// Evicts entries from earlier frames (or any entry in headless `frame == 0`
+    /// mode) until `needed` bytes and one slot are available. Never evicts
+    /// entries already used in the current frame (`used == self.frame`).
+    fn make_room(&mut self, needed: usize) -> bool {
         while self.bytes.saturating_add(needed) > self.budget || self.slots.len() >= self.max_slots
         {
             let victim = self
                 .slots
                 .iter()
-                .min_by_key(|(_, s)| {
+                .filter(|(_, s)| self.frame == 0 || s.used < self.frame)
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
+                return false;
+            };
+            if let Some(removed) = self.slots.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+        true
+    }
+
+    fn record_failed(&mut self, tex: String, display: bool) {
+        if self.max_slots == 0 {
+            return;
+        }
+        while self.failed.len() >= self.max_slots {
+            let victim = self
+                .failed
+                .iter()
+                .min_by_key(|(_, f)| {
                     (
-                        u8::from(self.frame > 0 && s.used == self.frame),
-                        s.last_used,
+                        u8::from(self.frame > 0 && f.used == self.frame),
+                        f.last_used,
                     )
                 })
                 .map(|(k, _)| k.clone());
             let Some(victim) = victim else {
                 break;
             };
-            if let Some(removed) = self.slots.remove(&victim) {
-                self.bytes = self.bytes.saturating_sub(removed.bytes);
-            }
+            self.failed.remove(&victim);
         }
+        self.failed.insert(
+            (tex, display),
+            FailedEntry {
+                used: self.frame,
+                last_used: self.clock,
+            },
+        );
     }
 
     #[cfg(test)]
     fn stored(&self) -> usize {
         self.slots.len()
+    }
+
+    #[cfg(test)]
+    fn failed_count(&self) -> usize {
+        self.failed.len()
     }
 
     #[cfg(test)]
@@ -317,9 +356,7 @@ fn key(tex: &str, display: bool, paint: &Paint) -> Key {
 }
 
 fn run_guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .ok()
-        .flatten()
+    crate::catch_decoder_panic(f).ok().flatten()
 }
 
 fn font() -> Option<&'static MathFont> {
@@ -792,7 +829,7 @@ mod tests {
 
     #[test]
     fn panicking_rasterizer_is_caught_and_cached_as_failed() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let paint = Paint {
             wrap: 400.0,
@@ -801,31 +838,55 @@ mod tests {
             ppp: 1.0,
             max_side: MAX_SIDE,
         };
+        let resized = Paint {
+            wrap: 240.0,
+            color: Color32::WHITE,
+            row: 24.0,
+            ppp: 2.0,
+            max_side: MAX_SIDE,
+        };
         let calls = AtomicUsize::new(0);
+        let saw_guard = AtomicBool::new(false);
         let mut cache = MathCache::default();
+        assert!(!crate::is_catching_panic());
         assert!(
             cache
                 .prepare_with("boom", false, &paint, |_, _, _| {
+                    saw_guard.store(crate::is_catching_panic(), Ordering::Relaxed);
                     calls.fetch_add(1, Ordering::Relaxed);
                     panic!("simulated decoder panic");
                 })
                 .is_none()
         );
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        // Cached as Failed: subsequent lookup must not re-invoke the rasterizer.
         assert!(
-            cache
-                .prepare_with("boom", false, &paint, |_, _, _| {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    panic!("must not be called twice");
-                })
-                .is_none()
+            saw_guard.load(Ordering::Relaxed),
+            "panic hook guard must be active inside catch_decoder_panic"
         );
+        assert!(
+            !crate::is_catching_panic(),
+            "panic hook guard must reset after unwinding"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Failure is keyed by (tex, display) only, so resize/zoom/theme
+        // changes must not re-invoke the panicking rasterizer.
+        for p in [&paint, &resized] {
+            assert!(
+                cache
+                    .prepare_with("boom", false, p, |_, _, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        panic!("must not be called twice");
+                    })
+                    .is_none()
+            );
+        }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn math_cache_enforces_byte_and_slot_budgets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let paint = Paint {
             wrap: 400.0,
             color: Color32::BLACK,
@@ -857,34 +918,88 @@ mod tests {
         assert_eq!(cache.resident_bytes(), 800);
         assert_eq!(cache.stored(), 2);
 
-        // Third formula evicts oldest (`a`) to stay within 900 bytes.
+        // Same frame: `c` exceeds remaining budget, so it must fall back to
+        // source WITHOUT evicting `a` or `b` mid-frame.
+        assert!(
+            cache
+                .prepare_with("c", false, &paint, |_, _, _| Some(fake_image(10, 10)))
+                .is_none()
+        );
+        assert_eq!(cache.resident_bytes(), 800);
+        assert_eq!(cache.stored(), 2);
+        assert!(cache.size("a", false, &paint).is_some());
+        assert!(cache.size("b", false, &paint).is_some());
+
+        // Next frame: keep `b` alive while `a` stays on the prior frame; now
+        // `c` can evict prior-frame `a` and render normally.
+        cache.begin_frame();
+        assert!(
+            cache
+                .prepare_with("b", false, &paint, |_, _, _| panic!("should hit cache"))
+                .is_some()
+        );
         assert!(
             cache
                 .prepare_with("c", false, &paint, |_, _, _| Some(fake_image(10, 10)))
                 .is_some()
         );
-        assert!(cache.resident_bytes() <= 900);
+        assert_eq!(cache.resident_bytes(), 800);
         assert_eq!(cache.stored(), 2);
         assert!(cache.size("a", false, &paint).is_none());
         assert!(cache.size("b", false, &paint).is_some());
         assert!(cache.size("c", false, &paint).is_some());
 
-        // A single formula larger than the entire budget is refused cleanly.
+        // A single formula larger than the entire budget is refused AND cached
+        // as failed so it is not rasterized again every frame.
+        let giant_calls = AtomicUsize::new(0);
         assert!(
             cache
-                .prepare_with("giant", false, &paint, |_, _, _| Some(fake_image(50, 50)))
+                .prepare_with("giant", false, &paint, |_, _, _| {
+                    giant_calls.fetch_add(1, Ordering::Relaxed);
+                    Some(fake_image(50, 50))
+                })
                 .is_none()
         );
+        assert!(
+            cache
+                .prepare_with("giant", false, &paint, |_, _, _| {
+                    giant_calls.fetch_add(1, Ordering::Relaxed);
+                    Some(fake_image(50, 50))
+                })
+                .is_none()
+        );
+        assert_eq!(giant_calls.load(Ordering::Relaxed), 1);
         assert!(cache.resident_bytes() <= 900);
 
         // `begin_frame()` reclaims aged entries and updates resident_bytes().
         cache.begin_frame();
         cache.begin_frame();
         assert_eq!(cache.stored(), 0);
+        assert_eq!(cache.failed_count(), 0);
         assert_eq!(cache.resident_bytes(), 0);
 
-        // Slot cap bounds even Failed entries.
-        cache.set_limits(900, 3);
+        // Slot cap bounds both same-frame ready slots (skipping render) and failed keys.
+        cache.set_limits(10_000, 2);
+        cache.begin_frame();
+        assert!(
+            cache
+                .prepare_with("s1", false, &paint, |_, _, _| Some(fake_image(2, 2)))
+                .is_some()
+        );
+        assert!(
+            cache
+                .prepare_with("s2", false, &paint, |_, _, _| Some(fake_image(2, 2)))
+                .is_some()
+        );
+        assert!(
+            cache
+                .prepare_with("s3", false, &paint, |_, _, _| {
+                    panic!("slot-capped same-frame overflow must skip rasterization")
+                })
+                .is_none()
+        );
+        assert_eq!(cache.stored(), 2);
+
         for i in 0..5 {
             let tex = format!("bad_{i}");
             assert!(
@@ -893,7 +1008,7 @@ mod tests {
                     .is_none()
             );
         }
-        assert!(cache.stored() <= 3);
+        assert!(cache.failed_count() <= 2);
     }
 
     #[test]

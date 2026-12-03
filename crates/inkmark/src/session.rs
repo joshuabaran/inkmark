@@ -285,6 +285,10 @@ impl tracing::field::Visit for FieldVisit<'_> {
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if inkmark_view::is_catching_panic() {
+            line(&format!("caught panic {info}"));
+            return;
+        }
         let backtrace = std::backtrace::Backtrace::force_capture();
         line(&format!("panic {info}\n{backtrace}"));
         previous(info);

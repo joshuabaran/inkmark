@@ -3370,17 +3370,22 @@ fn list_marker(
     ["•", "◦", "▪"][depth.saturating_sub(1) % 3].to_owned()
 }
 
-/// Maximum prefix characters considered for a footnote gutter marker so
-/// 999-byte footnote labels cannot thrash the line cache (`CRO-204`).
-const MAX_MARKER_CHARS: usize = 64;
+/// Maximum prefix grapheme clusters and bytes considered for a footnote gutter
+/// marker so 999-byte footnote labels (including long combining-mark sequences)
+/// cannot thrash the line cache (`CRO-204`).
+const MAX_MARKER_GRAPHEMES: usize = 64;
+const MAX_MARKER_BYTES: usize = 256;
 
 fn fit_marker_with(label: &str, mut fits: impl FnMut(&str) -> bool) -> String {
-    let char_ends: Vec<usize> = label
-        .char_indices()
-        .map(|(i, c)| i + c.len_utf8())
-        .take(MAX_MARKER_CHARS + 1)
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let grapheme_ends: Vec<usize> = label
+        .grapheme_indices(true)
+        .map(|(i, g)| i + g.len())
+        .take(MAX_MARKER_GRAPHEMES)
+        .take_while(|&end| end <= MAX_MARKER_BYTES)
         .collect();
-    let truncated = char_ends.len() > MAX_MARKER_CHARS;
+    let truncated = grapheme_ends.last().copied().unwrap_or(0) < label.len();
     if !truncated {
         let full = format!("[{label}]");
         if fits(&full) {
@@ -3388,15 +3393,15 @@ fn fit_marker_with(label: &str, mut fits: impl FnMut(&str) -> bool) -> String {
         }
     }
     let mut hi = if truncated {
-        MAX_MARKER_CHARS
+        grapheme_ends.len()
     } else {
-        char_ends.len().saturating_sub(1)
+        grapheme_ends.len().saturating_sub(1)
     };
     let mut lo = 1usize;
     let mut best = 0usize;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let short = format!("[{}…]", &label[..char_ends[mid - 1]]);
+        let short = format!("[{}…]", &label[..grapheme_ends[mid - 1]]);
         if fits(&short) {
             best = mid;
             lo = mid + 1;
@@ -3407,7 +3412,7 @@ fn fit_marker_with(label: &str, mut fits: impl FnMut(&str) -> bool) -> String {
     if best == 0 {
         "[…]".into()
     } else {
-        format!("[{}…]", &label[..char_ends[best - 1]])
+        format!("[{}…]", &label[..grapheme_ends[best - 1]])
     }
 }
 
@@ -3729,6 +3734,31 @@ mod tests {
             "[fn1]"
         );
         assert_eq!(short_probes, 1);
+
+        // Truncation respects grapheme cluster boundaries (never splits
+        // combining marks or ZWJ sequences), and a giant combining-mark
+        // cluster is rejected without invoking shaping.
+        use unicode_segmentation::UnicodeSegmentation;
+        assert_eq!(
+            fit_marker_with("e\u{0301}abc", |s| s.graphemes(true).count() <= 4),
+            "[e\u{0301}…]"
+        );
+        assert_eq!(
+            fit_marker_with("👨\u{200d}👩\u{200d}👧\u{200d}👦ab", |s| {
+                s.graphemes(true).count() <= 4
+            }),
+            "[👨\u{200d}👩\u{200d}👧\u{200d}👦…]"
+        );
+        let giant_cluster = format!("a{}", "\u{0301}".repeat(500));
+        let mut cluster_probes = 0usize;
+        assert_eq!(
+            fit_marker_with(&giant_cluster, |_| {
+                cluster_probes += 1;
+                true
+            }),
+            "[…]"
+        );
+        assert_eq!(cluster_probes, 0);
 
         // Verify with real TextRenderer shaping on ASCII and multibyte UTF-8.
         let ctx = egui::Context::default();

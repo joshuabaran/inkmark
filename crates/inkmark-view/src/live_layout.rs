@@ -362,9 +362,10 @@ pub(crate) fn build(
             let forced = show_source
                 .iter()
                 .any(|s| s.start < full.end && full.start < s.end);
-            if inside == full && !caret_in && !forced {
-                let open = spans[i].range.end;
-                let close = spans[end - 1].range.start;
+            let open = spans[i].range.end;
+            let close = spans[end - 1].range.start;
+            let oversized = close.saturating_sub(open) > crate::math::MAX_TEX_BYTES;
+            if inside == full && !caret_in && !forced && !oversized {
                 let display_style = spans[i].range.len() == 2;
                 let font_at = spans[i + 1..end - 1]
                     .iter()
@@ -856,5 +857,20 @@ mod tests {
                 .unwrap();
             assert_eq!(texts(&layout_of(short)), [name]);
         }
+    }
+
+    #[test]
+    fn an_oversized_formula_stays_raw_source_on_first_pass() {
+        let tex = "x+".repeat(crate::math::MAX_TEX_BYTES / 2 + 10);
+        let src = format!("$$\n{tex}\n$$\n");
+        let doc = Document::from_text(&src);
+        let out = inkmark_parse::GfmParser.parse(&src);
+        let leaf = out.blocks.leaves_from(0).next().unwrap();
+        let l = build(&doc, &out.map, &leaf, None, &Theme::dark(), &[], None);
+        assert!(
+            l.segments.iter().all(|s| s.maths.is_empty()),
+            "oversized formula must not emit a MathAtom"
+        );
+        assert!(texts(&l).join("\n").contains("$$"));
     }
 }
