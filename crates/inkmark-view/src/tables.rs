@@ -122,18 +122,24 @@ impl Table {
     /// The table holding `offset`, and the cell the offset is in (the
     /// delimiter row counts as the header's).
     pub fn at(doc: &Document, parse: &ParseOutput, offset: usize) -> Option<(Self, Cell)> {
+        if parse.map.len() != doc.len() {
+            return None;
+        }
         // By line: the table's range ends after its last newline, which is
         // the next line's start, and a container prefix before the table
         // (`> `, a list marker) is on the table's line but not in its block.
+        let offset = offset.min(doc.len());
         let line = doc.byte_to_line(offset);
         let lines = |b: &inkmark_parse::Block| {
             doc.byte_to_line(b.range.start)
                 ..=doc.byte_to_line(b.range.end.saturating_sub(1).max(b.range.start))
         };
-        let block = parse
-            .blocks
-            .iter()
-            .find(|b| matches!(b.kind, BlockKind::Table { .. }) && lines(b).contains(&line))?;
+        let block = parse.blocks.iter().find(|b| {
+            matches!(b.kind, BlockKind::Table { .. })
+                && b.range.start <= b.range.end
+                && b.range.end <= doc.len()
+                && lines(b).contains(&line)
+        })?;
         let (first, last) = lines(&block).into_inner();
         let range = doc.line_to_byte(first)..doc.line_range(last).end;
         let text = doc.slice(range.clone()).into_owned();
@@ -910,5 +916,14 @@ mod tests {
         let cols = pipe_columns(&out);
         assert!(cols.windows(2).all(|w| w[0] == w[1]), "{out:?} {cols:?}");
         assert!(out.contains("ab\tc"), "the tab is kept: {out:?}");
+    }
+
+    #[test]
+    fn table_at_returns_none_on_stale_parse_output() {
+        let src = "| a | b |\n|---|---|\n| c | d |\n";
+        let parse = GfmParser.parse(src);
+        let shrunk = Document::from_text("short");
+        assert_eq!(Table::at(&shrunk, &parse, 0), None);
+        assert_eq!(Table::at(&shrunk, &parse, 100), None);
     }
 }

@@ -323,7 +323,11 @@ impl FindState {
         // A click still moves when this frame's re-search already selected
         // a match. The key handled above is not applied twice.
         let working = selection_out.unwrap_or(selection);
-        match button {
+        let action = match button {
+            Command::None if command == Command::ReplaceOne => Command::ReplaceOne,
+            other => other,
+        };
+        match action {
             Command::Next if command != Command::Next => {
                 selection_out = self.goto_next(doc, working);
             }
@@ -1067,5 +1071,48 @@ mod tests {
         assert!(bar.error.is_some());
         assert!(!bar.scanning());
         assert!(bar.worker.is_none());
+    }
+
+    #[test]
+    fn enter_in_replace_field_replaces_once() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::from_text("foo bar foo\n");
+        let mut bar = FindState::default();
+        bar.open(0, Some("foo".into()), true, false);
+        bar.replacement = "baz".into();
+
+        // First frame draws the bar, selects the first "foo", and focuses Replace.
+        let mut selection = Selection::caret(0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let step = bar.show(ui, &mut doc, selection, false);
+            if let Some(sel) = step.selection {
+                selection = sel;
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(selection.range(), 0..3);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(REPLACE))));
+
+        // Pressing Enter in the focused Replace field replaces the current match once
+        // and advances to the second match.
+        let enter_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(enter_input, |ui| {
+            let step = bar.show(ui, &mut doc, selection, false);
+            if let Some(sel) = step.selection {
+                selection = sel;
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(doc.slice(0..doc.len()), "baz bar foo\n");
+        assert_eq!(selection.range(), 8..11);
     }
 }

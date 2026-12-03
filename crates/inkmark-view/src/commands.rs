@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use inkmark_buffer::{Document, Edit, EditKind, Selection};
+use inkmark_buffer::{Bias, Change, Document, Edit, EditKind, Selection};
 
 /// Edits to apply in order (each against the result of the previous), and
 /// where the selection ends up.
@@ -306,52 +306,44 @@ pub(crate) fn indent_list(doc: &Document, sel: Selection, outdent: bool) -> Opti
         last -= 1;
     }
     let mut edits = Vec::new();
-    // How much an edit at `at` moves `offset`.
-    let shift_before =
-        |offset: usize, delta: isize, at: usize| if offset >= at { delta } else { 0 };
-    let mut delta_start = 0isize;
-    let mut delta_end = 0isize;
     // Later lines first so earlier offsets stay valid.
     for l in (first..=last).rev() {
         let line = doc.line_range(l);
         let text = doc.slice(line.clone()).into_owned();
         let p = prefix(&text);
         let Some(marker) = &p.marker else { continue };
-        let width = (p.spacing.end - marker.start) as isize;
+        let width = p.spacing.end - marker.start;
         let at = line.start + p.indent.start;
-        let delta = if outdent {
-            let remove = (p.indent.len() as isize).min(width);
+        if outdent {
+            let remove = p.indent.len().min(width);
             if remove == 0 {
                 continue;
             }
-            edits.push(Edit::delete(at..at + remove as usize));
-            -remove
+            edits.push(Edit::delete(at..at + remove));
         } else {
-            edits.push(Edit::insert(at, " ".repeat(width as usize)));
-            width
-        };
-        delta_start += shift_before(range.start, delta, at);
-        delta_end += shift_before(range.end, delta, at);
+            edits.push(Edit::insert(at, " ".repeat(width)));
+        }
     }
     if edits.is_empty() {
         return None;
     }
-    let map = |o: usize, d: isize| o.saturating_add_signed(d);
-    let anchor_is_start = sel.anchor <= sel.head;
-    let (start, end) = (map(range.start, delta_start), map(range.end, delta_end));
+    let map = |offset: usize| {
+        edits.iter().fold(offset, |o, e| {
+            Change {
+                start: e.range.start,
+                old_end: e.range.end,
+                new_end: e.range.start + e.insert.len(),
+                ..Change::default()
+            }
+            .map(o, Bias::Right)
+        })
+    };
     Some(EditPlan {
-        edits,
-        selection: if anchor_is_start {
-            Selection {
-                anchor: start,
-                head: end,
-            }
-        } else {
-            Selection {
-                anchor: end,
-                head: start,
-            }
+        selection: Selection {
+            anchor: map(sel.anchor),
+            head: map(sel.head),
         },
+        edits,
         kind: EditKind::Other,
     })
 }
@@ -684,6 +676,39 @@ mod tests {
             Some("> - a\n>   - b|")
         );
         assert_eq!(tab("plain|", false), None);
+    }
+
+    #[test]
+    fn outdent_with_caret_inside_deleted_indent_stays_on_line_and_char_boundary() {
+        // CRO-209: "aé\n" is 4 bytes ('a'=0, 'é'=1..3, '\n'=3). Caret at byte 6
+        // sits in the middle of the 4 spaces deleted by outdenting `10. item`.
+        let (text, sel) = at("aé\n  |  10. item");
+        let mut doc = Document::from_text(&text);
+        let p = indent_list(&doc, sel, true).unwrap();
+        assert!(doc.is_char_boundary(p.selection.anchor));
+        assert!(doc.is_char_boundary(p.selection.head));
+        doc.apply(p.edits, sel, p.selection, p.kind).unwrap();
+        assert!(doc.is_char_boundary(p.selection.anchor));
+        assert!(doc.is_char_boundary(p.selection.head));
+        assert_eq!(doc.slice(0..doc.len()), "aé\n10. item");
+        assert_eq!(p.selection, Selection::caret("aé\n".len()));
+
+        // Multi-line reversed selection with both endpoints inside deleted indents.
+        let mut doc = Document::from_text("  - one\n  - two\n");
+        let sel = Selection {
+            anchor: 9, // inside line 2's indent
+            head: 1,   // inside line 1's indent
+        };
+        let p = indent_list(&doc, sel, true).unwrap();
+        doc.apply(p.edits, sel, p.selection, p.kind).unwrap();
+        assert_eq!(doc.slice(0..doc.len()), "- one\n- two\n");
+        assert_eq!(
+            p.selection,
+            Selection {
+                anchor: 6, // start of line 2 after removing 2 bytes on line 1
+                head: 0,   // start of line 1
+            }
+        );
     }
 
     #[test]

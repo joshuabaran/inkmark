@@ -1128,6 +1128,8 @@ fn locate_match(
 ) -> Option<Range<usize>> {
     if range.end <= doc.len()
         && range.start <= range.end
+        && doc.is_char_boundary(range.start)
+        && doc.is_char_boundary(range.end)
         && doc.slice(range.clone()).as_ref() == text
         && finder.next(doc.rope(), range.start).as_ref() == Some(&range)
     {
@@ -1334,6 +1336,17 @@ mod tests {
         assert_eq!(hit_row(&layout, 0), Some(3));
         assert_eq!(hit_row(&layout, 1), Some(4));
         assert_eq!(hit_row(&layout, 2), None);
+    }
+
+    #[test]
+    fn locate_match_handles_stale_mid_utf8_range() {
+        // After a multi-byte edit, a stale match range may fall inside a UTF-8 char.
+        let doc = Document::from_text("éé needle\n");
+        let finder = Finder::compile("needle", options(false)).unwrap();
+        // Bytes 1..7 land mid-character inside both 2-byte 'é's.
+        assert!(!doc.is_char_boundary(1));
+        assert_eq!(locate_match(&doc, &finder, 1..7, "needle"), Some(5..11));
+        assert_eq!(locate_match(&doc, &finder, 1..3, "missing"), None);
     }
 }
 

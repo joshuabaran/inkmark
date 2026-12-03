@@ -233,6 +233,12 @@ impl Document {
         offset <= self.len() && self.rope.char_to_byte(self.rope.byte_to_char(offset)) == offset
     }
 
+    /// The largest char boundary at or before `offset` (clamped to `self.len()`).
+    pub fn floor_char_boundary(&self, offset: usize) -> usize {
+        let at = offset.min(self.len());
+        self.rope.char_to_byte(self.rope.byte_to_char(at))
+    }
+
     /// The char boundary before `offset` (0 stays 0).
     pub fn prev_char_boundary(&self, offset: usize) -> usize {
         let c = self.rope.byte_to_char(offset);
@@ -718,5 +724,21 @@ mod tests {
             result,
             Err(OpenError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
         ));
+    }
+
+    #[test]
+    fn floor_char_boundary_lands_on_start_of_containing_char() {
+        let doc = Document::from_text("aé🦀\n");
+        // 'a' = 0..1, 'é' = 1..3, '🦀' = 3..7, '\n' = 7..8
+        assert_eq!(doc.floor_char_boundary(0), 0);
+        assert_eq!(doc.floor_char_boundary(1), 1);
+        assert_eq!(doc.floor_char_boundary(2), 1);
+        assert_eq!(doc.floor_char_boundary(3), 3);
+        assert_eq!(doc.floor_char_boundary(4), 3);
+        assert_eq!(doc.floor_char_boundary(5), 3);
+        assert_eq!(doc.floor_char_boundary(6), 3);
+        assert_eq!(doc.floor_char_boundary(7), 7);
+        assert_eq!(doc.floor_char_boundary(8), 8);
+        assert_eq!(doc.floor_char_boundary(99), 8);
     }
 }
