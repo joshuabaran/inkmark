@@ -11,6 +11,11 @@ use crate::theme::Theme;
 
 pub(crate) const SCROLLBAR_WIDTH: f32 = 10.0;
 
+/// Lines re-estimated per frame after a layout invalidation, so width or zoom
+/// changes stay O(measured) on the invalidation frame and converge estimates
+/// lazily without stalling any frame.
+const REESTIMATE_CHUNK: usize = 128;
+
 /// A scroll position both panes understand: `frac` of the way through
 /// source line `line`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -35,6 +40,8 @@ pub(crate) struct LineIndex {
     /// Heights must be re-estimated (layout changed), but edits since
     /// `synced_epoch` still need mapping first.
     heights_stale: bool,
+    /// Next line whose remembered estimate still reflects a previous layout.
+    reestimate_from: Option<usize>,
     /// Points of a discrete notch already applied. Later frames still emit
     /// egui's smoothed slices of that same notch; those are skipped.
     wheel_credit: f32,
@@ -47,6 +54,7 @@ impl LineIndex {
             anchor: ScrollAnchor::default(),
             synced_epoch: None,
             heights_stale: true,
+            reestimate_from: None,
             wheel_credit: 0.0,
         }
     }
@@ -67,6 +75,7 @@ impl LineIndex {
     pub fn reset(&mut self) {
         self.synced_epoch = None;
         self.heights_stale = true;
+        self.reestimate_from = None;
         self.anchor = ScrollAnchor::default();
     }
 
@@ -81,17 +90,6 @@ impl LineIndex {
         let Some(changes) = changes else {
             return self.rebuild(doc, estimate, Vec::new());
         };
-        if self.heights_stale {
-            // Map the anchor through the edits even though heights are
-            // rebuilt: a pane that was hidden must land where it was.
-            for c in &changes {
-                self.shift_anchor(c);
-            }
-            return self.rebuild(doc, estimate, changes);
-        }
-        if changes.is_empty() {
-            return Synced::Unchanged;
-        }
         for c in &changes {
             let lines = c.lines;
             let old = lines.start..lines.start + lines.removed + 1;
@@ -111,12 +109,52 @@ impl LineIndex {
                 .collect();
             self.heights.splice(old, estimates.into_iter());
             self.shift_anchor(c);
+            self.shift_reestimate(c);
         }
         if self.heights.len() != doc.line_count() {
             return self.rebuild(doc, estimate, Vec::new());
         }
+        if self.heights_stale {
+            self.heights.clear_measured();
+            self.anchor.line = self.anchor.line.min(self.heights.len().saturating_sub(1));
+            self.synced_epoch = Some(doc.epoch());
+            self.heights_stale = false;
+            self.reestimate_from = (!self.heights.is_empty()).then_some(0);
+            return if changes.is_empty() {
+                Synced::Rebuilt
+            } else {
+                Synced::Changed(changes)
+            };
+        }
+        if let Some(start) = self.reestimate_from {
+            let len = doc.line_count().min(self.heights.len());
+            let end = (start + REESTIMATE_CHUNK).min(len);
+            for (offset, line) in doc.rope().lines_at(start).take(end - start).enumerate() {
+                self.heights
+                    .set_estimate(start + offset, estimate(line.len_chars()));
+            }
+            self.reestimate_from = (end < len).then_some(end);
+        }
+        if changes.is_empty() {
+            return Synced::Unchanged;
+        }
         self.synced_epoch = Some(doc.epoch());
         Synced::Changed(changes)
+    }
+
+    /// Moves the lazy re-estimation cursor through one edit's line changes.
+    fn shift_reestimate(&mut self, c: &Change) {
+        let Some(cursor) = &mut self.reestimate_from else {
+            return;
+        };
+        let lines = c.lines;
+        if *cursor > lines.start {
+            if *cursor <= lines.start + lines.removed {
+                *cursor = lines.start;
+            } else {
+                *cursor = *cursor - lines.removed + lines.inserted;
+            }
+        }
     }
 
     /// Moves the anchor through one edit's line changes.
@@ -281,6 +319,7 @@ impl LineIndex {
         self.anchor.line = self.anchor.line.min(self.heights.len().saturating_sub(1));
         self.synced_epoch = Some(doc.epoch());
         self.heights_stale = false;
+        self.reestimate_from = None;
         if changes.is_empty() {
             Synced::Rebuilt
         } else {
@@ -447,5 +486,50 @@ mod tests {
             (trackpad_total - (-12.0)).abs() < 0.5,
             "expected ~-12.0 for trackpad delta, got {trackpad_total}"
         );
+    }
+
+    #[test]
+    fn invalidate_clears_measurements_and_reestimates_lazily() {
+        let text = "short line\n".repeat(REESTIMATE_CHUNK * 2 + 10);
+        let mut doc = Document::from_text(&text);
+        let mut lines = LineIndex::new();
+        assert!(matches!(lines.sync(&doc, |_| 10.0), Synced::Rebuilt));
+        lines.heights.set_measured(3, 42.0);
+        assert_eq!(lines.heights.measured_count(), 1);
+
+        // Layout invalidation clears measurements in O(measured) without
+        // re-estimating every line on that frame.
+        lines.invalidate();
+        assert!(matches!(lines.sync(&doc, |_| 20.0), Synced::Rebuilt));
+        assert_eq!(lines.heights.measured_count(), 0);
+        assert!(!lines.heights.is_measured(3));
+        assert_eq!(lines.heights.height(3), 10.0);
+        assert_eq!(lines.reestimate_from, Some(0));
+
+        // Subsequent syncs converge estimates lazily in chunks while keeping
+        // newly measured lines intact.
+        lines.heights.set_measured(5, 55.0);
+        assert!(matches!(lines.sync(&doc, |_| 20.0), Synced::Unchanged));
+        assert_eq!(lines.heights.estimate(0), 20.0);
+        assert_eq!(lines.heights.height(0), 20.0);
+        assert_eq!(lines.heights.estimate(5), 20.0);
+        assert_eq!(lines.heights.height(5), 55.0);
+        assert_eq!(lines.heights.estimate(REESTIMATE_CHUNK), 10.0);
+
+        // Edits interleaved with lazy re-estimation shift the cursor cleanly.
+        doc.apply(
+            vec![inkmark_buffer::Edit::replace(0..0, "inserted\n")],
+            inkmark_buffer::Selection::caret(0),
+            inkmark_buffer::Selection::caret(9),
+            inkmark_buffer::EditKind::Other,
+        )
+        .unwrap();
+        assert!(matches!(lines.sync(&doc, |_| 20.0), Synced::Changed(_)));
+        while lines.reestimate_from.is_some() {
+            assert!(matches!(lines.sync(&doc, |_| 20.0), Synced::Unchanged));
+        }
+        for l in 0..doc.line_count() {
+            assert_eq!(lines.heights.estimate(l), 20.0);
+        }
     }
 }

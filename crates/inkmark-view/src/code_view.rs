@@ -21,7 +21,7 @@ use crate::folds::Folds;
 use crate::keys::{self, Action};
 use crate::lines::{self, SCROLLBAR_WIDTH};
 use crate::lines::{LineIndex, ScrollPos, Synced};
-use crate::long_line::{LONG_LINE, Rows};
+use crate::long_line::{LONG_LINE, LongGeometry, Rows};
 use crate::motion;
 use crate::structure;
 use crate::tables;
@@ -144,6 +144,77 @@ impl LongRows {
 
 /// Wrap width for a long line's grid row, which is never wrapped again.
 const UNWRAPPED: f32 = 1.0e6;
+
+/// Caret and hit-test geometry for one code line: full shaped rows for normal
+/// lines, or a windowed slice for lines over `LONG_LINE`.
+enum CodeLineGeometry {
+    Normal(LineGeometry),
+    Long(LongGeometry),
+}
+
+impl CodeLineGeometry {
+    fn row_count(&self) -> usize {
+        match self {
+            Self::Normal(g) => g.rows.len(),
+            Self::Long(g) => g.row_count(),
+        }
+    }
+
+    fn row_start(&self, row: usize) -> usize {
+        match self {
+            Self::Normal(g) => g.rows[row].start,
+            Self::Long(g) => g.row_start(row),
+        }
+    }
+
+    fn row_of_affine(&self, byte: usize, upstream: bool) -> usize {
+        match self {
+            Self::Normal(g) => g.row_of_affine(byte, upstream),
+            Self::Long(g) => g.row_of_affine(byte, upstream),
+        }
+    }
+
+    fn caret_x(&self, row: usize, byte: usize) -> f32 {
+        match self {
+            Self::Normal(g) => g.caret_x(row, byte),
+            Self::Long(g) => g.caret_x(row, byte),
+        }
+    }
+
+    fn caret_rect_affine(&self, byte: usize, width: f32, upstream: bool) -> Rect {
+        match self {
+            Self::Normal(g) => g.caret_rect_affine(byte, width, upstream),
+            Self::Long(g) => g.caret_rect_affine(byte, width, upstream),
+        }
+    }
+
+    fn hit_row_affine(&self, row: usize, x: f32) -> (usize, bool) {
+        match self {
+            Self::Normal(g) => g.hit_row_affine(row, x),
+            Self::Long(g) => g.hit_row_affine(row, x),
+        }
+    }
+
+    fn hit_affine(&self, pos: egui::Vec2) -> (usize, bool) {
+        match self {
+            Self::Normal(g) => g.hit_affine(pos),
+            Self::Long(g) => g.hit_affine(pos),
+        }
+    }
+
+    fn selection_rects(
+        &self,
+        range: Range<usize>,
+        through_newline: bool,
+        newline_width: f32,
+        out: &mut Vec<Rect>,
+    ) {
+        match self {
+            Self::Normal(g) => g.selection_rects(range, through_newline, newline_width, out),
+            Self::Long(g) => g.selection_rects(range, through_newline, newline_width, out),
+        }
+    }
+}
 
 /// Rows `reach` either side of `row`, as a geometry window.
 fn around(row: usize, reach: usize) -> Range<usize> {
@@ -957,24 +1028,24 @@ impl CodeView {
     }
 
     /// Caret geometry of `line`. For a long line only the rows `window`
-    /// picks (given the rows) get clusters, so ask only about those.
+    /// picks (given the rows) are materialized, so ask only about those.
     fn geometry_of(
         &mut self,
         doc: &Document,
         line: usize,
         window: impl FnOnce(&Rows) -> Range<usize>,
-    ) -> LineGeometry {
+    ) -> CodeLineGeometry {
         match self.long_rows(doc, line) {
             Some(rows) => {
                 let base = doc.line_to_byte(line);
-                rows.geometry(
+                CodeLineGeometry::Long(rows.geometry(
                     window(&rows),
                     self.text.avg_advance(),
                     self.text.row_height(),
                     |r| doc.slice(base + r.start..base + r.end).into_owned(),
-                )
+                ))
             }
-            None => self.text.geometry(&Self::line_text(doc, line)),
+            None => CodeLineGeometry::Normal(self.text.geometry(&Self::line_text(doc, line))),
         }
     }
 
@@ -1007,12 +1078,12 @@ impl CodeView {
                     line = prev;
                     geometry =
                         self.geometry_of(doc, line, |r| r.count().saturating_sub(reach)..r.count());
-                    row = geometry.rows.len() - 1;
+                    row = geometry.row_count() - 1;
                 } else {
                     head = 0;
                     break;
                 }
-            } else if row + 1 < geometry.rows.len() {
+            } else if row + 1 < geometry.row_count() {
                 row += 1;
             } else if line + 1 < doc.line_count() {
                 let mut next = line + 1;
@@ -1051,7 +1122,7 @@ impl CodeView {
         let (d, upstream) = if end {
             geometry.hit_row_affine(row, f32::INFINITY)
         } else {
-            (geometry.rows[row].start, false)
+            (geometry.row_start(row), false)
         };
         (start + d, upstream)
     }
@@ -1574,7 +1645,7 @@ impl CodeView {
                         let rows = rows.clone();
                         self.geometry_of(doc, line, |_| rows)
                     }
-                    None => self.text.geometry(&text),
+                    None => CodeLineGeometry::Normal(self.text.geometry(&text)),
                 };
                 if selected && !selection.is_empty() {
                     let local = selection.start.saturating_sub(range.start)

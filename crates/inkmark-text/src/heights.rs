@@ -10,6 +10,7 @@ use std::ops::Range;
 pub struct HeightCache {
     heights: Vec<f32>,
     measured: Vec<bool>,
+    measured_lines: Vec<usize>,
     measured_count: usize,
     /// 1-based Fenwick tree over `heights`, summed in f64 to avoid drift.
     tree: Vec<f64>,
@@ -33,6 +34,7 @@ impl HeightCache {
         let mut cache = Self {
             heights: Vec::new(),
             measured: Vec::new(),
+            measured_lines: Vec::new(),
             measured_count: 0,
             tree: Vec::new(),
             estimates: Vec::new(),
@@ -49,9 +51,56 @@ impl HeightCache {
         self.estimates.clone_from(&self.heights);
         self.measured.clear();
         self.measured.resize(self.heights.len(), false);
+        self.measured_lines.clear();
         self.measured_count = 0;
         self.tree = fenwick(&self.heights);
         self.estimate_tree = fenwick(&self.estimates);
+    }
+
+    /// Forgets every measurement and restores each measured line to its
+    /// remembered estimate. O(measured) when sparse; O(n) memcpy otherwise.
+    pub fn clear_measured(&mut self) {
+        if self.measured_count == 0 {
+            self.measured_lines.clear();
+            return;
+        }
+        if self.measured_lines.len().saturating_mul(8) > self.heights.len() {
+            self.heights.clone_from(&self.estimates);
+            self.tree.clone_from(&self.estimate_tree);
+            self.measured.fill(false);
+            self.measured_lines.clear();
+            self.measured_count = 0;
+            return;
+        }
+        for line in self.measured_lines.drain(..) {
+            if self.measured[line] {
+                self.measured[line] = false;
+                let est = self.estimates[line];
+                let delta = f64::from(est) - f64::from(self.heights[line]);
+                self.heights[line] = est;
+                if delta != 0.0 {
+                    fenwick_add(&mut self.tree, line, delta);
+                }
+            }
+        }
+        self.measured_count = 0;
+    }
+
+    /// Updates `line`'s remembered estimate. Unmeasured lines adopt the new
+    /// estimate as their active height; measured lines keep their laid-out height.
+    pub fn set_estimate(&mut self, line: usize, estimate: f32) {
+        let delta = f64::from(estimate) - f64::from(self.estimates[line]);
+        if delta != 0.0 {
+            self.estimates[line] = estimate;
+            fenwick_add(&mut self.estimate_tree, line, delta);
+        }
+        if !self.measured[line] {
+            let h_delta = f64::from(estimate) - f64::from(self.heights[line]);
+            if h_delta != 0.0 {
+                self.heights[line] = estimate;
+                fenwick_add(&mut self.tree, line, h_delta);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -84,6 +133,10 @@ impl HeightCache {
             self.measured[line] = measured;
             if measured {
                 self.measured_count += 1;
+                self.measured_lines.push(line);
+                if self.measured_lines.len() > self.measured_count.saturating_mul(2).max(64) {
+                    self.measured_lines.retain(|&l| self.measured[l]);
+                }
             } else {
                 self.measured_count -= 1;
             }
@@ -117,6 +170,20 @@ impl HeightCache {
         }
         let removed_measured = self.measured[range.clone()].iter().filter(|&&m| m).count();
         let added = estimates.len();
+        let start = range.start;
+        let end = range.end;
+        self.measured_lines.retain_mut(|l| {
+            if *l < start {
+                self.measured[*l]
+            } else if *l < end {
+                false
+            } else if self.measured[*l] {
+                *l = *l - (end - start) + added;
+                true
+            } else {
+                false
+            }
+        });
         self.heights
             .splice(range.clone(), estimates.iter().copied());
         self.estimates.splice(range.clone(), estimates);
@@ -393,5 +460,70 @@ mod tests {
         // Same anchor, new absolute position: the view does not jump.
         assert_eq!(cache.anchor_y(anchor), 530.0);
         assert_eq!(cache.scroll_by(anchor, 10.0, 100.0).line, 51);
+    }
+
+    #[test]
+    fn clear_measured_restores_estimates_sparse_and_dense() {
+        // Sparse path: fewer than 1/8 of lines measured.
+        let mut cache = HeightCache::new((0..200).map(|i| 10.0 + (i % 5) as f32));
+        let original_total = cache.total();
+        for i in [0, 7, 42, 199] {
+            cache.set_measured(i, 99.0);
+        }
+        assert_eq!(cache.measured_count(), 4);
+        cache.clear_measured();
+        assert_eq!(cache.measured_count(), 0);
+        assert!((cache.total() - original_total).abs() < 1e-6);
+        for i in 0..200 {
+            assert!(!cache.is_measured(i));
+            assert_eq!(cache.height(i), cache.estimate(i));
+        }
+
+        // Dense path: more than 1/8 of lines measured.
+        for i in (0..200).step_by(2) {
+            cache.set_measured(i, 77.0);
+        }
+        assert_eq!(cache.measured_count(), 100);
+        cache.clear_measured();
+        assert_eq!(cache.measured_count(), 0);
+        assert!((cache.total() - original_total).abs() < 1e-6);
+        for i in 0..200 {
+            assert!(!cache.is_measured(i));
+            assert_eq!(cache.height(i), cache.estimate(i));
+        }
+    }
+
+    #[test]
+    fn clear_measured_after_splices_restores_shifted_lines() {
+        let mut cache = HeightCache::new([10.0; 50]);
+        cache.set_measured(5, 30.0);
+        cache.set_measured(40, 50.0);
+        // Insert 3 lines at 10..11 (net +2), shifting line 40 -> 42.
+        cache.splice(10..11, [12.0, 12.0, 12.0].into_iter());
+        assert!(cache.is_measured(5));
+        assert!(cache.is_measured(42));
+        assert_eq!(cache.measured_count(), 2);
+        cache.clear_measured();
+        assert_eq!(cache.measured_count(), 0);
+        assert!(!cache.is_measured(5));
+        assert!(!cache.is_measured(42));
+        assert_eq!(cache.height(5), 10.0);
+        assert_eq!(cache.height(42), 10.0);
+        assert!((cache.total() - cache.estimate_total()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn set_estimate_updates_unmeasured_and_preserves_measured() {
+        let mut cache = HeightCache::new([10.0, 20.0, 30.0]);
+        cache.set_measured(1, 50.0);
+        cache.set_estimate(0, 15.0);
+        cache.set_estimate(1, 25.0);
+        assert_eq!(cache.height(0), 15.0);
+        assert_eq!(cache.estimate(0), 15.0);
+        assert_eq!(cache.height(1), 50.0);
+        assert_eq!(cache.estimate(1), 25.0);
+        assert!(cache.is_measured(1));
+        assert!((cache.total() - 95.0).abs() < 1e-6);
+        assert!((cache.estimate_total() - 70.0).abs() < 1e-6);
     }
 }

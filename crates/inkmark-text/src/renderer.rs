@@ -335,6 +335,12 @@ impl TextRenderer {
         {
             return false;
         }
+        let metrics_changed = self.config.is_none_or(|prev| {
+            prev.monospace != config.monospace
+                || prev.font_size != config.font_size
+                || prev.line_height != config.line_height
+        }) || self.pixels_per_point != pixels_per_point
+            || self.font_generation != generation;
         self.font_generation = generation;
         self.config = Some(config);
         self.pixels_per_point = pixels_per_point;
@@ -342,9 +348,11 @@ impl TextRenderer {
         // Drop the table, not only its entries, so a font change does not
         // keep the buckets from thousands of old lines.
         self.lines = HashMap::new();
-        self.wide_scale_cache.clear();
         self.cached_bytes = 0;
-        self.avg_advance_px = self.measure_avg_advance();
+        if metrics_changed {
+            self.wide_scale_cache.clear();
+            self.avg_advance_px = self.measure_avg_advance();
+        }
         true
     }
 

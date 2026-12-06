@@ -11,7 +11,9 @@
 //!   (see `live_layout::build`); it's edited in the code pane.
 
 use std::ops::Range;
+use std::rc::Rc;
 
+use egui::{Rect, Vec2, pos2, vec2};
 use inkmark_text::{ClusterSpan, LineGeometry, Row};
 use unicode_width::UnicodeWidthChar;
 
@@ -114,27 +116,26 @@ impl Rows {
             .saturating_sub(1)
     }
 
-    /// Caret geometry for the whole line, `row_height` points a row and
-    /// `cell` points a column. Only rows in `window` get their clusters;
-    /// the rest have their bounds and nothing to hit or measure, so ask
-    /// only about rows in the window. `row_text(range)` returns the line's
-    /// bytes in `range`.
+    /// Caret geometry for `window` rows of the line, `row_height` points a
+    /// row and `cell` points a column. Only rows in `window` are materialized
+    /// (O(window.len()) memory instead of O(self.count())); every method on
+    /// [`LongGeometry`] still takes and returns line-global row indices.
+    /// `row_text(range)` returns the line's bytes in `range`.
     pub(crate) fn geometry(
-        &self,
+        self: &Rc<Self>,
         window: Range<usize>,
         cell: f32,
         row_height: f32,
         mut row_text: impl FnMut(Range<usize>) -> String,
-    ) -> LineGeometry {
-        let window = window.start.min(self.count())..window.end.min(self.count());
-        let rows = (0..self.count())
+    ) -> LongGeometry {
+        let count = self.count();
+        let start = window.start.min(count);
+        let end = window.end.min(count).max(start);
+        let rows = (start..end)
             .map(|i| {
                 let range = self.range(i);
-                let clusters = if window.contains(&i) {
-                    clusters(&row_text(range.clone()), range.start, cell, self.spaces[i])
-                } else {
-                    Vec::new()
-                };
+                let clusters =
+                    clusters(&row_text(range.clone()), range.start, cell, self.spaces[i]);
                 Row {
                     top: i as f32 * row_height,
                     height: row_height,
@@ -145,7 +146,132 @@ impl Rows {
                 }
             })
             .collect();
-        LineGeometry { rows }
+        LongGeometry {
+            rows: Rc::clone(self),
+            window_start: start,
+            row_height,
+            inner: LineGeometry { rows },
+        }
+    }
+}
+
+/// Windowed caret and hit-test geometry for a long line. Only rows inside the
+/// requested window are allocated; all row indices are line-global.
+pub(crate) struct LongGeometry {
+    rows: Rc<Rows>,
+    window_start: usize,
+    row_height: f32,
+    inner: LineGeometry,
+}
+
+impl LongGeometry {
+    pub(crate) fn row_count(&self) -> usize {
+        self.rows.count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn height(&self) -> f32 {
+        self.rows.count() as f32 * self.row_height
+    }
+
+    pub(crate) fn row_start(&self, row: usize) -> usize {
+        self.rows.range(row).start
+    }
+
+    pub(crate) fn row_of_affine(&self, byte: usize, upstream: bool) -> usize {
+        let row = self.rows.row_of(byte);
+        if upstream
+            && row > 0
+            && self.rows.range(row).start == byte
+            && self.rows.range(row - 1).end == byte
+        {
+            row - 1
+        } else {
+            row
+        }
+    }
+
+    pub(crate) fn caret_x(&self, row: usize, byte: usize) -> f32 {
+        match row.checked_sub(self.window_start) {
+            Some(local) if local < self.inner.rows.len() => self.inner.caret_x(local, byte),
+            _ => 0.0,
+        }
+    }
+
+    pub(crate) fn caret_rect_affine(&self, byte: usize, width: f32, upstream: bool) -> Rect {
+        let row = self.row_of_affine(byte, upstream);
+        let x = self.caret_x(row, byte);
+        Rect::from_min_size(
+            pos2(x, row as f32 * self.row_height),
+            vec2(width, self.row_height),
+        )
+    }
+
+    pub(crate) fn hit_row_affine(&self, row: usize, x: f32) -> (usize, bool) {
+        let Some(local) = row
+            .checked_sub(self.window_start)
+            .filter(|&i| i < self.inner.rows.len())
+        else {
+            return (self.rows.range(row).end, false);
+        };
+        let r = &self.inner.rows[local];
+        for c in &r.clusters {
+            if x < c.x + c.w / 2.0 {
+                return (c.start, false);
+            }
+        }
+        let next_start = (row + 1 < self.rows.count()).then(|| self.rows.range(row + 1).start);
+        match (r.clusters.last(), next_start) {
+            (Some(last), Some(_)) if r.ends_in_space => (last.start, false),
+            (Some(last), Some(next)) => (last.end, last.end == next),
+            _ => (r.end, false),
+        }
+    }
+
+    pub(crate) fn hit_affine(&self, pos: Vec2) -> (usize, bool) {
+        let count = self.rows.count();
+        let mut row = if self.row_height > 0.0 && pos.y > 0.0 {
+            ((pos.y / self.row_height).floor() as usize).min(count.saturating_sub(1))
+        } else {
+            0
+        };
+        while row + 1 < count && pos.y >= row as f32 * self.row_height + self.row_height {
+            row += 1;
+        }
+        while row > 0 && pos.y < (row - 1) as f32 * self.row_height + self.row_height {
+            row -= 1;
+        }
+        self.hit_row_affine(row, pos.x)
+    }
+
+    pub(crate) fn selection_rects(
+        &self,
+        range: Range<usize>,
+        through_newline: bool,
+        newline_width: f32,
+        out: &mut Vec<Rect>,
+    ) {
+        let total = self.rows.count();
+        for (local, r) in self.inner.rows.iter().enumerate() {
+            let is_last = self.window_start + local + 1 == total;
+            let start = range.start.max(r.start);
+            let end = range.end.min(r.end);
+            if start > end || (start == end && !(is_last && through_newline)) {
+                continue;
+            }
+            let mut x0 = self.inner.caret_x(local, start);
+            let mut x1 = self.inner.caret_x(local, end);
+            if is_last && through_newline {
+                x1 += newline_width;
+            }
+            if x1 < x0 {
+                std::mem::swap(&mut x0, &mut x1);
+            }
+            out.push(Rect::from_min_max(
+                pos2(x0, r.top),
+                pos2(x1, r.top + r.height),
+            ));
+        }
     }
 }
 
@@ -290,10 +416,11 @@ mod tests {
     #[test]
     fn geometry_puts_each_character_on_its_cells() {
         let text = "ab\u{301}c 漢x";
-        let rows = Rows::wrap([text], 80);
+        let rows = Rc::new(Rows::wrap([text], 80));
         let g = rows.geometry(0..1, 10.0, 20.0, |r| text[r].to_owned());
-        assert_eq!(g.rows.len(), 1);
-        let c = &g.rows[0].clusters;
+        assert_eq!(g.row_count(), 1);
+        assert_eq!(g.inner.rows.len(), 1);
+        let c = &g.inner.rows[0].clusters;
         // a, b + combining acute, c, space, 漢 (two cells), x.
         assert_eq!(c.len(), 6);
         assert_eq!((c[1].start, c[1].end, c[1].x), (1, 4, 10.0));
@@ -303,13 +430,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_window_has_clusters() {
+    fn only_the_window_is_materialized() {
         let text = "word ".repeat(100);
-        let rows = Rows::wrap([text.as_str()], 20);
+        let rows = Rc::new(Rows::wrap([text.as_str()], 20));
         let g = rows.geometry(2..3, 10.0, 20.0, |r| text[r].to_owned());
-        assert_eq!(g.rows.len(), rows.count());
-        assert!(g.rows[0].clusters.is_empty() && !g.rows[2].clusters.is_empty());
-        assert_eq!(g.rows[3].top, 60.0);
+        assert_eq!(g.row_count(), rows.count());
+        assert_eq!(g.inner.rows.len(), 1);
+        assert_eq!(g.inner.rows[0].top, 40.0);
+        assert!(!g.inner.rows[0].clusters.is_empty());
         assert_eq!(g.height(), rows.count() as f32 * 20.0);
     }
 
@@ -325,15 +453,71 @@ mod tests {
     #[test]
     fn hanging_spaces_are_one_cluster_and_end_stops_after_the_word() {
         let text = "a a      bbb";
-        let rows = Rows::wrap([text], 4);
-        let g = rows.geometry(0..2, 10.0, 20.0, |r| text[r].to_owned());
-        let c = &g.rows[0].clusters;
+        let rows = Rc::new(Rows::wrap([text], 4));
+        let g = rows.geometry(0..1, 10.0, 20.0, |r| text[r].to_owned());
+        let c = &g.inner.rows[0].clusters;
         // a, the space between the words, a, then the six hanging spaces.
         assert_eq!(c.len(), 4);
         assert_eq!((c[1].start, c[1].end), (1, 2));
         assert_eq!((c[3].start, c[3].end, c[3].x, c[3].w), (3, 9, 30.0, 10.0));
+        // Even with a 1-row window ending before the last row of the line,
+        // hit_row_affine still knows another row follows.
         assert_eq!(g.hit_row_affine(0, f32::INFINITY), (3, false));
         assert_eq!(g.hit_row_affine(0, 200.0), (3, false));
+    }
+
+    #[test]
+    fn windowed_geometry_matches_full_line_oracle() {
+        let text = "abcdefghij ab cdefghij a a      bbb ".repeat(20);
+        let rows = Rc::new(Rows::wrap([text.as_str()], 8));
+        let cell = 9.0;
+        let row_h = 18.0;
+        let full = rows.geometry(0..rows.count(), cell, row_h, |r| text[r].to_owned());
+        let win = 5..10;
+        let windowed = rows.geometry(win.clone(), cell, row_h, |r| text[r].to_owned());
+        assert_eq!(windowed.inner.rows.len(), win.len());
+
+        // Check hit_row_affine and hit_affine across every row in the window,
+        // including the last row of the window (mid-word and space wraps).
+        for row in win.clone() {
+            let r = rows.range(row);
+            assert_eq!(windowed.row_start(row), full.row_start(row));
+            for x in [-5.0, 0.0, 4.0, 18.0, 50.0, 500.0, f32::INFINITY] {
+                assert_eq!(windowed.hit_row_affine(row, x), full.hit_row_affine(row, x));
+            }
+            let y = row as f32 * row_h + row_h * 0.5;
+            assert_eq!(
+                windowed.hit_affine(vec2(500.0, y)),
+                full.hit_affine(vec2(500.0, y))
+            );
+            for upstream in [false, true] {
+                assert_eq!(
+                    windowed.row_of_affine(r.start, upstream),
+                    full.row_of_affine(r.start, upstream)
+                );
+                if !upstream || row > win.start {
+                    assert_eq!(
+                        windowed.caret_rect_affine(r.start, 2.0, upstream),
+                        full.caret_rect_affine(r.start, 2.0, upstream)
+                    );
+                }
+            }
+        }
+
+        // Check selection_rects for the windowed rows match the full oracle's
+        // rects in the same y band.
+        let sel = rows.range(4).start + 2..rows.range(11).end;
+        let mut full_rects = Vec::new();
+        full.selection_rects(sel.clone(), true, 6.0, &mut full_rects);
+        let win_top = win.start as f32 * row_h;
+        let win_bottom = win.end as f32 * row_h;
+        let expected: Vec<Rect> = full_rects
+            .into_iter()
+            .filter(|r| r.top() >= win_top && r.bottom() <= win_bottom)
+            .collect();
+        let mut got = Vec::new();
+        windowed.selection_rects(sel, true, 6.0, &mut got);
+        assert_eq!(got, expected);
     }
 
     #[test]
