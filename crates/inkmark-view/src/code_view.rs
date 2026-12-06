@@ -524,6 +524,12 @@ impl CodeView {
 
         if self.read_only {
             self.preedit.clear();
+            self.pending_folds = None;
+            if !self.folds.ranges().is_empty() {
+                let cleared = self.folds.ranges().to_vec();
+                self.folds.clear();
+                self.restore_fold_heights(doc, &cleared);
+            }
         }
         if focused {
             let current = parse
@@ -1316,11 +1322,92 @@ impl CodeView {
         extend: bool,
         from_table: &mut bool,
     ) -> bool {
-        if let Some(command) = tables::command(action) {
-            if self.read_only {
-                *from_table = true;
-                return false;
+        if self.read_only {
+            match action {
+                Action::SelectAll
+                | Action::WordLeft
+                | Action::WordRight
+                | Action::DocumentStart
+                | Action::DocumentEnd
+                | Action::SelectWord
+                | Action::SelectParagraph
+                | Action::MatchBracket => {}
+                Action::InsertRowAbove
+                | Action::InsertRowBelow
+                | Action::InsertColumnLeft
+                | Action::InsertColumnRight
+                | Action::DeleteRow
+                | Action::DeleteColumn
+                | Action::MoveRowUp
+                | Action::MoveRowDown
+                | Action::MoveColumnLeft
+                | Action::MoveColumnRight
+                | Action::FormatTable
+                | Action::InsertTable => {
+                    *from_table = true;
+                    return false;
+                }
+                Action::Undo
+                | Action::Redo
+                | Action::Bold
+                | Action::Italic
+                | Action::Code
+                | Action::Strikethrough
+                | Action::Link
+                | Action::ToggleTask
+                | Action::Heading0
+                | Action::Heading1
+                | Action::Heading2
+                | Action::Heading3
+                | Action::Heading4
+                | Action::Heading5
+                | Action::Heading6
+                | Action::DeleteWordLeft
+                | Action::DeleteWordRight => return true,
+                Action::CycleMode
+                | Action::FocusCode
+                | Action::FocusLive
+                | Action::ToggleMinimap
+                | Action::OpenFile
+                | Action::Save
+                | Action::SaveAs
+                | Action::OpenFolder
+                | Action::ToggleSidebar
+                | Action::NewFile
+                | Action::RecentFiles
+                | Action::Back
+                | Action::Forward
+                | Action::Rename
+                | Action::MoveToTrash
+                | Action::Find
+                | Action::Replace
+                | Action::FindNext
+                | Action::FindPrevious
+                | Action::GoToLine
+                | Action::SearchFolder
+                | Action::PinSearchResult
+                | Action::ToggleOutline
+                | Action::NewFolder
+                | Action::ShowKeys
+                | Action::CloseTab
+                | Action::TabNext
+                | Action::TabPrevious
+                | Action::TabLeft
+                | Action::TabRight
+                | Action::Tab1
+                | Action::Tab2
+                | Action::Tab3
+                | Action::Tab4
+                | Action::Tab5
+                | Action::Tab6
+                | Action::Tab7
+                | Action::Tab8
+                | Action::Tab9
+                | Action::ReopenTab
+                | Action::ShowSyntax => return false,
             }
+        }
+        if let Some(command) = tables::command(action) {
             let Some(parse) = parse else {
                 *from_table = true;
                 return false;
@@ -1341,26 +1428,7 @@ impl CodeView {
         let range = sel.range();
         let head = sel.head;
         if let Some(level) = action.heading_level() {
-            if !self.read_only {
-                self.apply_plan(doc, commands::set_heading(doc, sel, level));
-            }
-            return true;
-        }
-        if self.read_only
-            && matches!(
-                action,
-                Action::Undo
-                    | Action::Redo
-                    | Action::Bold
-                    | Action::Italic
-                    | Action::Code
-                    | Action::Strikethrough
-                    | Action::Link
-                    | Action::ToggleTask
-                    | Action::DeleteWordLeft
-                    | Action::DeleteWordRight
-            )
-        {
+            self.apply_plan(doc, commands::set_heading(doc, sel, level));
             return true;
         }
         match action {

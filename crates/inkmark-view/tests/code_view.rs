@@ -920,51 +920,41 @@ fn read_only_blocks_all_mutating_events() {
     h.press(Key::Tab);
     h.key(Key::Tab, SHIFT);
 
-    h.view.set_selection(Selection {
-        anchor: alpha,
-        head: alpha + 5,
-    });
-    h.frame(vec![]);
-    for action in [
-        Action::Undo,
-        Action::Redo,
-        Action::DeleteWordLeft,
-        Action::DeleteWordRight,
-        Action::Bold,
-        Action::Italic,
-        Action::Code,
-        Action::Strikethrough,
-        Action::Link,
-        Action::ToggleTask,
-        Action::Heading0,
-        Action::Heading1,
-        Action::Heading2,
-        Action::Heading3,
-        Action::Heading4,
-        Action::Heading5,
-        Action::Heading6,
-    ] {
-        press_action(&mut h, action);
-    }
-
     let cell = initial_text.find("| 1 |").unwrap() + 2;
-    h.view.set_selection(Selection::caret(cell));
-    h.frame(vec![]);
-    for action in [
-        Action::FormatTable,
-        Action::InsertTable,
-        Action::InsertRowAbove,
-        Action::InsertRowBelow,
-        Action::InsertColumnLeft,
-        Action::InsertColumnRight,
-        Action::DeleteRow,
-        Action::DeleteColumn,
-        Action::MoveRowUp,
-        Action::MoveRowDown,
-        Action::MoveColumnLeft,
-        Action::MoveColumnRight,
-    ] {
-        press_action(&mut h, action);
+    for action in Action::ALL {
+        let chords: Vec<_> = h.view.keys().chords(action).to_vec();
+        for chord in chords {
+            h.view.set_selection(Selection {
+                anchor: alpha,
+                head: alpha + 5,
+            });
+            h.frame(vec![]);
+            h.key(chord.key, chord.modifiers);
+            assert_eq!(
+                h.doc.epoch(),
+                initial_epoch,
+                "action {action:?} mutated doc on selection"
+            );
+            assert_eq!(
+                h.text(),
+                initial_text,
+                "action {action:?} changed text on selection"
+            );
+
+            h.view.set_selection(Selection::caret(cell));
+            h.frame(vec![]);
+            h.key(chord.key, chord.modifiers);
+            assert_eq!(
+                h.doc.epoch(),
+                initial_epoch,
+                "action {action:?} mutated doc in table"
+            );
+            assert_eq!(
+                h.text(),
+                initial_text,
+                "action {action:?} changed text in table"
+            );
+        }
     }
 
     h.view.set_selection(Selection::caret(alpha));
@@ -988,11 +978,12 @@ fn read_only_allows_navigation_selection_copy_and_suppresses_ime() {
         active_range_chars: None,
     })]);
     h.view.read_only = true;
-    let out = h.frame(vec![]);
+    let out = h.frame(vec![Event::Ime(ImeEvent::Commit("late".into()))]);
     assert!(
         out.platform_output.ime.is_none(),
         "focused read-only CodeView must not emit IME output"
     );
+    assert_eq!(h.text(), "alpha beta\ngamma delta");
 
     let initial_epoch = h.doc.epoch();
 
@@ -1062,11 +1053,31 @@ fn read_only_hides_fold_markers_and_ignores_gutter_clicks() {
         "editable mode should paint fold marker"
     );
 
+    h.click(pos2(4.0, 10.0));
+    let folded_out = h.frame(vec![]);
+    assert!(
+        !h.view.hidden_ranges().is_empty(),
+        "clicking gutter while editable should fold the heading body"
+    );
+    assert!(
+        shapes_contain_text(&folded_out.shapes, "▸"),
+        "folded heading should paint closed marker"
+    );
+    assert_eq!(h.view.measured_height(1), 0.0);
+
     h.view.read_only = true;
     let ro_out = h.frame(vec![]);
     assert!(
+        h.view.hidden_ranges().is_empty(),
+        "enabling read_only must clear existing folds"
+    );
+    assert!(
         !shapes_contain_text(&ro_out.shapes, "▾") && !shapes_contain_text(&ro_out.shapes, "▸"),
         "read-only mode must not paint fold markers"
+    );
+    assert!(
+        h.view.measured_height(1) > 0.0,
+        "clearing folds on read_only must restore body line heights"
     );
 
     h.click(pos2(4.0, 10.0));
