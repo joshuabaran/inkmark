@@ -1321,4 +1321,241 @@ mod tests {
         assert_eq!(seg.strikes, expected.strikes);
         assert_eq!(&seg.text[seg.maths[7].display.clone()], "\u{FFFC}");
     }
+
+    #[test]
+    fn widen_all_matches_sequential_widen_on_random_inputs() {
+        use crate::live_layout::{MathAtom, Piece, Segment};
+
+        struct XorShift64(u64);
+        impl XorShift64 {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn range(&mut self, upper: usize) -> usize {
+                (self.next() as usize) % upper
+            }
+        }
+
+        fn ref_retarget(r: &mut std::ops::Range<usize>, at: usize, old_len: usize, new_len: usize) {
+            let old_end = at + old_len;
+            let shift = new_len as isize - old_len as isize;
+            if r.end <= at || shift == 0 {
+                return;
+            }
+            if r.start >= old_end {
+                r.start = (r.start as isize + shift) as usize;
+                r.end = (r.end as isize + shift) as usize;
+                return;
+            }
+            if r.start > at {
+                r.start = (r.start as isize + shift) as usize;
+            }
+            r.end = (r.end as isize + shift) as usize;
+        }
+
+        fn sequential_widen(seg: &mut Segment, plan: &[(usize, usize)]) {
+            for &(i, n) in plan {
+                let at = seg.maths[i].display.start;
+                let old_len = seg.maths[i].display.end - at;
+                seg.text.replace_range(at..at + old_len, &"M".repeat(n));
+                seg.maths[i].display.end = at + n;
+                for m in &mut seg.maths[i + 1..] {
+                    ref_retarget(&mut m.display, at, old_len, n);
+                }
+                for p in &mut seg.pieces {
+                    ref_retarget(&mut p.display, at, old_len, n);
+                }
+                for (r, _) in &mut seg.runs {
+                    ref_retarget(r, at, old_len, n);
+                }
+                for (r, _) in &mut seg.colors {
+                    ref_retarget(r, at, old_len, n);
+                }
+                for r in &mut seg.strikes {
+                    ref_retarget(r, at, old_len, n);
+                }
+            }
+        }
+
+        let styles = [
+            FontStyle {
+                bold: true,
+                ..FontStyle::default()
+            },
+            FontStyle {
+                italic: true,
+                ..FontStyle::default()
+            },
+            FontStyle {
+                mono: true,
+                ..FontStyle::default()
+            },
+            FontStyle {
+                bold: true,
+                italic: true,
+                ..FontStyle::default()
+            },
+        ];
+        let palette = [Color32::RED, Color32::GREEN, Color32::BLUE, Color32::YELLOW];
+        let seps = ["", "a", "xy ", "日本語", "—"];
+
+        let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
+        for iter in 0..200 {
+            let formula_count = 1 + rng.range(16);
+            let mut text = String::new();
+            let mut pieces = Vec::new();
+            let mut maths = Vec::new();
+            let mut boundaries = vec![0usize];
+            let mut src = 0usize;
+
+            for idx in 0..formula_count {
+                let sep = seps[rng.range(seps.len())];
+                if !sep.is_empty() {
+                    let start = text.len();
+                    text.push_str(sep);
+                    for (off, _) in sep.char_indices().skip(1) {
+                        boundaries.push(start + off);
+                    }
+                    boundaries.push(text.len());
+                    pieces.push(Piece {
+                        display: start..text.len(),
+                        source: src..src + sep.len(),
+                        exact: true,
+                    });
+                    src += sep.len();
+                }
+
+                let start = text.len();
+                // Mix 3-byte `\u{FFFC}` placeholders with already-widened M runs
+                // so plans exercise shrinking, unchanged, and growing shifts.
+                if rng.range(3) == 0 {
+                    let init_ms = 1 + rng.range(6);
+                    for _ in 0..init_ms {
+                        text.push('M');
+                    }
+                } else {
+                    text.push('\u{FFFC}');
+                }
+                let end = text.len();
+                boundaries.push(start);
+                boundaries.push(end);
+                pieces.push(Piece {
+                    display: start..end,
+                    source: src..src + 4,
+                    exact: false,
+                });
+                maths.push(MathAtom {
+                    display: start..end,
+                    source: src..src + 4,
+                    tex: format!("f_{idx}"),
+                    display_style: false,
+                });
+                src += 4;
+            }
+
+            let tail = seps[rng.range(seps.len())];
+            if !tail.is_empty() {
+                let start = text.len();
+                text.push_str(tail);
+                boundaries.push(text.len());
+                pieces.push(Piece {
+                    display: start..text.len(),
+                    source: src..src + tail.len(),
+                    exact: true,
+                });
+            }
+
+            boundaries.sort_unstable();
+            boundaries.dedup();
+
+            let rand_range = |rng: &mut XorShift64| {
+                let a = boundaries[rng.range(boundaries.len())];
+                let b = if rng.range(4) == 0 {
+                    a // Explicit empty boundary range.
+                } else {
+                    boundaries[rng.range(boundaries.len())]
+                };
+                a.min(b)..a.max(b)
+            };
+
+            let extra_pieces = rng.range(4);
+            for _ in 0..extra_pieces {
+                let r = rand_range(&mut rng);
+                pieces.push(Piece {
+                    display: r,
+                    source: 0..0,
+                    exact: false,
+                });
+            }
+
+            let runs: Vec<_> = (0..rng.range(10))
+                .map(|_| (rand_range(&mut rng), styles[rng.range(styles.len())]))
+                .collect();
+            let colors: Vec<_> = (0..rng.range(10))
+                .map(|_| (rand_range(&mut rng), palette[rng.range(palette.len())]))
+                .collect();
+            let strikes: Vec<_> = (0..rng.range(10)).map(|_| rand_range(&mut rng)).collect();
+
+            let mut plan = Vec::new();
+            for i in 0..formula_count {
+                // ~25% omitted/failed formulas.
+                if rng.range(4) == 0 {
+                    continue;
+                }
+                let n = 1 + rng.range(12);
+                plan.push((i, n));
+            }
+
+            let mut seg = Segment {
+                text,
+                pieces,
+                maths,
+                runs,
+                colors,
+                strikes,
+                ..Segment::default()
+            };
+            let mut expected = seg.clone();
+
+            sequential_widen(&mut expected, &plan);
+            widen_all(&mut seg, &plan);
+
+            assert_eq!(seg.text, expected.text, "iter {iter} text mismatch");
+            assert_eq!(
+                seg.maths
+                    .iter()
+                    .map(|m| m.display.clone())
+                    .collect::<Vec<_>>(),
+                expected
+                    .maths
+                    .iter()
+                    .map(|m| m.display.clone())
+                    .collect::<Vec<_>>(),
+                "iter {iter} maths mismatch"
+            );
+            assert_eq!(
+                seg.pieces
+                    .iter()
+                    .map(|p| p.display.clone())
+                    .collect::<Vec<_>>(),
+                expected
+                    .pieces
+                    .iter()
+                    .map(|p| p.display.clone())
+                    .collect::<Vec<_>>(),
+                "iter {iter} pieces mismatch"
+            );
+            assert_eq!(seg.runs, expected.runs, "iter {iter} runs mismatch");
+            assert_eq!(seg.colors, expected.colors, "iter {iter} colors mismatch");
+            assert_eq!(
+                seg.strikes, expected.strikes,
+                "iter {iter} strikes mismatch"
+            );
+        }
+    }
 }

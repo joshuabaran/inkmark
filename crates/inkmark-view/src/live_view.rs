@@ -49,6 +49,7 @@ const REVEAL_FRAMES: u8 = 3;
 /// Height of a blank source line, in rows.
 const BLANK_LINE: f32 = 0.6;
 const CELL_CACHE_CAP: usize = 16_384;
+const CELL_CACHE_MAX_BYTES: usize = 1024;
 const TABLE_CACHE_CAP: usize = 8;
 
 /// Laid-out text: a leaf's (or a table cell's) display segments.
@@ -132,6 +133,7 @@ struct Grid {
     row_y: Vec<f32>,
     row_h: Vec<f32>,
     has_head: bool,
+    sorted_cells: bool,
 }
 
 struct GridCell {
@@ -212,8 +214,16 @@ impl Grid {
 
     /// The cell showing source offset `at` (or the nearest one after it).
     fn cell_for(&self, at: usize) -> Option<&GridCell> {
-        let i = self.cells.partition_point(|c| c.block.range.end < at);
-        self.cells.get(i).or_else(|| self.cells.last())
+        if self.sorted_cells {
+            let i = self.cells.partition_point(|c| c.block.range.end < at);
+            self.cells.get(i).or_else(|| self.cells.last())
+        } else {
+            self.cells
+                .iter()
+                .find(|c| c.block.range.start <= at && at <= c.block.range.end)
+                .or_else(|| self.cells.iter().find(|c| c.block.range.start >= at))
+                .or_else(|| self.cells.last())
+        }
     }
 
     /// The cell under `local`: by row, then by column.
@@ -331,7 +341,7 @@ pub struct LiveView {
     /// Shortcuts, shared with the code pane and the app shell.
     keys: keys::KeyMap,
     frame_placed: HashMap<Range<usize>, Rc<Placed>>,
-    frame_placed_active: bool,
+    frame_placed_guard: Option<(u64, Selection, bool, u32)>,
     parse_revision: u64,
     table_cache: HashMap<TableCacheKey, Rc<Grid>>,
     cell_cache: CellCache,
@@ -374,7 +384,7 @@ impl LiveView {
             line_height: 26.0,
             keys: keys::KeyMap::builtin(),
             frame_placed: HashMap::new(),
-            frame_placed_active: false,
+            frame_placed_guard: None,
             parse_revision: 0,
             table_cache: HashMap::new(),
             cell_cache: CellCache::default(),
@@ -485,7 +495,7 @@ impl LiveView {
         // A leftover reveal would scroll the new text to the caret and drop
         // a scroll position restored after this reset.
         self.reveal_caret = 0;
-        self.frame_placed_active = false;
+        self.frame_placed_guard = None;
         self.frame_placed.clear();
         self.clear_table_caches();
     }
@@ -802,7 +812,12 @@ impl LiveView {
         self.sync_parse_revision(state);
         let parse = state.output();
         self.frame_placed.clear();
-        self.frame_placed_active = true;
+        self.frame_placed_guard = Some((
+            doc.epoch(),
+            self.selection,
+            self.focused,
+            frame.width.to_bits(),
+        ));
         let viewport = rect.height();
         if self.reading_scroll(ui, doc, parse, &response, frame) {
             self.scrolled = true;
@@ -812,7 +827,7 @@ impl LiveView {
             self.settle(doc, parse, frame.width, viewport, 0.0);
         }
         let caret = self.paint(&painter, doc, parse, frame);
-        self.frame_placed_active = false;
+        self.frame_placed_guard = None;
         self.frame_placed.clear();
         self.lines.paint_scrollbar(&painter, bar, &self.theme);
         if let Some(r) = minimap {
@@ -1442,7 +1457,12 @@ impl LiveView {
         leaf: Leaf,
         width: f32,
     ) -> Rc<Placed> {
-        if self.frame_placed_active {
+        if let Some(expected) = self.frame_placed_guard {
+            debug_assert_eq!(
+                expected,
+                (doc.epoch(), self.selection, self.focused, width.to_bits()),
+                "frame_placed invalidated while active"
+            );
             if let Some(p) = self.frame_placed.get(&leaf.block.range) {
                 return Rc::clone(p);
             }
@@ -1763,7 +1783,7 @@ impl LiveView {
                     }
                 } else {
                     let raw = doc.slice(cell.range.clone());
-                    let trimmed = raw.trim();
+                    let trimmed = trim_cell_ascii(raw.as_ref());
                     if trimmed.is_empty() {
                         (0.0, 0.0, row_height, false, false, None)
                     } else {
@@ -1771,8 +1791,10 @@ impl LiveView {
                             r.line.start <= cell.range.end && r.line.end >= cell.range.start
                         });
                         let plain = !revealed_in_cell && !is_head && is_plain_table_cell(trimmed);
-                        let cacheable =
-                            !revealed_in_cell && !trimmed.contains('[') && !trimmed.contains('$');
+                        let cacheable = !revealed_in_cell
+                            && trimmed.len() <= CELL_CACHE_MAX_BYTES
+                            && !trimmed.contains('[')
+                            && !trimmed.contains('$');
                         if cacheable && let Some(&m) = self.cell_cache.map(is_head).get(trimmed) {
                             (
                                 m.natural_width,
@@ -1791,24 +1813,26 @@ impl LiveView {
                             let natural_width = geometry_width(&g);
                             let max_word = geometry_max_word_width(trimmed, &g);
                             let single_line_height = g.height();
-                            let map = self.cell_cache.map_mut(is_head);
-                            if map.len() >= CELL_CACHE_CAP {
-                                map.clear();
+                            if cacheable {
+                                let map = self.cell_cache.map_mut(is_head);
+                                if map.len() >= CELL_CACHE_CAP {
+                                    map.clear();
+                                }
+                                map.insert(
+                                    trimmed.to_owned(),
+                                    CellMetrics {
+                                        natural_width,
+                                        max_word,
+                                        single_line_height,
+                                        wrapped: None,
+                                    },
+                                );
                             }
-                            map.insert(
-                                trimmed.to_owned(),
-                                CellMetrics {
-                                    natural_width,
-                                    max_word,
-                                    single_line_height,
-                                    wrapped: None,
-                                },
-                            );
                             (
                                 natural_width,
                                 max_word,
                                 single_line_height,
-                                true,
+                                cacheable,
                                 true,
                                 None,
                             )
@@ -1849,7 +1873,8 @@ impl LiveView {
                 max_w[c] = max_w[c].max(width + 2.0 * CELL_PAD_X);
                 min_w[c] = min_w[c]
                     .max(max_word + 2.0 + 2.0 * CELL_PAD_X)
-                    .min(max_w[c]);
+                    .min(max_w[c])
+                    .min(avail.max(MIN_COLUMN));
                 row_pa.push(PassACell {
                     natural_width,
                     single_line_height,
@@ -1911,7 +1936,7 @@ impl LiveView {
                         let raw = doc.slice(cell.range.clone());
                         self.cell_cache
                             .map(is_head)
-                            .get(raw.trim())
+                            .get(trim_cell_ascii(raw.as_ref()))
                             .and_then(|m| m.wrapped)
                             .filter(|w| w.inner_bits == wrap_bits)
                     } else {
@@ -1921,7 +1946,7 @@ impl LiveView {
                         (w.width, w.height, wrap_inner, OnceCell::new())
                     } else if pa.plain {
                         let raw = doc.slice(cell.range.clone());
-                        let trimmed = raw.trim();
+                        let trimmed = trim_cell_ascii(raw.as_ref());
                         let g = self.text.rich_geometry(RichLine {
                             text: trimmed,
                             runs: &[],
@@ -1929,7 +1954,9 @@ impl LiveView {
                         });
                         let text_w = geometry_width(&g);
                         let text_h = g.height();
-                        if let Some(m) = self.cell_cache.map_mut(is_head).get_mut(trimmed) {
+                        if pa.cacheable
+                            && let Some(m) = self.cell_cache.map_mut(is_head).get_mut(trimmed)
+                        {
                             m.wrapped = Some(WrappedMetrics {
                                 inner_bits: wrap_bits,
                                 width: text_w,
@@ -1956,7 +1983,11 @@ impl LiveView {
                         let text_h = body_height(&body);
                         if pa.cacheable {
                             let raw = doc.slice(cell.range.clone());
-                            if let Some(m) = self.cell_cache.map_mut(is_head).get_mut(raw.trim()) {
+                            if let Some(m) = self
+                                .cell_cache
+                                .map_mut(is_head)
+                                .get_mut(trim_cell_ascii(raw.as_ref()))
+                            {
                                 m.wrapped = Some(WrappedMetrics {
                                     inner_bits: wrap_bits,
                                     width: text_w,
@@ -1986,6 +2017,9 @@ impl LiveView {
             row_h.push(h);
             y += h;
         }
+        let sorted_cells = cells
+            .windows(2)
+            .all(|w| w[0].block.range.end <= w[1].block.range.end);
         let grid = Rc::new(Grid {
             cells,
             row_cells: row_cells_ranges,
@@ -1996,6 +2030,7 @@ impl LiveView {
             has_head: rows
                 .first()
                 .is_some_and(|r| r.0.kind == BlockKind::TableHead),
+            sorted_cells,
         });
         if self.table_cache.len() >= TABLE_CACHE_CAP {
             self.table_cache.clear();
@@ -3513,6 +3548,7 @@ impl LiveView {
             }
             self.theme = new_theme;
         }
+        // Snippets reuse one LiveView across distinct docs at epoch 0 without ParseState::revision.
         self.table_cache.clear();
         self.focused = false;
         self.preedit.clear();
@@ -3713,6 +3749,23 @@ fn geometry_width(geom: &LineGeometry) -> f32 {
         .fold(0.0, f32::max)
 }
 
+fn trim_cell_ascii(s: &str) -> &str {
+    s.trim_matches([' ', '\t'])
+}
+
+fn is_cjk_breakable(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
 fn geometry_max_word_width(text: &str, geom: &LineGeometry) -> f32 {
     let mut max_w = 0.0f32;
     for row in &geom.rows {
@@ -3725,6 +3778,11 @@ fn geometry_max_word_width(text: &str, geom: &LineGeometry) -> f32 {
                 if let Some(start_x) = word_start.take() {
                     max_w = max_w.max(word_end - start_x);
                 }
+            } else if slice.chars().any(is_cjk_breakable) {
+                if let Some(start_x) = word_start.take() {
+                    max_w = max_w.max(word_end - start_x);
+                }
+                max_w = max_w.max(c.w);
             } else {
                 match word_start {
                     Some(start_x) => {
@@ -4801,5 +4859,910 @@ mod tests {
             assert_eq!(edited, Some(true), "expected row insert for {src:?}");
             assert_eq!(doc.slice(0..doc.len()).as_ref(), expected);
         }
+    }
+
+    fn settle_parse(state: &mut ParseState, doc: &Document) {
+        while !state.is_settled() {
+            state.update(doc);
+            std::thread::yield_now();
+        }
+    }
+
+    fn run_live_frame(
+        ctx: &egui::Context,
+        view: &mut LiveView,
+        doc: &mut Document,
+        state: &mut ParseState,
+        events: Vec<Event>,
+        size: Vec2,
+    ) -> (f32, egui::FullOutput) {
+        let mut avail = 0.0;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    let (_, text_right, _) = view.pane_bounds(rect);
+                    avail = (text_right - rect.left() - 2.0 * PADDING).max(80.0);
+                    view.show(ui, doc, Some(state));
+                });
+            },
+        );
+        out.textures_delta.clear();
+        (avail, out)
+    }
+
+    fn assert_tables_match_fresh(
+        ctx: &egui::Context,
+        view: &mut LiveView,
+        doc: &Document,
+        parse: &ParseOutput,
+        avail: f32,
+        step: &str,
+    ) {
+        view.text.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: view.font_size,
+                line_height: view.line_height,
+                wrap_width: Some(avail),
+            },
+            1.0,
+        );
+        let mut fresh = LiveView::with_fonts(inkmark_text::Fonts::shared(ctx), Id::unique("fresh"));
+        fresh.font_size = view.font_size;
+        fresh.line_height = view.line_height;
+        fresh.theme = view.theme.clone();
+        fresh.focused = view.focused;
+        fresh.selection = view.selection;
+        fresh.parse_revision = view.parse_revision;
+        fresh.text.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: fresh.font_size,
+                line_height: fresh.line_height,
+                wrap_width: Some(avail),
+            },
+            1.0,
+        );
+        fresh.math.begin_frame();
+        fresh.sync(doc, false);
+
+        let mut tables_checked = 0usize;
+        for leaf in parse.blocks.leaves_from(0) {
+            if !matches!(leaf.block.kind, BlockKind::Table { .. }) {
+                continue;
+            }
+            tables_checked += 1;
+            let cached_p = view.place(doc, parse, leaf.clone(), avail);
+            let fresh_p = fresh.place(doc, parse, leaf, avail);
+            let cg = cached_p.table.as_ref().expect("cached table grid");
+            let fg = fresh_p.table.as_ref().expect("fresh table grid");
+            assert_eq!(cg.col_w.len(), fg.col_w.len(), "{step}: col_w len");
+            for (i, (a, b)) in cg.col_w.iter().zip(&fg.col_w).enumerate() {
+                assert!(
+                    (a - b).abs() <= 0.01,
+                    "{step}: col_w[{i}] cached={a} fresh={b}"
+                );
+            }
+            assert_eq!(cg.row_h.len(), fg.row_h.len(), "{step}: row_h len");
+            for (i, (a, b)) in cg.row_h.iter().zip(&fg.row_h).enumerate() {
+                assert!(
+                    (a - b).abs() <= 0.01,
+                    "{step}: row_h[{i}] cached={a} fresh={b}"
+                );
+            }
+            assert_eq!(cg.cells.len(), fg.cells.len(), "{step}: cells len");
+            for (ci, (cc, fc)) in cg.cells.iter().zip(&fg.cells).enumerate() {
+                assert!(
+                    (cc.origin.x - fc.origin.x).abs() <= 0.01
+                        && (cc.origin.y - fc.origin.y).abs() <= 0.01,
+                    "{step}: cell[{ci}] origin cached={:?} fresh={:?}",
+                    cc.origin,
+                    fc.origin
+                );
+                let cb = view.cell_body(doc, parse, cc);
+                let fb = fresh.cell_body(doc, parse, fc);
+                assert_eq!(
+                    cb.layout.segments.len(),
+                    fb.layout.segments.len(),
+                    "{step}: cell[{ci}] segment count"
+                );
+                for (si, (cs, fs)) in cb
+                    .layout
+                    .segments
+                    .iter()
+                    .zip(&fb.layout.segments)
+                    .enumerate()
+                {
+                    assert_eq!(
+                        cs.text, fs.text,
+                        "{step}: cell[{ci}] seg[{si}] text mismatch"
+                    );
+                    let cw = cb.geometry[si]
+                        .rows
+                        .iter()
+                        .filter_map(|r| r.clusters.last().map(|c| c.x + c.w))
+                        .fold(0.0f32, f32::max);
+                    let fw = fb.geometry[si]
+                        .rows
+                        .iter()
+                        .filter_map(|r| r.clusters.last().map(|c| c.x + c.w))
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        (cw - fw).abs() <= 0.01,
+                        "{step}: cell[{ci}] seg[{si}] width cached={cw} fresh={fw}"
+                    );
+                }
+                assert!(
+                    (cb.width() - fb.width()).abs() <= 0.01,
+                    "{step}: cell[{ci}] body width cached={} fresh={}",
+                    cb.width(),
+                    fb.width()
+                );
+            }
+        }
+        assert!(tables_checked > 0, "{step}: expected at least one table");
+    }
+
+    #[test]
+    fn table_cache_matches_fresh_view_across_edits_zoom_theme_resize_and_scroll() {
+        use inkmark_parse::GfmParser;
+        use std::sync::Arc;
+
+        let src = concat!(
+            "Intro paragraph.\n\n",
+            "| Plain | Formatted | Space |\n",
+            "|---|---|---|\n",
+            "| alpha | **bold** text | \u{3000}\u{3000}wide |\n",
+            "| beta | *em* phrase | \u{00A0}\u{00A0}nbsp |\n",
+            "| gamma | plain cell | foo |\n\n",
+            "Middle paragraph.\n\n",
+            "| Second | Table |\n",
+            "|---|---|\n",
+            "| one | two |\n",
+            "| \u{3000}\u{3000}\u{3000}three | **four** |\n",
+        );
+        let ctx = egui::Context::default();
+        theme::set(&ctx, Theme::dark());
+        let mut view =
+            LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("oracle"));
+        let mut doc = Document::from_text(src);
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        settle_parse(&mut state, &doc);
+
+        // 1. Initial render.
+        let (avail, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(900.0, 320.0),
+        );
+        assert_tables_match_fresh(&ctx, &mut view, &doc, state.output(), avail, "initial");
+
+        // 2. Focus and type inside a cell.
+        view.request_focus(&ctx);
+        let alpha_end = doc.slice(0..doc.len()).find("alpha").unwrap() + "alpha".len();
+        view.set_selection(Selection::caret(alpha_end));
+        let _ = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![Event::Text("_edited".to_owned())],
+            vec2(900.0, 320.0),
+        );
+        settle_parse(&mut state, &doc);
+        let (avail, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(900.0, 320.0),
+        );
+        assert!(doc.slice(0..doc.len()).contains("alpha_edited"));
+        assert_tables_match_fresh(&ctx, &mut view, &doc, state.output(), avail, "after edit");
+
+        // 3. Move caret with arrows and selection into formatted cells.
+        let bold_pos = doc.slice(0..doc.len()).find("bold").unwrap();
+        view.set_selection(Selection::caret(bold_pos));
+        let (avail, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![
+                Event::Key {
+                    key: Key::ArrowRight,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::SHIFT,
+                },
+                Event::Key {
+                    key: Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec2(900.0, 320.0),
+        );
+        assert_tables_match_fresh(
+            &ctx,
+            &mut view,
+            &doc,
+            state.output(),
+            avail,
+            "after caret/selection move",
+        );
+
+        // 4. Resize width: 900 -> 320 -> 700.
+        for (label, w) in [("resize 320", 320.0), ("resize 700", 700.0)] {
+            let (avail, _) = run_live_frame(
+                &ctx,
+                &mut view,
+                &mut doc,
+                &mut state,
+                vec![],
+                vec2(w, 320.0),
+            );
+            assert_tables_match_fresh(&ctx, &mut view, &doc, state.output(), avail, label);
+        }
+
+        // 5. Zoom font_size: 16.0 -> 22.0 -> 14.0.
+        for (label, size) in [("zoom 22", 22.0), ("zoom 14", 14.0)] {
+            view.font_size = size;
+            view.line_height = (size * 1.625).round();
+            let (avail, _) = run_live_frame(
+                &ctx,
+                &mut view,
+                &mut doc,
+                &mut state,
+                vec![],
+                vec2(700.0, 320.0),
+            );
+            assert_tables_match_fresh(&ctx, &mut view, &doc, state.output(), avail, label);
+        }
+
+        // 6. Theme switch: dark -> light -> dark.
+        theme::set(&ctx, Theme::light());
+        let (avail, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(700.0, 320.0),
+        );
+        assert_tables_match_fresh(&ctx, &mut view, &doc, state.output(), avail, "theme light");
+
+        theme::set(&ctx, Theme::dark());
+        let (avail, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(700.0, 320.0),
+        );
+        assert_tables_match_fresh(&ctx, &mut view, &doc, state.output(), avail, "theme dark");
+
+        // 7. Scroll down toward the second table and back up.
+        let second_line = doc.byte_to_line(doc.slice(0..doc.len()).find("Second").unwrap());
+        view.set_scroll_pos(
+            &doc,
+            state.output(),
+            ScrollPos {
+                line: second_line,
+                frac: 0.25,
+            },
+        );
+        let (avail, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(700.0, 200.0),
+        );
+        assert_tables_match_fresh(&ctx, &mut view, &doc, state.output(), avail, "scroll down");
+
+        view.set_scroll_pos(&doc, state.output(), ScrollPos { line: 0, frac: 0.0 });
+        let (avail, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(700.0, 200.0),
+        );
+        assert_tables_match_fresh(&ctx, &mut view, &doc, state.output(), avail, "scroll top");
+    }
+
+    #[test]
+    fn cell_cache_keeps_unicode_whitespace_distinct() {
+        use inkmark_parse::GfmParser;
+
+        let ctx = egui::Context::default();
+        let width = 900.0;
+        let make_view = || {
+            let mut v = LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("ws"));
+            v.focused = false;
+            v.text.begin_frame(
+                TextConfig {
+                    monospace: false,
+                    font_size: v.font_size,
+                    line_height: v.line_height,
+                    wrap_width: Some(width),
+                },
+                1.0,
+            );
+            v
+        };
+
+        let foo_only_src = "| h |\n|---|\n| foo |\n";
+        let foo_only_w = {
+            let mut v = make_view();
+            let doc = Document::from_text(foo_only_src);
+            let parse = GfmParser.parse(foo_only_src);
+            let leaf = parse.blocks.leaves_from(0).next().unwrap();
+            v.place(&doc, &parse, leaf, width).table.unwrap().col_w[0]
+        };
+
+        for (label, src) in [
+            (
+                "ideographic space",
+                "| h |\n|---|\n| foo |\n| \u{3000}\u{3000}\u{3000}\u{3000}foo |\n",
+            ),
+            ("nbsp", "| h |\n|---|\n| foo |\n| \u{00A0}\u{00A0}foo |\n"),
+        ] {
+            let doc = Document::from_text(src);
+            let parse = GfmParser.parse(src);
+            let leaf = parse.blocks.leaves_from(0).next().unwrap();
+            let mut cached = make_view();
+            let cached_w = cached
+                .place(&doc, &parse, leaf.clone(), width)
+                .table
+                .unwrap()
+                .col_w[0];
+            let mut fresh = make_view();
+            let fresh_w = fresh.place(&doc, &parse, leaf, width).table.unwrap().col_w[0];
+            assert!(
+                cached_w > foo_only_w + 1.0,
+                "{label}: expected {cached_w} > {foo_only_w}"
+            );
+            assert!(
+                (cached_w - fresh_w).abs() <= 0.01,
+                "{label}: cached={cached_w} fresh={fresh_w}"
+            );
+        }
+
+        // Across two tables on the same view: warm `foo` in table 1, then
+        // measure `\u{3000}\u{3000}\u{3000}\u{3000}foo` in table 2.
+        let two_tables =
+            "| h |\n|---|\n| foo |\n\n| h |\n|---|\n| \u{3000}\u{3000}\u{3000}\u{3000}foo |\n";
+        let doc = Document::from_text(two_tables);
+        let parse = GfmParser.parse(two_tables);
+        let tables: Vec<_> = parse
+            .blocks
+            .leaves_from(0)
+            .filter(|l| matches!(l.block.kind, BlockKind::Table { .. }))
+            .collect();
+        assert_eq!(tables.len(), 2);
+        let mut shared = make_view();
+        let t1_w = shared
+            .place(&doc, &parse, tables[0].clone(), width)
+            .table
+            .unwrap()
+            .col_w[0];
+        let t2_w = shared
+            .place(&doc, &parse, tables[1].clone(), width)
+            .table
+            .unwrap()
+            .col_w[0];
+        let mut fresh_t2 = make_view();
+        let fresh_t2_w = fresh_t2
+            .place(&doc, &parse, tables[1].clone(), width)
+            .table
+            .unwrap()
+            .col_w[0];
+        assert!(t2_w > t1_w + 1.0, "two tables: t2={t2_w} vs t1={t1_w}");
+        assert!(
+            (t2_w - fresh_t2_w).abs() <= 0.01,
+            "two tables: cached={t2_w} fresh={fresh_t2_w}"
+        );
+
+        // Identical text in body vs header cell must not share metrics
+        // (header cells are bold).
+        let body_then_head = "| h |\n|---|\n| samecell |\n\n| samecell |\n|---|\n| x |\n";
+        let doc = Document::from_text(body_then_head);
+        let parse = GfmParser.parse(body_then_head);
+        let tables: Vec<_> = parse
+            .blocks
+            .leaves_from(0)
+            .filter(|l| matches!(l.block.kind, BlockKind::Table { .. }))
+            .collect();
+        let mut shared = make_view();
+        let body_w = shared
+            .place(&doc, &parse, tables[0].clone(), width)
+            .table
+            .unwrap()
+            .col_w[0];
+        let head_w = shared
+            .place(&doc, &parse, tables[1].clone(), width)
+            .table
+            .unwrap()
+            .col_w[0];
+        let mut fresh_head = make_view();
+        let fresh_head_w = fresh_head
+            .place(&doc, &parse, tables[1].clone(), width)
+            .table
+            .unwrap()
+            .col_w[0];
+        assert!(
+            (head_w - fresh_head_w).abs() <= 0.01,
+            "header vs body: cached={head_w} fresh={fresh_head_w}"
+        );
+        assert!(
+            head_w >= body_w,
+            "bold header ({head_w}) should be at least as wide as regular body ({body_w})"
+        );
+    }
+
+    #[test]
+    fn narrow_pane_wraps_cjk_and_long_code_url_within_avail() {
+        use inkmark_parse::GfmParser;
+
+        let ctx = egui::Context::default();
+        let avail = 240.0;
+        for (label, src) in [
+            (
+                "cjk",
+                "| h |\n|---|\n| これは日本語の長いテスト文章でテーブルの列幅がペイン幅を超えないことを確認します |\n",
+            ),
+            (
+                "code url",
+                "| h |\n|---|\n| `https://example.com/a/very/long/path/segment/that/must/wrap/index.html` |\n",
+            ),
+        ] {
+            let mut view =
+                LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("narrow"));
+            view.text.begin_frame(
+                TextConfig {
+                    monospace: false,
+                    font_size: view.font_size,
+                    line_height: view.line_height,
+                    wrap_width: Some(avail),
+                },
+                1.0,
+            );
+            let doc = Document::from_text(src);
+            let parse = GfmParser.parse(src);
+            let leaf = parse.blocks.leaves_from(0).next().unwrap();
+            let grid = view.place(&doc, &parse, leaf, avail).table.unwrap();
+            assert!(
+                grid.width() <= avail + 0.5,
+                "{label}: grid width {} exceeded {avail}",
+                grid.width()
+            );
+            assert!(
+                grid.row_h[1] > grid.row_h[0],
+                "{label}: expected body row to wrap taller ({} vs header {})",
+                grid.row_h[1],
+                grid.row_h[0]
+            );
+        }
+    }
+
+    #[test]
+    fn table_zoom_updates_column_widths_and_row_heights() {
+        use inkmark_parse::GfmParser;
+        use std::sync::Arc;
+
+        let src = "| Column A | Column B |\n|---|---|\n| hello world | second cell |\n";
+        let ctx = egui::Context::default();
+        let mut view = LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("zoom"));
+        let mut doc = Document::from_text(src);
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        settle_parse(&mut state, &doc);
+
+        view.font_size = 16.0;
+        view.line_height = (16.0_f32 * 1.625).round();
+        let (avail_16, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(800.0, 300.0),
+        );
+        view.text.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: view.font_size,
+                line_height: view.line_height,
+                wrap_width: Some(avail_16),
+            },
+            1.0,
+        );
+        let leaf = state.output().blocks.leaves_from(0).next().unwrap();
+        let grid_16 = view
+            .place(&doc, state.output(), leaf.clone(), avail_16)
+            .table
+            .unwrap();
+
+        view.font_size = 24.0;
+        view.line_height = (24.0_f32 * 1.625).round();
+        let (avail_24, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(800.0, 300.0),
+        );
+        view.text.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: view.font_size,
+                line_height: view.line_height,
+                wrap_width: Some(avail_24),
+            },
+            1.0,
+        );
+        let grid_24 = view
+            .place(&doc, state.output(), leaf, avail_24)
+            .table
+            .unwrap();
+
+        assert_eq!(grid_16.col_w.len(), grid_24.col_w.len());
+        for (i, (w16, w24)) in grid_16.col_w.iter().zip(&grid_24.col_w).enumerate() {
+            assert!(w24 > w16, "col_w[{i}] did not grow on zoom: {w16} -> {w24}");
+        }
+        assert_eq!(grid_16.row_h.len(), grid_24.row_h.len());
+        for (i, (h16, h24)) in grid_16.row_h.iter().zip(&grid_24.row_h).enumerate() {
+            assert!(h24 > h16, "row_h[{i}] did not grow on zoom: {h16} -> {h24}");
+        }
+    }
+
+    #[test]
+    fn caret_entering_and_leaving_table_row_updates_reveal_widths() {
+        use inkmark_parse::GfmParser;
+
+        let src = "outside\n\n| a | b |\n|---|---|\n| &amp;boldtext | x |\n";
+        let ctx = egui::Context::default();
+        let mut view =
+            LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("reveal"));
+        let width = 600.0;
+        view.focused = true;
+        view.text.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: view.font_size,
+                line_height: view.line_height,
+                wrap_width: Some(width),
+            },
+            1.0,
+        );
+        let doc = Document::from_text(src);
+        let parse = GfmParser.parse(src);
+        let table_leaf = parse
+            .blocks
+            .leaves_from(0)
+            .find(|l| matches!(l.block.kind, BlockKind::Table { .. }))
+            .unwrap();
+
+        // Caret outside table: entity is collapsed to `&`.
+        view.selection = Selection::caret(0);
+        let hidden_grid = view
+            .place(&doc, &parse, table_leaf.clone(), width)
+            .table
+            .unwrap();
+        let hidden_w = hidden_grid.col_w[0];
+        let hidden_text = view
+            .cell_body(&doc, &parse, &hidden_grid.cells[2])
+            .layout
+            .segments[0]
+            .text
+            .clone();
+        assert_eq!(hidden_text, "&boldtext");
+
+        // Caret touching `&amp;`: source reveals and cell widens.
+        view.selection = Selection::caret(src.find("&amp;").unwrap() + 1);
+        let revealed_grid = view
+            .place(&doc, &parse, table_leaf.clone(), width)
+            .table
+            .unwrap();
+        let revealed_w = revealed_grid.col_w[0];
+        let revealed_text = view
+            .cell_body(&doc, &parse, &revealed_grid.cells[2])
+            .layout
+            .segments[0]
+            .text
+            .clone();
+        assert_eq!(revealed_text, "&amp;boldtext");
+        assert!(
+            revealed_w > hidden_w,
+            "expected revealed width {revealed_w} > hidden width {hidden_w}"
+        );
+
+        // Caret back outside: width reverts to hidden width.
+        view.selection = Selection::caret(0);
+        let reverted_grid = view.place(&doc, &parse, table_leaf, width).table.unwrap();
+        let reverted_w = reverted_grid.col_w[0];
+        let reverted_text = view
+            .cell_body(&doc, &parse, &reverted_grid.cells[2])
+            .layout
+            .segments[0]
+            .text
+            .clone();
+        assert_eq!(reverted_text, "&boldtext");
+        assert!(
+            (reverted_w - hidden_w).abs() <= 0.01,
+            "expected reverted width {reverted_w} == hidden width {hidden_w}"
+        );
+    }
+
+    #[test]
+    fn culled_tall_table_hit_caret_selection_and_no_header_fill() {
+        use inkmark_parse::GfmParser;
+        use std::fmt::Write as _;
+        use std::sync::Arc;
+
+        fn shape_has_fill_rect(shape: &egui::Shape, fill: Color32) -> bool {
+            match shape {
+                egui::Shape::Rect(r) => r.fill == fill,
+                egui::Shape::Vec(v) => v.iter().any(|s| shape_has_fill_rect(s, fill)),
+                _ => false,
+            }
+        }
+
+        let mut src = String::from("| header0 | header1 |\n|---|---|\n");
+        for i in 1..60 {
+            let _ = writeln!(src, "| row{i:02}_a | row{i:02}_b |");
+        }
+
+        let ctx = egui::Context::default();
+        let mut view = LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("cull"));
+        let mut doc = Document::from_text(&src);
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        settle_parse(&mut state, &doc);
+
+        let viewport = vec2(500.0, 200.0);
+        // Baseline at scroll top: row 0 is visible, so header fill IS painted.
+        let (_, top_out) = run_live_frame(&ctx, &mut view, &mut doc, &mut state, vec![], viewport);
+        let head_fill = view.theme.code_background;
+        assert!(
+            top_out
+                .shapes
+                .iter()
+                .any(|cs| shape_has_fill_rect(&cs.shape, head_fill)),
+            "expected header background rect when row 0 is on-screen"
+        );
+
+        // Scroll deep into the table so row 0 is culled off-screen.
+        let mid_line = doc.byte_to_line(src.find("row30_a").unwrap());
+        view.set_scroll_pos(
+            &doc,
+            state.output(),
+            ScrollPos {
+                line: mid_line,
+                frac: 0.0,
+            },
+        );
+        // Selection spanning from culled row 0 to culled row 55.
+        let row0_off = src.find("header0").unwrap();
+        let row55_off = src.find("row55_b").unwrap();
+        view.set_selection(Selection {
+            anchor: row0_off,
+            head: row55_off,
+        });
+        let (avail, culled_out) =
+            run_live_frame(&ctx, &mut view, &mut doc, &mut state, vec![], viewport);
+        assert!(
+            !culled_out
+                .shapes
+                .iter()
+                .any(|cs| shape_has_fill_rect(&cs.shape, head_fill)),
+            "header background rect must not be painted when row 0 is off-screen"
+        );
+
+        let parse = state.output();
+        view.text.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: view.font_size,
+                line_height: view.line_height,
+                wrap_width: Some(avail),
+            },
+            1.0,
+        );
+        let leaf = parse.blocks.leaves_from(0).next().unwrap();
+        let placed = view.place(&doc, parse, leaf, avail);
+        let grid = placed.table.as_ref().unwrap();
+
+        // Hit-test and caret rect on a visible row near the culled boundary.
+        let vis_row = 30usize;
+        let row_range = grid.row_cells[vis_row].clone();
+        let first_cell = &grid.cells[row_range.start];
+        let last_cell = &grid.cells[row_range.end - 1];
+        let local_pt = vec2(
+            grid.col_x[0] + 10.0,
+            TABLE_PAD + grid.row_y[vis_row] + grid.row_h[vis_row] * 0.5,
+        );
+        let (hit_off, _) = view.placed_hit(&doc, parse, &placed, local_pt);
+        assert!(
+            hit_off >= first_cell.block.range.start && hit_off <= last_cell.block.range.end,
+            "placed_hit on visible row {vis_row} returned {hit_off}, outside {}..={}",
+            first_cell.block.range.start,
+            last_cell.block.range.end
+        );
+
+        let caret_off = src.find("row30_a").unwrap() + 2;
+        let caret = view.placed_caret_rect(&doc, parse, &placed, caret_off, false);
+        assert!(
+            caret.min.x.is_finite()
+                && caret.min.y.is_finite()
+                && caret.max.x.is_finite()
+                && caret.max.y.is_finite(),
+            "caret rect not finite: {caret:?}"
+        );
+        assert!(caret.width() > 0.0 && caret.height() > 0.0, "{caret:?}");
+        let row_top = TABLE_PAD + grid.row_y[vis_row];
+        let row_bot = row_top + grid.row_h[vis_row];
+        assert!(
+            caret.top() >= row_top - 1.0 && caret.bottom() <= row_bot + 1.0,
+            "caret {caret:?} outside row bounds {row_top}..{row_bot}"
+        );
+    }
+
+    #[test]
+    fn table_math_cell_updates_when_caret_enters_and_leaves_formula() {
+        use inkmark_parse::GfmParser;
+
+        let src = "outside\n\n| h |\n|---|\n| $x^2 + y^2$ |\n";
+        let ctx = egui::Context::default();
+        let mut view = LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("tmath"));
+        let width = 600.0;
+        view.focused = true;
+        view.text.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: view.font_size,
+                line_height: view.line_height,
+                wrap_width: Some(width),
+            },
+            1.0,
+        );
+        let doc = Document::from_text(src);
+        let parse = GfmParser.parse(src);
+        let table_leaf = parse
+            .blocks
+            .leaves_from(0)
+            .find(|l| matches!(l.block.kind, BlockKind::Table { .. }))
+            .unwrap();
+
+        // Caret outside formula: stand-in 'M' is shown.
+        view.selection = Selection::caret(0);
+        let grid = view
+            .place(&doc, &parse, table_leaf.clone(), width)
+            .table
+            .unwrap();
+        let text = view.cell_body(&doc, &parse, &grid.cells[1]).layout.segments[0]
+            .text
+            .clone();
+        assert!(
+            text.contains('M') && !text.contains("x^2"),
+            "expected stand-in 'M', got {text:?}"
+        );
+
+        // Caret inside `$x^2 + y^2$`: raw source is shown.
+        view.selection = Selection::caret(src.find("x^2").unwrap());
+        let grid = view
+            .place(&doc, &parse, table_leaf.clone(), width)
+            .table
+            .unwrap();
+        let text = view.cell_body(&doc, &parse, &grid.cells[1]).layout.segments[0]
+            .text
+            .clone();
+        assert!(
+            text.contains("$x^2 + y^2$"),
+            "expected raw formula source, got {text:?}"
+        );
+
+        // Caret back outside: stand-in 'M' is shown again.
+        view.selection = Selection::caret(0);
+        let grid = view.place(&doc, &parse, table_leaf, width).table.unwrap();
+        let text = view.cell_body(&doc, &parse, &grid.cells[1]).layout.segments[0]
+            .text
+            .clone();
+        assert!(
+            text.contains('M') && !text.contains("x^2"),
+            "expected stand-in 'M' after leaving, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn math_standin_width_follows_font_size_change() {
+        use inkmark_parse::GfmParser;
+        use std::sync::Arc;
+
+        let src = "$a + b + c + d$\n";
+        let ctx = egui::Context::default();
+        let mut view = LiveView::with_fonts(inkmark_text::Fonts::shared(&ctx), Id::unique("mzoom"));
+        let mut doc = Document::from_text(src);
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        settle_parse(&mut state, &doc);
+        // Place caret outside the formula (at trailing newline) so stand-in is used.
+        view.set_selection(Selection::caret(src.len()));
+
+        view.font_size = 14.0;
+        view.line_height = (14.0_f32 * 1.625).round();
+        let (avail_14, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(600.0, 200.0),
+        );
+        view.text.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: view.font_size,
+                line_height: view.line_height,
+                wrap_width: Some(avail_14),
+            },
+            1.0,
+        );
+        let leaf = state.output().blocks.leaves_from(0).next().unwrap();
+        let p14 = view.place(&doc, state.output(), leaf.clone(), avail_14);
+        assert!(
+            p14.body.layout.segments[0].text.contains('M'),
+            "expected math stand-in at 14px, got {:?}",
+            p14.body.layout.segments[0].text
+        );
+        let w14 = p14.body.width();
+
+        view.font_size = 28.0;
+        view.line_height = (28.0_f32 * 1.625).round();
+        let (avail_28, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(600.0, 200.0),
+        );
+        view.text.begin_frame(
+            TextConfig {
+                monospace: false,
+                font_size: view.font_size,
+                line_height: view.line_height,
+                wrap_width: Some(avail_28),
+            },
+            1.0,
+        );
+        let p28 = view.place(&doc, state.output(), leaf, avail_28);
+        assert!(
+            p28.body.layout.segments[0].text.contains('M'),
+            "expected math stand-in at 28px, got {:?}",
+            p28.body.layout.segments[0].text
+        );
+        let w28 = p28.body.width();
+
+        assert!(
+            w28 > w14 * 1.3,
+            "expected stand-in width to grow substantially on 14->28 zoom: {w14} -> {w28}"
+        );
     }
 }
