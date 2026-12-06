@@ -8,9 +8,21 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::sort::natural_cmp;
 
-/// Extensions listed without "show all". `.txt` is an open-dialog filter in
-/// the app, not a browser entry.
+/// Extensions listed without "show all".
 pub const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd"];
+
+/// Plain-text and data extensions that open in a read-only preview tab when
+/// "show all" is enabled (or via Open / CLI).
+pub const PREVIEW_TEXT_EXTENSIONS: &[&str] = &[
+    "json", "jsonc", "yaml", "yml", "xml", "toml", "txt", "csv", "tsv", "ini", "conf", "cfg", "log",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Markdown,
+    PreviewText,
+    Other,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -24,7 +36,8 @@ pub enum Kind {
     /// `unreadable` and `looped` are set when the folder can't be listed.
     /// A loop is a symlink cycle, not a permissions error.
     Dir { unreadable: bool, looped: bool },
-    /// Non-Markdown files are `openable: false` and only appear with show-all.
+    /// Non-Markdown files only appear with show-all; previewable text files
+    /// are `openable: true`, while other files stay `openable: false`.
     File { openable: bool },
 }
 
@@ -54,13 +67,34 @@ impl Kind {
 
 /// Whether a file name has a Markdown extension (`MARKDOWN_EXTENSIONS`).
 pub fn is_markdown_name(name: &str) -> bool {
+    has_extension(name, MARKDOWN_EXTENSIONS)
+}
+
+/// Whether a file name has a previewable plain-text extension
+/// (`PREVIEW_TEXT_EXTENSIONS`).
+pub fn is_preview_text_name(name: &str) -> bool {
+    has_extension(name, PREVIEW_TEXT_EXTENSIONS)
+}
+
+/// Classifies a file name for browser visibility and read-only preview.
+pub fn file_kind(name: &str) -> FileKind {
+    if is_markdown_name(name) {
+        FileKind::Markdown
+    } else if is_preview_text_name(name) {
+        FileKind::PreviewText
+    } else {
+        FileKind::Other
+    }
+}
+
+fn has_extension(name: &str, extensions: &[&str]) -> bool {
     Path::new(name)
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            MARKDOWN_EXTENSIONS
+            extensions
                 .iter()
-                .any(|markdown| ext.eq_ignore_ascii_case(markdown))
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
         })
 }
 
@@ -129,15 +163,7 @@ fn classify(ent: &DirEntry, show_all: bool) -> Option<Entry> {
             });
         }
         if ft.is_file() {
-            let openable = is_markdown_name(&name);
-            if !show_all && !openable {
-                return None;
-            }
-            return Some(Entry {
-                name,
-                path: ent.path(),
-                kind: Kind::File { openable },
-            });
+            return file_entry(name, ent.path(), dotted, show_all);
         }
         if !ft.is_symlink() {
             return other_entry(name, ent.path(), show_all);
@@ -192,10 +218,11 @@ pub(crate) fn is_symlink_loop(error: &io::Error) -> bool {
 }
 
 fn file_entry(name: String, path: PathBuf, dotted: bool, show_all: bool) -> Option<Entry> {
-    let openable = is_markdown_name(&name);
-    if !show_all && (dotted || !openable) {
+    let kind = file_kind(&name);
+    if !show_all && (dotted || kind != FileKind::Markdown) {
         return None;
     }
+    let openable = matches!(kind, FileKind::Markdown | FileKind::PreviewText);
     Some(Entry {
         name,
         path,
@@ -222,5 +249,40 @@ mod tests {
     fn is_symlink_loop_distinguishes_eloop_from_etime() {
         assert!(is_symlink_loop(&io::Error::from(rustix::io::Errno::LOOP)));
         assert!(!is_symlink_loop(&io::Error::from(rustix::io::Errno::TIME)));
+    }
+
+    #[test]
+    fn file_kind_and_preview_text_matching_are_case_insensitive() {
+        for ext in MARKDOWN_EXTENSIONS {
+            let lower = format!("note.{ext}");
+            let upper = format!("NOTE.{}", ext.to_ascii_uppercase());
+            assert_eq!(file_kind(&lower), FileKind::Markdown);
+            assert_eq!(file_kind(&upper), FileKind::Markdown);
+            assert!(!is_preview_text_name(&lower));
+            assert!(!is_preview_text_name(&upper));
+        }
+        for ext in PREVIEW_TEXT_EXTENSIONS {
+            let lower = format!("data.{ext}");
+            let upper = format!("DATA.{}", ext.to_ascii_uppercase());
+            assert!(is_preview_text_name(&lower));
+            assert!(is_preview_text_name(&upper));
+            assert_eq!(file_kind(&lower), FileKind::PreviewText);
+            assert_eq!(file_kind(&upper), FileKind::PreviewText);
+        }
+        for other in [
+            "photo.png",
+            "app.exe",
+            "script.sh",
+            "Makefile",
+            "LICENSE",
+            ".json",
+            ".env",
+            ".gitignore",
+        ] {
+            assert!(!is_preview_text_name(other));
+            assert_eq!(file_kind(other), FileKind::Other);
+        }
+        assert!(is_preview_text_name(".eslintrc.json"));
+        assert_eq!(file_kind(".eslintrc.json"), FileKind::PreviewText);
     }
 }

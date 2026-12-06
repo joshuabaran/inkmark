@@ -13,7 +13,10 @@ mod sort;
 mod tree;
 mod watch;
 
-pub use list::{Entry, Kind, is_markdown_name, list_dir};
+pub use list::{
+    Entry, FileKind, Kind, MARKDOWN_EXTENSIONS, PREVIEW_TEXT_EXTENSIONS, file_kind,
+    is_markdown_name, is_preview_text_name, list_dir,
+};
 pub use new_file::{NewFileError, create_new_file};
 pub use new_folder::{NewFolderError, create_new_folder};
 pub use ops::{OpError, SystemTrash, Trash, move_into, rename};

@@ -200,17 +200,20 @@ impl FindState {
 
     /// Draws the bar and applies whatever the user just asked for.
     /// Escape closes it unless a dialog is already using that key.
+    /// When `read_only` is set, the replace controls are hidden and replace
+    /// commands are disabled.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         doc: &mut Document,
         selection: Selection,
         modal: bool,
+        read_only: bool,
     ) -> FindStep {
         let query_id = egui::Id::unique(QUERY);
         let replace_id = egui::Id::unique(REPLACE);
         let query_focused = ui.memory(|m| m.has_focus(query_id));
-        let replace_focused = ui.memory(|m| m.has_focus(replace_id));
+        let replace_focused = !read_only && ui.memory(|m| m.has_focus(replace_id));
         if !query_focused && !replace_focused {
             self.origin = selection.range().start.min(doc.len());
         }
@@ -298,24 +301,26 @@ impl FindState {
             if ui.button("Next").clicked() {
                 button = Command::Next;
             }
-            ui.label("Replace");
-            show_field(
-                ui,
-                TextEdit::singleline(&mut self.replacement)
-                    .id(replace_id)
-                    .desired_width(280.0),
-            );
-            if ui.button("Replace one").clicked() {
-                button = Command::ReplaceOne;
-            }
-            if ui.button("Replace all").clicked() {
-                button = Command::ReplaceAll;
+            if !read_only {
+                ui.label("Replace");
+                show_field(
+                    ui,
+                    TextEdit::singleline(&mut self.replacement)
+                        .id(replace_id)
+                        .desired_width(280.0),
+                );
+                if ui.button("Replace one").clicked() {
+                    button = Command::ReplaceOne;
+                }
+                if ui.button("Replace all").clicked() {
+                    button = Command::ReplaceAll;
+                }
             }
         });
         if let Some(error) = &self.error {
             ui.label(RichText::new(error).color(theme::current(ui.ctx()).error));
         }
-        self.focus_pending(ui);
+        self.focus_pending(ui, read_only);
         if self.scanning {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
@@ -327,20 +332,29 @@ impl FindState {
             Command::None if command == Command::ReplaceOne => Command::ReplaceOne,
             other => other,
         };
-        match action {
-            Command::Next if command != Command::Next => {
-                selection_out = self.goto_next(doc, working);
-            }
-            Command::Prev if command != Command::Prev => {
-                selection_out = self.goto_prev(doc, working);
-            }
-            Command::ReplaceOne => selection_out = self.replace_one(doc, working),
-            Command::ReplaceAll => selection_out = self.replace_all(doc, working),
-            _ => {}
+        if let Some(sel) = self.apply_command(doc, working, action, command, read_only) {
+            selection_out = Some(sel);
         }
         FindStep {
             selection: selection_out,
             closed: false,
+        }
+    }
+
+    fn apply_command(
+        &mut self,
+        doc: &mut Document,
+        working: Selection,
+        action: Command,
+        already_handled: Command,
+        read_only: bool,
+    ) -> Option<Selection> {
+        match action {
+            Command::Next if already_handled != Command::Next => self.goto_next(doc, working),
+            Command::Prev if already_handled != Command::Prev => self.goto_prev(doc, working),
+            Command::ReplaceOne if !read_only => self.replace_one(doc, working),
+            Command::ReplaceAll if !read_only => self.replace_all(doc, working),
+            _ => None,
         }
     }
 
@@ -657,12 +671,13 @@ impl FindState {
         }
     }
 
-    fn focus_pending(&mut self, ui: &mut egui::Ui) {
+    fn focus_pending(&mut self, ui: &mut egui::Ui, read_only: bool) {
         let Some(field) = self.pending.take() else {
             return;
         };
         let id = egui::Id::unique(match field {
             Field::Query => QUERY,
+            Field::Replace if read_only => QUERY,
             Field::Replace => REPLACE,
         });
         ui.memory_mut(|m| m.request_focus(id));
@@ -1096,7 +1111,7 @@ mod tests {
         // First frame draws the bar, selects the first "foo", and focuses Replace.
         let mut selection = Selection::caret(0);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let step = bar.show(ui, &mut doc, selection, false);
+            let step = bar.show(ui, &mut doc, selection, false, false);
             if let Some(sel) = step.selection {
                 selection = sel;
             }
@@ -1118,7 +1133,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(enter_input, |ui| {
-            let step = bar.show(ui, &mut doc, selection, false);
+            let step = bar.show(ui, &mut doc, selection, false, false);
             if let Some(sel) = step.selection {
                 selection = sel;
             }
@@ -1126,6 +1141,110 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(doc.slice(0..doc.len()), "baz bar foo\n");
         assert_eq!(selection.range(), 8..11);
+    }
+
+    #[test]
+    fn read_only_hides_and_blocks_replace_while_find_still_works() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::from_text("foo bar foo\n");
+        let mut bar = FindState::default();
+        bar.open(0, Some("foo".into()), true, false);
+        bar.replacement = "baz".into();
+
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(REPLACE)));
+        let mut selection = Selection::caret(0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let step = bar.show(ui, &mut doc, selection, false, true);
+            if let Some(sel) = step.selection {
+                selection = sel;
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(selection.range(), 0..3);
+        assert_eq!(bar.match_count(), 2);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(QUERY))));
+        assert!(!ctx.memory(|m| m.has_focus(egui::Id::unique(REPLACE))));
+
+        let enter_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(enter_input, |ui| {
+            let step = bar.show(ui, &mut doc, selection, false, true);
+            if let Some(sel) = step.selection {
+                selection = sel;
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(doc.slice(0..doc.len()), "foo bar foo\n");
+        assert_eq!(selection.range(), 8..11);
+
+        assert!(
+            bar.apply_command(
+                &mut doc,
+                selection,
+                Command::ReplaceOne,
+                Command::None,
+                true
+            )
+            .is_none()
+        );
+        assert!(
+            bar.apply_command(
+                &mut doc,
+                selection,
+                Command::ReplaceAll,
+                Command::None,
+                true
+            )
+            .is_none()
+        );
+        assert_eq!(doc.slice(0..doc.len()), "foo bar foo\n");
+    }
+
+    #[test]
+    fn read_only_ignores_stale_replace_focus_on_enter() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::from_text("foo bar foo\n");
+        let mut bar = FindState::default();
+        bar.open(0, Some("foo".into()), true, false);
+        bar.replacement = "baz".into();
+
+        let mut selection = Selection::caret(0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let step = bar.show(ui, &mut doc, selection, false, false);
+            if let Some(sel) = step.selection {
+                selection = sel;
+            }
+        });
+        out.textures_delta.clear();
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(REPLACE))));
+
+        let enter_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(enter_input, |ui| {
+            let step = bar.show(ui, &mut doc, selection, false, true);
+            if let Some(sel) = step.selection {
+                selection = sel;
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(doc.slice(0..doc.len()), "foo bar foo\n");
+        assert_eq!(selection.range(), 0..3);
     }
 
     #[test]

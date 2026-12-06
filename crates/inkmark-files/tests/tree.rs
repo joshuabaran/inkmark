@@ -90,7 +90,9 @@ fn markdown_extensions_dotfiles_and_the_show_all_toggle() {
         "draft.mkd",
         "README.MD",
         "notes.txt",
+        "config.json",
         "photo.png",
+        "app.exe",
         ".secret.md",
     ] {
         touch(&dir.path().join(name));
@@ -123,8 +125,10 @@ fn markdown_extensions_dotfiles_and_the_show_all_toggle() {
             .cloned()
             .unwrap_or_else(|| panic!("missing {name}"))
     };
-    assert!(!find("notes.txt").kind.openable());
+    assert!(find("notes.txt").kind.openable());
+    assert!(find("config.json").kind.openable());
     assert!(!find("photo.png").kind.openable());
+    assert!(!find("app.exe").kind.openable());
     assert!(find(".secret.md").kind.openable());
     assert!(find(".hidden").kind.is_dir());
     assert!(find("empty").kind.is_dir());
