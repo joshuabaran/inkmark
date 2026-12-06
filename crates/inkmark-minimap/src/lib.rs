@@ -136,6 +136,9 @@ impl Minimap {
         if max_top <= 0.0 {
             return 0.0;
         }
+        if self.rect.height() <= 0.0 {
+            return self.clamp_top(self.view_top);
+        }
         // Already there: don't nudge the pane for a pointer that hasn't moved.
         if (desired - self.viewport_rect().top()).abs() <= f32::EPSILON {
             return self.clamp_top(self.view_top);
@@ -286,5 +289,22 @@ mod tests {
             assert_eq!(m.drag_to(10_000.0, offset), m.total - m.viewport);
             assert!((box_at(m, 0.0) - m.rect.top()).abs() < 1e-2);
         }
+    }
+
+    #[test]
+    fn drag_to_on_zero_height_rect_preserves_view_top_without_nan() {
+        let m = Minimap::new(
+            Rect::from_min_max(pos2(0.0, 100.0), pos2(88.0, 100.0)),
+            10_000.0,
+            800.0,
+            1200.0,
+        );
+        let result = m.drag_to(100.0, 0.0);
+        assert!(result.is_finite());
+        assert_eq!(result, 1200.0);
+        // Also when desired differs from viewport_rect().top().
+        let moved = m.drag_to(120.0, 0.0);
+        assert!(moved.is_finite());
+        assert_eq!(moved, 1200.0);
     }
 }

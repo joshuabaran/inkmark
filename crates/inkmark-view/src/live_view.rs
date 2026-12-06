@@ -14,7 +14,7 @@ use egui::{
 };
 use inkmark_buffer::{Bias, Document, Edit, EditKind, Selection};
 use inkmark_parse::{
-    BlockKind, Leaf, ParseOutput, ParseState, SourceMap, SpanKind, Style, Syntax, inline_images,
+    BlockKind, Leaf, ParseOutput, ParseState, SourceMap, SpanKind, Style, Syntax, leaf_images,
 };
 use inkmark_text::{
     GlyphMeshes, LineGeometry, RichLine, ScrollAnchor, SharedFonts, TextConfig, TextRenderer,
@@ -1639,7 +1639,7 @@ impl LiveView {
         let mut images = Vec::new();
         if has_image && let Some(cache) = &self.images {
             let base = doc.path().and_then(|p| p.parent());
-            for image in inline_images(&doc.slice(range.clone()), link_defs) {
+            for image in leaf_images(doc, &leaf, link_defs) {
                 let slot = cache.get(&image.dest, base, self.image_user);
                 let size = match &slot {
                     ImageSlot::Ready { size, .. } if size.x > wrap => *size * (wrap / size.x),

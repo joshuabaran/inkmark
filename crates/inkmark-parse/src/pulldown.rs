@@ -188,8 +188,9 @@ impl<'a> Builder<'a> {
         }
         // pulldown-cmark keeps only the first definition of a label; later
         // ones (which take over if the first is deleted) are in the source
-        // that produced no output. Read each such stretch on its own.
-        let known: std::collections::HashSet<std::ops::Range<usize>> =
+        // that produced no output. Consecutive definitions merge into one
+        // `Syntax::Other` span, so parse uncovered gaps until none remain.
+        let mut known: std::collections::HashSet<std::ops::Range<usize>> =
             self.definitions.iter().map(|d| d.range.clone()).collect();
         for span in &self.spans {
             if span.kind != SpanKind::Syntax(Syntax::Other)
@@ -197,18 +198,42 @@ impl<'a> Builder<'a> {
             {
                 continue;
             }
-            let text = &self.src[span.range.clone()];
-            let parser = Parser::new_ext(text, Options::empty());
-            for (label, def) in parser.reference_definitions().iter() {
-                let range = def.span.start + span.range.start..def.span.end + span.range.start;
-                if known.contains(&range) {
+            let mut gaps = vec![span.range.clone()];
+            while let Some(gap) = gaps.pop() {
+                let text = &self.src[gap.clone()];
+                if !text.contains("]:") {
                     continue;
                 }
-                self.definitions.push(crate::Definition {
-                    range,
-                    label: crate::DefinitionLabel::Link(crate::normalize_label(label)),
-                    dest: def.dest.to_string(),
-                });
+                let parser = Parser::new_ext(text, Options::empty());
+                let mut found_ranges: Vec<Range<usize>> = Vec::new();
+                for (label, def) in parser.reference_definitions().iter() {
+                    if def.span.is_empty() {
+                        continue;
+                    }
+                    let range = def.span.start + gap.start..def.span.end + gap.start;
+                    found_ranges.push(range.clone());
+                    if known.insert(range.clone()) {
+                        self.definitions.push(crate::Definition {
+                            range,
+                            label: crate::DefinitionLabel::Link(crate::normalize_label(label)),
+                            dest: def.dest.to_string(),
+                        });
+                    }
+                }
+                if found_ranges.is_empty() {
+                    continue;
+                }
+                found_ranges.sort_by_key(|r| r.start);
+                let mut pos = gap.start;
+                for r in found_ranges {
+                    if r.start > pos {
+                        gaps.push(pos..r.start);
+                    }
+                    pos = pos.max(r.end);
+                }
+                if pos < gap.end {
+                    gaps.push(pos..gap.end);
+                }
             }
         }
         self.definitions.sort_by_key(|d| d.range.start);
@@ -893,6 +918,30 @@ mod tests {
         assert_eq!(
             syntax("[^1]: - item\n"),
             vec![label.clone(), ("- ".into(), Syntax::ListMarker)]
+        );
+    }
+
+    #[test]
+    fn consecutive_duplicate_link_definitions_are_all_recorded() {
+        let src = "[a]: https://one.example\n[b]: https://b.example\n[a]: https://two.example\n[a]: https://three.example\n";
+        let out = GfmParser.parse(src);
+        let a_dests: Vec<&str> = out
+            .definitions
+            .iter()
+            .filter(|d| d.label == crate::DefinitionLabel::Link("a".into()))
+            .map(|d| d.dest.as_str())
+            .collect();
+        assert_eq!(
+            a_dests,
+            vec![
+                "https://one.example",
+                "https://two.example",
+                "https://three.example",
+            ]
+        );
+        assert_eq!(
+            out.link_defs.get("a").map(String::as_str),
+            Some("https://one.example")
         );
     }
 }

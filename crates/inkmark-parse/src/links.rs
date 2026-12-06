@@ -41,16 +41,23 @@ pub fn link_at(doc: &Document, out: &ParseOutput, offset: usize) -> Option<Link>
     if !span.style.contains(Style::LINK) {
         return None;
     }
-    // Re-parse the block around it to get the destination, resolving
-    // reference links (`[text][ref]`) through the document's definitions.
+    // Re-parse the outermost container around the leaf so multi-line links
+    // inside blockquotes keep their `> ` prefixes on line 1 as well as
+    // continuation lines. Reference links resolve through `out.link_defs`.
     let leaf = out
         .blocks
         .leaves_from(offset)
         .next()
-        .map(|l| l.block.range)
-        .filter(|r| r.start <= offset && offset < r.end)?;
-    let text = doc.slice(leaf.clone()).into_owned();
-    let rel = offset - leaf.start;
+        .filter(|l| l.block.range.start <= offset && offset < l.block.range.end)?;
+    let scope = leaf
+        .containers
+        .first()
+        .map_or(leaf.block.range.clone(), |c| c.range.clone());
+    if !valid_range(doc, &scope) || offset < scope.start || offset >= scope.end {
+        return None;
+    }
+    let text = doc.slice(scope.clone()).into_owned();
+    let rel = offset - scope.start;
     let mut defs = |link: BrokenLink<'_>| {
         out.link_defs
             .get(&normalize_label(&link.reference))
@@ -67,9 +74,12 @@ pub fn link_at(doc: &Document, out: &ParseOutput, offset: usize) -> Option<Link>
     }
     // Not a Markdown link: a GFM autolink literal, which is link-styled
     // text. Its run of spans is the URL.
-    let spans = out.map.spans_in(leaf);
+    let spans = out.map.spans_in(leaf.block.range);
     let i = spans.iter().position(|s| s.range.contains(&offset))?;
     let linked = |s: &Span| s.style.contains(Style::LINK) && s.kind == SpanKind::Text;
+    if !linked(&spans[i]) {
+        return None;
+    }
     let (mut a, mut b) = (i, i);
     while a > 0 && linked(&spans[a - 1]) && spans[a - 1].range.end == spans[a].range.start {
         a -= 1;
@@ -80,9 +90,11 @@ pub fn link_at(doc: &Document, out: &ParseOutput, offset: usize) -> Option<Link>
     {
         b += 1;
     }
-    let url = doc
-        .slice(spans[a].range.start..spans[b].range.end)
-        .into_owned();
+    let url_range = spans[a].range.start..spans[b].range.end;
+    if !valid_range(doc, &url_range) {
+        return None;
+    }
+    let url = doc.slice(url_range).into_owned();
     Some(Link::Dest(if url.starts_with("www.") {
         format!("http://{url}")
     } else if url.contains('@') && !url.contains(':') {
@@ -118,9 +130,12 @@ pub fn headings(doc: &Document, out: &ParseOutput) -> Vec<Heading> {
         // Source offset of the first character that survives trimming.
         let mut content_at = None;
         for s in &spans {
-            // A parse that has not caught up can name bytes past the rope.
-            // Skipping them keeps a frame from panicking on the slice.
-            if s.range.start > doc_len || s.range.end > doc_len {
+            // A parse that has not caught up can name bytes past the rope or
+            // mid-character. Skipping them keeps a frame from panicking.
+            if s.range.start > doc_len
+                || s.range.end > doc_len
+                || (matches!(s.kind, SpanKind::Text) && !valid_range(doc, &s.range))
+            {
                 continue;
             }
             let piece = match &s.kind {
@@ -255,12 +270,20 @@ pub fn slug(text: &str) -> String {
 /// Where footnote `label`'s definition starts: its first block's text.
 pub fn footnote_offset(doc: &Document, out: &ParseOutput, label: &str) -> Option<usize> {
     let want = normalize_label(label);
+    let doc_len = doc.len();
     out.blocks
         .iter()
         .filter(|b| b.kind == BlockKind::FootnoteDefinition)
         .find(|b| {
+            if b.range.start > b.range.end || !doc.is_char_boundary(b.range.start) {
+                return false;
+            }
             let line_end = doc.line_range(doc.byte_to_line(b.range.start)).end;
-            let head = doc.slice(b.range.start..line_end.min(b.range.end));
+            let head_range = b.range.start..line_end.min(b.range.end);
+            if !valid_range(doc, &head_range) {
+                return false;
+            }
+            let head = doc.slice(head_range);
             definition_label(&head).is_some_and(|l| normalize_label(l) == want)
         })
         .map(|b| {
@@ -270,6 +293,7 @@ pub fn footnote_offset(doc: &Document, out: &ParseOutput, label: &str) -> Option
                 .map(|l| l.block.range.start)
                 .filter(|&s| s < b.range.end)
                 .unwrap_or(b.range.start)
+                .min(doc_len)
         })
 }
 
@@ -290,9 +314,13 @@ pub fn definition_label(line: &str) -> Option<&str> {
     None
 }
 
+fn valid_range(doc: &Document, range: &Range<usize>) -> bool {
+    range.start <= range.end && doc.is_char_boundary(range.start) && doc.is_char_boundary(range.end)
+}
+
 fn span_at(out: &ParseOutput, offset: usize) -> Option<Span> {
     out.map
-        .spans_in(offset..offset + 1)
+        .spans_in(offset..offset.saturating_add(1))
         .into_iter()
         .find(|s| s.range.start <= offset && offset < s.range.end)
 }
@@ -504,6 +532,91 @@ mod tests {
         assert_eq!(regions[0].body.start, after_underline);
         let body = src.find("body").unwrap();
         assert!(regions[0].body.start <= body && body < regions[0].body.end);
+    }
+
+    #[test]
+    fn multiline_links_in_blockquotes_resolve() {
+        let src = "> [click\n> here](https://example.com)\n\n> > [deep\n> > link](https://deep.example)\n\n> [dest](\n> https://split.example)\n";
+        assert_eq!(at(src, "click"), dest("https://example.com"));
+        assert_eq!(at(src, "here"), dest("https://example.com"));
+        assert_eq!(at(src, "deep"), dest("https://deep.example"));
+        assert_eq!(at(src, "link"), dest("https://deep.example"));
+        assert_eq!(at(src, "dest"), dest("https://split.example"));
+    }
+
+    #[test]
+    fn link_at_autolink_fallback_ignores_non_text_link_spans() {
+        // Stale parse where a Syntax::LinkMarkup span has Style::LINK, but the
+        // re-parse of the block produces no Markdown link.
+        let src = "[not a link]";
+        let doc = Document::from_text(src);
+        let out = ParseOutput {
+            blocks: crate::tree::BlockTree::from_blocks(vec![crate::tree::Block {
+                kind: BlockKind::Paragraph,
+                range: 0..src.len(),
+                depth: 0,
+            }]),
+            map: crate::map::SourceMap::from_spans(vec![crate::map::Span {
+                range: 0..src.len(),
+                kind: SpanKind::Syntax(crate::map::Syntax::LinkMarkup),
+                style: Style::LINK,
+                heading: 0,
+            }]),
+            ..ParseOutput::default()
+        };
+        assert_eq!(link_at(&doc, &out, 1), None);
+    }
+
+    #[test]
+    fn stale_parse_bounds_and_char_boundaries_do_not_panic() {
+        // Multi-byte UTF-8 document shorter than the stale parse offsets.
+        let doc = Document::from_text("é"); // 2 bytes: byte 1 is mid-char
+        let stale_link_out = ParseOutput {
+            blocks: crate::tree::BlockTree::from_blocks(vec![
+                crate::tree::Block {
+                    kind: BlockKind::Paragraph,
+                    range: 0..10,
+                    depth: 0,
+                },
+                crate::tree::Block {
+                    kind: BlockKind::FootnoteDefinition,
+                    range: 1..10,
+                    depth: 0,
+                },
+                crate::tree::Block {
+                    kind: BlockKind::FootnoteDefinition,
+                    range: 5..12,
+                    depth: 0,
+                },
+            ]),
+            map: crate::map::SourceMap::from_spans(vec![crate::map::Span {
+                range: 0..10,
+                kind: SpanKind::Text,
+                style: Style::LINK,
+                heading: 0,
+            }]),
+            ..ParseOutput::default()
+        };
+        assert_eq!(link_at(&doc, &stale_link_out, 0), None);
+        assert_eq!(footnote_offset(&doc, &stale_link_out, "1"), None);
+        assert!(!is_link(&stale_link_out, usize::MAX));
+
+        // Mid-char boundary inside an autolink fallback span.
+        let mid_char_out = ParseOutput {
+            blocks: crate::tree::BlockTree::from_blocks(vec![crate::tree::Block {
+                kind: BlockKind::Paragraph,
+                range: 0..doc.len(),
+                depth: 0,
+            }]),
+            map: crate::map::SourceMap::from_spans(vec![crate::map::Span {
+                range: 0..1, // byte 1 is inside 'é'
+                kind: SpanKind::Text,
+                style: Style::LINK,
+                heading: 0,
+            }]),
+            ..ParseOutput::default()
+        };
+        assert_eq!(link_at(&doc, &mid_char_out, 0), None);
     }
 
     fn span(range: std::ops::Range<usize>, kind: SpanKind) -> crate::map::Span {

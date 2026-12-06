@@ -250,6 +250,25 @@ fn find(src: &str, spans: &[Span]) -> Vec<Formula> {
     out
 }
 
+/// Whether a CommonMark blank line starts immediately after the `\n` at `nl`
+/// (zero or more spaces/tabs followed by `\n` or `\r\n`). Returns `Ok(())` if
+/// blank, or `Err(next)` with the index of the first non-blank-space byte so
+/// callers can skip straight past the checked whitespace.
+fn blank_line_after(bytes: &[u8], nl: usize) -> Result<(), usize> {
+    let mut k = nl + 1;
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+        tick();
+        k += 1;
+    }
+    if k < bytes.len() && bytes[k] == b'\r' && bytes.get(k + 1) == Some(&b'\n') {
+        return Ok(());
+    }
+    if k < bytes.len() && bytes[k] == b'\n' {
+        return Ok(());
+    }
+    Err(k)
+}
+
 fn display_at(
     src: &str,
     spans: &[Span],
@@ -265,9 +284,17 @@ fn display_at(
     let mut sj = si;
     while j + 1 < bytes.len() {
         tick();
-        if bytes[j] == b'\n' && bytes[j + 1] == b'\n' {
-            *no_closer_until = j;
-            return None;
+        if bytes[j] == b'\n' {
+            match blank_line_after(bytes, j) {
+                Ok(()) => {
+                    *no_closer_until = j;
+                    return None;
+                }
+                Err(next) => {
+                    j = next;
+                    continue;
+                }
+            }
         }
         if bytes[j] == b'$' && bytes[j + 1] == b'$' {
             sj = span_index(spans, sj, j)?;
@@ -516,6 +543,10 @@ mod tests {
             "about $1$2\n",
             "hello $.;'there\n",
             "$$\n\n$$\n",
+            "$$a\n \nb$$\n",
+            "$$a\n\t\nb$$\n",
+            "$$a\r\n\r\nb$$\n",
+            "$$a\r\n  \r\nb$$\n",
             "```\n$x$\n```\n",
             "\\(a\\) and \\[b\\]\n",
         ] {
@@ -716,7 +747,7 @@ mod tests {
                 let mut j = i + 2;
                 let mut res = None;
                 while j + 1 < bytes.len() {
-                    if bytes[j] == b'\n' && bytes[j + 1] == b'\n' {
+                    if bytes[j] == b'\n' && blank_line_after(bytes, j).is_ok() {
                         break;
                     }
                     if bytes[j] == b'$' && bytes[j + 1] == b'$' {
