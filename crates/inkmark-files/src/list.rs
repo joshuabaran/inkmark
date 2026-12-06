@@ -274,10 +274,15 @@ mod tests {
             "app.exe",
             "script.sh",
             "Makefile",
+            "LICENSE",
+            ".json",
+            ".env",
             ".gitignore",
         ] {
             assert!(!is_preview_text_name(other));
             assert_eq!(file_kind(other), FileKind::Other);
         }
+        assert!(is_preview_text_name(".eslintrc.json"));
+        assert_eq!(file_kind(".eslintrc.json"), FileKind::PreviewText);
     }
 }

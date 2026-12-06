@@ -314,6 +314,10 @@ fn is_preview_text_path(path: &Path) -> bool {
         .is_some_and(inkmark_files::is_preview_text_name)
 }
 
+fn is_read_only_doc(doc: &Document) -> bool {
+    doc.path().is_some_and(is_preview_text_path)
+}
+
 /// One open document: its text, its undo stack, and the view state that
 /// belongs to it. The window holds a list of these.
 ///
@@ -864,19 +868,19 @@ impl App {
                 self.tabs[index].preview = false;
             } else {
                 self.activate(index);
-                self.replace_document(doc, read_only);
+                self.replace_document(doc);
                 self.tabs[self.active].preview = true;
                 self.focus_active();
                 return true;
             }
         }
         if self.sole_blank_tab() {
-            self.replace_document(doc, read_only);
+            self.replace_document(doc);
             self.tabs[self.active].preview = !pin;
             self.note_mru(self.active);
             self.focus_active();
         } else {
-            self.push_tab(doc, read_only);
+            self.push_tab(doc);
             if !pin {
                 self.tabs[self.active].preview = true;
             }
@@ -1167,18 +1171,17 @@ impl App {
                 return ExistingOpen::Failed(message);
             }
         };
-        let read_only = is_preview_text_path(path);
         self.forget_unopened(path);
         if remember_recent {
             self.recent.add(path);
         }
         if self.sole_blank_tab() {
-            self.replace_document(doc, read_only);
+            self.replace_document(doc);
             self.tabs[self.active].preview = false;
             self.note_mru(self.active);
             self.focus_active();
         } else {
-            self.push_tab(doc, read_only);
+            self.push_tab(doc);
         }
         ExistingOpen::Opened
     }
@@ -1424,7 +1427,8 @@ impl App {
 
     /// A pinned tab after the ones already open, using the window's current
     /// keys, font size, line height, and minimap flags.
-    fn push_tab(&mut self, doc: Document, read_only: bool) {
+    fn push_tab(&mut self, doc: Document) {
+        let read_only = is_read_only_doc(&doc);
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let was_empty = self.tabs.is_empty();
@@ -1482,27 +1486,46 @@ impl App {
         self.focus_active();
     }
 
-    fn replace_document(&mut self, doc: Document, read_only: bool) {
-        let id = self.tab().id;
-        self.forget_tab_images(id);
-        let new_markdown =
-            (!read_only && self.tab().is_read_only()).then(|| self.make_markdown_kind(id, &doc));
-        let default_focus = if self.mode == Mode::Live {
-            Pane::Live
-        } else {
-            Pane::Code
-        };
-        let tab = self.tab_mut();
-        tab.doc = doc;
-        tab.code.reset();
-        tab.code.read_only = read_only;
+    fn sync_tab_kind(&mut self, index: usize) {
+        let read_only = is_read_only_doc(&self.tabs[index].doc);
+        let id = self.tabs[index].id;
+        if read_only == self.tabs[index].is_read_only() {
+            self.tabs[index].code.read_only = read_only;
+            return;
+        }
         if read_only {
+            self.forget_tab_images(id);
+            let tab = &mut self.tabs[index];
+            tab.code.read_only = true;
             tab.kind = TabKind::ReadOnlyText;
             tab.focus = Pane::Code;
-        } else if let Some(kind) = new_markdown {
+        } else {
+            let kind = self.make_markdown_kind(id, &self.tabs[index].doc);
+            let default_focus = if self.mode == Mode::Live {
+                Pane::Live
+            } else {
+                Pane::Code
+            };
+            let tab = &mut self.tabs[index];
+            tab.code.read_only = false;
             tab.kind = kind;
             tab.focus = default_focus;
-        } else if let TabKind::Markdown { parse, live } = &mut tab.kind {
+        }
+    }
+
+    fn replace_document(&mut self, doc: Document) {
+        let active = self.active;
+        let id = self.tabs[active].id;
+        let was_read_only = self.tabs[active].is_read_only();
+        self.forget_tab_images(id);
+        {
+            let tab = &mut self.tabs[active];
+            tab.doc = doc;
+            tab.code.reset();
+        }
+        self.sync_tab_kind(active);
+        let tab = &mut self.tabs[active];
+        if !was_read_only && let TabKind::Markdown { parse, live } = &mut tab.kind {
             live.reset();
             parse.reset(&tab.doc);
         }
@@ -1519,9 +1542,8 @@ impl App {
         let Some(path) = self.tab().doc.path().map(|p| p.to_path_buf()) else {
             return;
         };
-        let read_only = is_preview_text_path(&path);
         match Document::open(&path) {
-            Ok(doc) => self.replace_document(doc, read_only),
+            Ok(doc) => self.replace_document(doc),
             Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.tab_mut().banner = Some(Banner::DiskMissing);
                 self.tab_mut().disk = Some(Banner::DiskMissing);
@@ -1591,6 +1613,7 @@ impl App {
         }
         match self.tab_mut().doc.save_as(&path) {
             Ok(()) => {
+                self.sync_tab_kind(self.active);
                 self.recent.add(&path);
                 self.saved();
             }
@@ -1904,10 +1927,15 @@ impl App {
         };
         match Document::open(&path) {
             Ok(doc) => {
+                let was_read_only = self.tabs[index].is_read_only();
+                {
+                    let tab = &mut self.tabs[index];
+                    tab.doc = doc;
+                    tab.code.reset();
+                }
+                self.sync_tab_kind(index);
                 let tab = &mut self.tabs[index];
-                tab.doc = doc;
-                tab.code.reset();
-                if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                if !was_read_only && let TabKind::Markdown { parse, live } = &mut tab.kind {
                     live.reset();
                     parse.reset(&tab.doc);
                 }
@@ -1920,7 +1948,9 @@ impl App {
                 tab.code
                     .mirror_selection(clamp_selection(code_sel, &tab.doc));
                 tab.code.set_scroll_pos(clamp_scroll(code_scroll, lines));
-                tab.code.restore_hidden_ranges(&folds, &tab.doc);
+                if !tab.code.read_only {
+                    tab.code.restore_hidden_ranges(&folds, &tab.doc);
+                }
                 if let (TabKind::Markdown { parse, live }, Some((live_sel, live_scroll))) =
                     (&mut tab.kind, live_state)
                 {
@@ -3648,6 +3678,7 @@ impl App {
                 self.tabs[*index]
                     .doc
                     .moved_to(join_rest(rest), *was_unchanged);
+                self.sync_tab_kind(*index);
                 session_moved = true;
             }
         }
@@ -11248,7 +11279,7 @@ mod tests {
         let mut app = app(dir.path(), None);
         type_into(&mut app, "first\n");
         let first_id = app.tab().id;
-        app.push_tab(Document::default(), false);
+        app.push_tab(Document::default());
         type_into(&mut app, "second\n");
         let second_id = app.tab().id;
         assert_ne!(first_id, second_id);
@@ -11821,7 +11852,17 @@ mod tests {
         assert_eq!(run.app.mode, Mode::Split);
 
         run.frame(vec![egui::Event::Text("mutated".into())]);
+        run.frame(vec![egui::Event::Cut]);
+        run.frame(vec![egui::Event::Paste("injected".into())]);
+        run.key(egui::Key::Z, cmd);
+        run.key(egui::Key::Y, cmd);
         assert_eq!(text(&run.app), original);
+        assert!(!run.app.tab().doc.is_dirty());
+
+        run.app.after_save = Some(AfterSave::Window);
+        run.app.save();
+        assert!(run.app.after_save.is_none());
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), original);
         assert!(!run.app.tab().doc.is_dirty());
 
         let ctx = run.ctx.clone();
@@ -11879,6 +11920,131 @@ mod tests {
         assert!(
             err.contains("UTF-8") || err.contains("binary.json"),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn replace_document_across_kinds_updates_preview_sole_blank_and_parse_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_md = dir.path().join("first.md");
+        let second_md = dir.path().join("second.md");
+        let cfg = dir.path().join("config.json");
+        fs::write(&first_md, "# First Heading\n\nalpha\n").unwrap();
+        fs::write(&second_md, "# Second Heading\n\nbeta\n").unwrap();
+        fs::write(&cfg, "{\"ok\": true}\n").unwrap();
+
+        let blank_dir = tempfile::tempdir().unwrap();
+        let mut blank = Run::new(blank_dir.path(), None);
+        blank.app.mode = Mode::Split;
+        assert_eq!(blank.app.tabs.len(), 1);
+        blank.app.open_tab(cfg.clone(), true);
+        blank.frame(vec![]);
+        assert_eq!(blank.app.tabs.len(), 1);
+        assert!(blank.app.tab().is_read_only());
+        assert!(blank.app.tab().code.read_only);
+        assert!(matches!(blank.app.tab().focus, Pane::Code));
+        assert_eq!(blank.app.mode, Mode::Split);
+
+        let mut run = Run::new(dir.path(), Some(first_md.clone()));
+        run.app.mode = Mode::Live;
+        run.settle();
+
+        run.app.open_tab(second_md.clone(), false);
+        run.settle();
+        assert_eq!(run.app.tabs.len(), 2);
+        assert!(run.app.tab().preview);
+        assert!(!run.app.tab().is_read_only());
+        assert!(matches!(run.app.tab().focus, Pane::Live));
+
+        run.app.open_tab(cfg.clone(), false);
+        run.frame(vec![]);
+        assert_eq!(run.app.tabs.len(), 2);
+        assert!(run.app.tab().preview);
+        assert!(run.app.tab().is_read_only());
+        assert!(run.app.tab().code.read_only);
+        assert!(matches!(run.app.tab().focus, Pane::Code));
+        assert_eq!(run.app.mode, Mode::Live);
+
+        run.app.open_tab(second_md.clone(), false);
+        run.settle();
+        assert_eq!(run.app.tabs.len(), 2);
+        assert!(run.app.tab().preview);
+        assert!(!run.app.tab().is_read_only());
+        assert!(!run.app.tab().code.read_only);
+        assert!(matches!(run.app.tab().focus, Pane::Live));
+        assert_eq!(run.app.mode, Mode::Live);
+        let tab = run.app.tab();
+        let headings: Vec<String> = tab
+            .parse()
+            .unwrap()
+            .output()
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, inkmark_parse::BlockKind::Heading { .. }))
+            .map(|b| tab.doc.slice(b.range.clone()).trim().to_string())
+            .collect();
+        assert_eq!(headings, vec!["# Second Heading"]);
+    }
+
+    #[test]
+    fn path_changes_and_reloads_resync_tab_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("doc.md");
+        let json_path = dir.path().join("doc.json");
+        let other_md = dir.path().join("other.md");
+        fs::write(&md_path, "# Title\n").unwrap();
+        fs::write(&other_md, "# Other\n").unwrap();
+
+        let mut app = app(dir.path(), Some(md_path.clone()));
+        app.mode = Mode::Live;
+        assert!(!app.tab().is_read_only());
+
+        let snapshot = app.snapshot_move(&md_path);
+        fs::rename(&md_path, &json_path).unwrap();
+        app.moved(&md_path, &json_path, &snapshot);
+        assert!(app.tab().is_read_only());
+        assert!(app.tab().code.read_only);
+        assert!(matches!(app.tab().focus, Pane::Code));
+
+        let snapshot = app.snapshot_move(&json_path);
+        fs::rename(&json_path, &md_path).unwrap();
+        app.moved(&json_path, &md_path, &snapshot);
+        assert!(!app.tab().is_read_only());
+        assert!(!app.tab().code.read_only);
+        assert!(matches!(app.tab().focus, Pane::Live));
+        type_into(&mut app, "edited\n");
+        app.save();
+        assert!(!app.tab().doc.is_dirty());
+
+        app.push_tab(Document::default());
+        type_into(&mut app, "{\"saved\": 1}\n");
+        let saved_json = dir.path().join("saved.json");
+        app.save_as(saved_json.clone());
+        assert!(app.tab().is_read_only());
+        assert!(app.tab().code.read_only);
+        assert!(matches!(app.tab().focus, Pane::Code));
+
+        fs::write(&saved_json, "{\"saved\": 2}\n").unwrap();
+        app.reload();
+        assert!(app.tab().is_read_only());
+        assert!(app.tab().code.read_only);
+        assert_eq!(text(&app), "{\"saved\": 2}\n");
+
+        let bg_index = app.active;
+        app.open_tab(other_md.clone(), true);
+        assert_ne!(app.active, bg_index);
+        fs::write(&saved_json, "{\"saved\": 3}\n").unwrap();
+        app.tabs[bg_index].kind =
+            app.make_markdown_kind(app.tabs[bg_index].id, &app.tabs[bg_index].doc);
+        app.tabs[bg_index].code.read_only = false;
+        app.reload_background(bg_index);
+        assert!(app.tabs[bg_index].is_read_only());
+        assert!(app.tabs[bg_index].code.read_only);
+        assert_eq!(
+            app.tabs[bg_index]
+                .doc
+                .slice(0..app.tabs[bg_index].doc.len()),
+            "{\"saved\": 3}\n"
         );
     }
 }

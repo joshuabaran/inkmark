@@ -329,23 +329,32 @@ impl FindState {
         // a match. The key handled above is not applied twice.
         let working = selection_out.unwrap_or(selection);
         let action = match button {
-            Command::None if !read_only && command == Command::ReplaceOne => Command::ReplaceOne,
+            Command::None if command == Command::ReplaceOne => Command::ReplaceOne,
             other => other,
         };
-        match action {
-            Command::Next if command != Command::Next => {
-                selection_out = self.goto_next(doc, working);
-            }
-            Command::Prev if command != Command::Prev => {
-                selection_out = self.goto_prev(doc, working);
-            }
-            Command::ReplaceOne if !read_only => selection_out = self.replace_one(doc, working),
-            Command::ReplaceAll if !read_only => selection_out = self.replace_all(doc, working),
-            _ => {}
+        if let Some(sel) = self.apply_command(doc, working, action, command, read_only) {
+            selection_out = Some(sel);
         }
         FindStep {
             selection: selection_out,
             closed: false,
+        }
+    }
+
+    fn apply_command(
+        &mut self,
+        doc: &mut Document,
+        working: Selection,
+        action: Command,
+        already_handled: Command,
+        read_only: bool,
+    ) -> Option<Selection> {
+        match action {
+            Command::Next if already_handled != Command::Next => self.goto_next(doc, working),
+            Command::Prev if already_handled != Command::Prev => self.goto_prev(doc, working),
+            Command::ReplaceOne if !read_only => self.replace_one(doc, working),
+            Command::ReplaceAll if !read_only => self.replace_all(doc, working),
+            _ => None,
         }
     }
 
@@ -1175,6 +1184,67 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(doc.slice(0..doc.len()), "foo bar foo\n");
         assert_eq!(selection.range(), 8..11);
+
+        assert!(
+            bar.apply_command(
+                &mut doc,
+                selection,
+                Command::ReplaceOne,
+                Command::None,
+                true
+            )
+            .is_none()
+        );
+        assert!(
+            bar.apply_command(
+                &mut doc,
+                selection,
+                Command::ReplaceAll,
+                Command::None,
+                true
+            )
+            .is_none()
+        );
+        assert_eq!(doc.slice(0..doc.len()), "foo bar foo\n");
+    }
+
+    #[test]
+    fn read_only_ignores_stale_replace_focus_on_enter() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::from_text("foo bar foo\n");
+        let mut bar = FindState::default();
+        bar.open(0, Some("foo".into()), true, false);
+        bar.replacement = "baz".into();
+
+        let mut selection = Selection::caret(0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let step = bar.show(ui, &mut doc, selection, false, false);
+            if let Some(sel) = step.selection {
+                selection = sel;
+            }
+        });
+        out.textures_delta.clear();
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(REPLACE))));
+
+        let enter_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(enter_input, |ui| {
+            let step = bar.show(ui, &mut doc, selection, false, true);
+            if let Some(sel) = step.selection {
+                selection = sel;
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(doc.slice(0..doc.len()), "foo bar foo\n");
+        assert_eq!(selection.range(), 0..3);
     }
 
     #[test]
