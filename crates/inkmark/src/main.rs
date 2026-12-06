@@ -141,6 +141,10 @@ fn main() -> eframe::Result {
         .with_active(!e2e);
     let options = eframe::NativeOptions {
         viewport,
+        // CRO-109: keep `run_and_return: true` so eframe's `save_and_destroy`
+        // drops `egui_winit::State` and joins `smithay-clipboard` while
+        // `EVENT_LOOP` still owns `wl_display` on Wayland.
+        run_and_return: true,
         ..Default::default()
     };
     // Built with `--features glow`, INKMARK_RENDERER=glow picks OpenGL over wgpu.
