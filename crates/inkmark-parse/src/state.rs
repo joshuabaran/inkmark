@@ -411,7 +411,7 @@ impl ParseOutput {
         let dest = self
             .definitions
             .iter()
-            .find(|d| &d.label == label)
+            .find(|d| !d.range.is_empty() && &d.label == label)
             .map(|d| d.dest.clone());
         match label {
             DefinitionLabel::Link(label) => match dest {
@@ -839,6 +839,45 @@ mod tests {
         assert!(
             state.results.try_recv().is_err(),
             "a parked output was kept"
+        );
+    }
+
+    #[test]
+    fn retarget_ignores_collapsed_empty_definitions() {
+        let mut out = GfmParser.parse("[a]: https://one.example\n\n[a]: https://two.example\n");
+        let label = DefinitionLabel::Link("a".into());
+        // Simulate rebase collapsing the first definition to an empty range.
+        out.definitions[0].range = 0..0;
+        out.retarget(&label);
+        assert_eq!(
+            out.link_defs.get("a").map(String::as_str),
+            Some("https://two.example")
+        );
+        // When all definitions collapse to empty, the label stops resolving.
+        out.definitions[1].range = 0..0;
+        out.retarget(&label);
+        assert!(!out.link_defs.contains_key("a"));
+    }
+
+    #[test]
+    fn deleting_first_consecutive_duplicate_definition_keeps_second_active() {
+        let src = "See [a].\n\n[a]: https://one.example\n[a]: https://two.example\n";
+        let mut doc = Document::from_text(src);
+        let mut out = GfmParser.parse(src);
+        let epoch = doc.epoch();
+        let first_start = src.find("[a]: https://one.example").unwrap();
+        let first_end = src.find("[a]: https://two.example").unwrap();
+        doc.apply(
+            vec![Edit::replace(first_start..first_end, "")],
+            Selection::caret(first_start),
+            Selection::caret(first_start),
+            EditKind::Other,
+        )
+        .unwrap();
+        assert!(out.catch_up(&GfmParser, &doc, epoch));
+        assert_eq!(
+            out.link_defs.get("a").map(String::as_str),
+            Some("https://two.example")
         );
     }
 }

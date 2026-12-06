@@ -341,6 +341,11 @@ impl TextRenderer {
     /// callers must re-estimate their line heights.
     pub fn begin_frame(&mut self, config: TextConfig, pixels_per_point: f32) -> bool {
         self.frame += 1;
+        let pixels_per_point = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+            pixels_per_point
+        } else {
+            1.0
+        };
         let generation = {
             let mut fonts = self.fonts.borrow_mut();
             fonts.begin_pass();
@@ -375,7 +380,7 @@ impl TextRenderer {
     }
 
     fn is_mono_style(&self, style: FontStyle) -> bool {
-        style.mono || (self.config().monospace && style == FontStyle::default())
+        style.mono || self.config().monospace
     }
 
     fn attrs(&self, style: FontStyle) -> Attrs<'static> {
@@ -400,8 +405,8 @@ impl TextRenderer {
                 Style::Normal
             })
             .metrics(Metrics::new(
-                config.font_size * scale * ppp,
-                (config.line_height * scale * ppp).round(),
+                (config.font_size * scale * ppp).max(1.0),
+                (config.line_height * scale * ppp).round().max(1.0),
             ))
     }
 
@@ -449,8 +454,8 @@ impl TextRenderer {
                     let scale = f32::from_bits(bits);
                     let style_scale = f32::from(style.scale) / 100.0;
                     span_attrs = span_attrs.metrics(Metrics::new(
-                        config.font_size * style_scale * ppp * scale,
-                        (config.line_height * style_scale * ppp).round(),
+                        (config.font_size * style_scale * ppp * scale).max(1.0),
+                        (config.line_height * style_scale * ppp).round().max(1.0),
                     ));
                 }
                 if rtl {
@@ -787,7 +792,7 @@ impl TextRenderer {
     /// Height of a line in points, guessed from its length without shaping.
     pub fn estimate_height(&self, char_count: usize) -> f32 {
         let rows = match self.config().wrap_width {
-            Some(width) if char_count > 0 => {
+            Some(width) if char_count > 0 && width.is_finite() && self.avg_advance_px > 0.0 => {
                 let per_row = (width * self.pixels_per_point / self.avg_advance_px)
                     .floor()
                     .max(1.0);
@@ -834,20 +839,27 @@ impl TextRenderer {
         let mut rows: Vec<Row> = Vec::new();
         for run in buffer_line.layout_runs(None, line_height_px) {
             let cells = self.cells(run.glyphs, text);
-            let clusters: Vec<ClusterSpan> = run
-                .glyphs
-                .iter()
-                .enumerate()
-                .map(|(i, g)| {
-                    let (x, w) = cells.as_ref().map_or((g.x, g.w), |c| (c[i].0, c[i].1));
-                    ClusterSpan {
+            let mut clusters: Vec<ClusterSpan> = Vec::with_capacity(run.glyphs.len());
+            for (i, g) in run.glyphs.iter().enumerate() {
+                let (x, w) = cells.as_ref().map_or((g.x, g.w), |c| (c[i].0, c[i].1));
+                let (x, w) = (x / ppp, w / ppp);
+                if let Some(prev) = clusters
+                    .last_mut()
+                    .filter(|p| p.start == g.start && p.end == g.end)
+                {
+                    let min_x = prev.x.min(x);
+                    let max_x = (prev.x + prev.w).max(x + w);
+                    prev.x = min_x;
+                    prev.w = max_x - min_x;
+                } else {
+                    clusters.push(ClusterSpan {
                         start: g.start,
                         end: g.end,
-                        x: x / ppp,
-                        w: w / ppp,
-                    }
-                })
-                .collect();
+                        x,
+                        w,
+                    });
+                }
+            }
             let prev_end = rows.last().map_or(0, |r| r.end);
             let start = clusters.iter().map(|c| c.start).min().unwrap_or(prev_end);
             let end = clusters.iter().map(|c| c.end).max().unwrap_or(prev_end);
@@ -1151,7 +1163,7 @@ fn layout<'a>(
         .map(|w| w * pixels_per_point);
     line.layout(
         font_system,
-        config.font_size * pixels_per_point,
+        (config.font_size * pixels_per_point).max(1.0),
         width,
         if width.is_some() {
             Wrap::WordOrGlyph
@@ -1229,7 +1241,8 @@ mod tests {
             monospace: true,
             ..config()
         };
-        text.begin_frame(mono, 0.0);
+        text.begin_frame(mono, 1.0);
+        text.avg_advance_px = 0.0;
         assert!(text.wide_scales(RichLine::plain("中文😀𠀀")).is_empty());
         assert!(text.wide_scale_cache.is_empty());
     }
@@ -1815,6 +1828,103 @@ mod tests {
             let mut meshes = GlyphMeshes::default();
             r.draw_line(&mut meshes, text, Pos2::ZERO, Color32::WHITE);
             assert!(meshes.vertex_count() > 0);
+        }
+    }
+
+    #[test]
+    fn monospace_pane_keeps_monospace_family_for_styled_runs() {
+        let ctx = egui::Context::default();
+        let mut r = TextRenderer::new(&ctx);
+        r.begin_frame(
+            TextConfig {
+                monospace: true,
+                ..config()
+            },
+            1.0,
+        );
+        for style in [
+            FontStyle {
+                bold: true,
+                ..FontStyle::default()
+            },
+            FontStyle {
+                italic: true,
+                ..FontStyle::default()
+            },
+            FontStyle {
+                scale: 150,
+                ..FontStyle::default()
+            },
+        ] {
+            assert_eq!(r.attrs(style).family, Family::Monospace);
+        }
+    }
+
+    #[test]
+    fn degenerate_scale_and_zero_advance_stay_finite() {
+        let ctx = egui::Context::default();
+        let mut r = TextRenderer::new(&ctx);
+        for bad_ppp in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            r.begin_frame(config(), bad_ppp);
+            assert!(r.row_height().is_finite() && r.row_height() > 0.0);
+            assert!(r.estimate_height(100).is_finite() && r.estimate_height(100) > 0.0);
+            let g = r.geometry("hello");
+            assert!(g.height().is_finite() && g.height() > 0.0);
+            let mut meshes = GlyphMeshes::default();
+            r.draw_line(&mut meshes, "hello", Pos2::ZERO, Color32::WHITE);
+        }
+        // Zero avg_advance_px must not divide by zero in estimate_height.
+        r.avg_advance_px = 0.0;
+        let est = r.estimate_height(100);
+        assert!(est.is_finite() && est > 0.0, "est={est}");
+        // Zero scale run must not pass 0.0 line height to Metrics::new.
+        let zero_scale = FontStyle {
+            scale: 0,
+            ..FontStyle::default()
+        };
+        let g = r.rich_geometry(RichLine {
+            text: "hello",
+            runs: &[(0..5, zero_scale)],
+            wrap_width: None,
+        });
+        assert!(g.height().is_finite() && g.height() > 0.0);
+    }
+
+    #[test]
+    fn combining_mark_merges_into_single_cluster_for_hit_testing() {
+        let ctx = egui::Context::default();
+        let mut r = TextRenderer::new(&ctx);
+        let text = "e\u{0301}x";
+        let mark_end = "e\u{0301}".len();
+        for monospace in [false, true] {
+            r.begin_frame(
+                TextConfig {
+                    monospace,
+                    ..config()
+                },
+                1.0,
+            );
+            let g = r.geometry(text);
+            let row = &g.rows[0];
+            let matching: Vec<_> = row
+                .clusters
+                .iter()
+                .filter(|c| c.start == 0 && c.end == mark_end)
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "monospace={monospace}: expected one merged cluster, got {:?}",
+                row.clusters
+            );
+            let c = matching[0];
+            // Clicking the right half of `é` must land after the cluster, not before.
+            let right_half_x = c.x + c.w * 0.75;
+            assert_eq!(
+                g.hit_row(0, right_half_x),
+                mark_end,
+                "monospace={monospace}: click at {right_half_x} in {c:?}"
+            );
         }
     }
 }

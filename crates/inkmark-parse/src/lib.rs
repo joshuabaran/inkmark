@@ -11,7 +11,7 @@ mod pulldown;
 mod state;
 mod tree;
 
-pub use images::{InlineImage, inline_images};
+pub use images::{InlineImage, inline_images, leaf_images};
 pub use links::{
     Heading, HeadingRegion, Link, definition_label, footnote_offset, heading_offset,
     heading_regions, headings, is_link, link_at, slug,

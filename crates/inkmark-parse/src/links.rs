@@ -9,7 +9,7 @@ use pulldown_cmark::{BrokenLink, CowStr, Event, Parser, Tag};
 
 use crate::map::{Span, SpanKind, Style};
 use crate::pulldown::GFM_OPTIONS;
-use crate::tree::BlockKind;
+use crate::tree::{BlockKind, Leaf};
 use crate::{ParseOutput, normalize_label};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,16 +41,20 @@ pub fn link_at(doc: &Document, out: &ParseOutput, offset: usize) -> Option<Link>
     if !span.style.contains(Style::LINK) {
         return None;
     }
-    // Re-parse the block around it to get the destination, resolving
-    // reference links (`[text][ref]`) through the document's definitions.
+    // Re-parse a bounded scope around the leaf so multi-line links inside
+    // blockquotes keep their `> ` prefixes without scanning a huge container.
+    // Reference links resolve through `out.link_defs`.
     let leaf = out
         .blocks
         .leaves_from(offset)
         .next()
-        .map(|l| l.block.range)
-        .filter(|r| r.start <= offset && offset < r.end)?;
-    let text = doc.slice(leaf.clone()).into_owned();
-    let rel = offset - leaf.start;
+        .filter(|l| l.block.range.start <= offset && offset < l.block.range.end)?;
+    let scope = leaf_reparse_scope(doc, &leaf)?;
+    if offset < scope.start || offset >= scope.end {
+        return None;
+    }
+    let text = doc.slice(scope.clone()).into_owned();
+    let rel = offset - scope.start;
     let mut defs = |link: BrokenLink<'_>| {
         out.link_defs
             .get(&normalize_label(&link.reference))
@@ -67,9 +71,12 @@ pub fn link_at(doc: &Document, out: &ParseOutput, offset: usize) -> Option<Link>
     }
     // Not a Markdown link: a GFM autolink literal, which is link-styled
     // text. Its run of spans is the URL.
-    let spans = out.map.spans_in(leaf);
+    let spans = out.map.spans_in(leaf.block.range);
     let i = spans.iter().position(|s| s.range.contains(&offset))?;
     let linked = |s: &Span| s.style.contains(Style::LINK) && s.kind == SpanKind::Text;
+    if !linked(&spans[i]) {
+        return None;
+    }
     let (mut a, mut b) = (i, i);
     while a > 0 && linked(&spans[a - 1]) && spans[a - 1].range.end == spans[a].range.start {
         a -= 1;
@@ -80,9 +87,11 @@ pub fn link_at(doc: &Document, out: &ParseOutput, offset: usize) -> Option<Link>
     {
         b += 1;
     }
-    let url = doc
-        .slice(spans[a].range.start..spans[b].range.end)
-        .into_owned();
+    let url_range = spans[a].range.start..spans[b].range.end;
+    if !valid_range(doc, &url_range) {
+        return None;
+    }
+    let url = doc.slice(url_range).into_owned();
     Some(Link::Dest(if url.starts_with("www.") {
         format!("http://{url}")
     } else if url.contains('@') && !url.contains(':') {
@@ -118,9 +127,12 @@ pub fn headings(doc: &Document, out: &ParseOutput) -> Vec<Heading> {
         // Source offset of the first character that survives trimming.
         let mut content_at = None;
         for s in &spans {
-            // A parse that has not caught up can name bytes past the rope.
-            // Skipping them keeps a frame from panicking on the slice.
-            if s.range.start > doc_len || s.range.end > doc_len {
+            // A parse that has not caught up can name bytes past the rope or
+            // mid-character. Skipping them keeps a frame from panicking.
+            if s.range.start > doc_len
+                || s.range.end > doc_len
+                || (matches!(s.kind, SpanKind::Text) && !valid_range(doc, &s.range))
+            {
                 continue;
             }
             let piece = match &s.kind {
@@ -255,12 +267,20 @@ pub fn slug(text: &str) -> String {
 /// Where footnote `label`'s definition starts: its first block's text.
 pub fn footnote_offset(doc: &Document, out: &ParseOutput, label: &str) -> Option<usize> {
     let want = normalize_label(label);
+    let doc_len = doc.len();
     out.blocks
         .iter()
         .filter(|b| b.kind == BlockKind::FootnoteDefinition)
         .find(|b| {
+            if b.range.start > b.range.end || !doc.is_char_boundary(b.range.start) {
+                return false;
+            }
             let line_end = doc.line_range(doc.byte_to_line(b.range.start)).end;
-            let head = doc.slice(b.range.start..line_end.min(b.range.end));
+            let head_range = b.range.start..line_end.min(b.range.end);
+            if !valid_range(doc, &head_range) {
+                return false;
+            }
+            let head = doc.slice(head_range);
             definition_label(&head).is_some_and(|l| normalize_label(l) == want)
         })
         .map(|b| {
@@ -270,6 +290,7 @@ pub fn footnote_offset(doc: &Document, out: &ParseOutput, label: &str) -> Option
                 .map(|l| l.block.range.start)
                 .filter(|&s| s < b.range.end)
                 .unwrap_or(b.range.start)
+                .min(doc_len)
         })
 }
 
@@ -290,9 +311,51 @@ pub fn definition_label(line: &str) -> Option<&str> {
     None
 }
 
+const MAX_CONTAINER_REPARSE_BYTES: usize = 16 * 1024;
+
+pub(crate) fn valid_range(doc: &Document, range: &Range<usize>) -> bool {
+    range.start <= range.end && doc.is_char_boundary(range.start) && doc.is_char_boundary(range.end)
+}
+
+/// Byte range to re-parse for inline links or images inside `leaf`.
+///
+/// Outside blockquotes, `leaf.block.range` is self-contained. Inside a
+/// blockquote, line 1 starts after the `> ` prefix while continuation lines
+/// keep it, so extending back to `line_start` preserves the prefix in O(leaf)
+/// without re-parsing the whole container. If the prefix after the last `>`
+/// could trigger an indented code block, fall back to the outermost container
+/// up to `MAX_CONTAINER_REPARSE_BYTES`.
+pub(crate) fn leaf_reparse_scope(doc: &Document, leaf: &Leaf) -> Option<Range<usize>> {
+    if !valid_range(doc, &leaf.block.range) {
+        return None;
+    }
+    if !leaf
+        .containers
+        .iter()
+        .any(|c| c.kind == BlockKind::BlockQuote)
+    {
+        return Some(leaf.block.range.clone());
+    }
+    let line_start = doc.line_to_byte(doc.byte_to_line(leaf.block.range.start));
+    let prefix = doc.slice(line_start..leaf.block.range.start);
+    let after_quote = prefix
+        .rsplit_once('>')
+        .map_or(prefix.as_ref(), |(_, rest)| rest);
+    let indented_code_risk = after_quote.contains('\t')
+        || (after_quote.bytes().all(|b| b == b' ') && after_quote.len() >= 4);
+    if indented_code_risk
+        && let Some(outer) = leaf.containers.first()
+        && outer.range.len() <= MAX_CONTAINER_REPARSE_BYTES
+        && valid_range(doc, &outer.range)
+    {
+        return Some(outer.range.clone());
+    }
+    Some(line_start..leaf.block.range.end)
+}
+
 fn span_at(out: &ParseOutput, offset: usize) -> Option<Span> {
     out.map
-        .spans_in(offset..offset + 1)
+        .spans_in(offset..offset.saturating_add(1))
         .into_iter()
         .find(|s| s.range.start <= offset && offset < s.range.end)
 }
@@ -504,6 +567,123 @@ mod tests {
         assert_eq!(regions[0].body.start, after_underline);
         let body = src.find("body").unwrap();
         assert!(regions[0].body.start <= body && body < regions[0].body.end);
+    }
+
+    #[test]
+    fn multiline_links_in_blockquotes_resolve() {
+        let src = "> [click\n> here](https://example.com)\n\n> > [deep\n> > link](https://deep.example)\n\n> [dest](\n> https://split.example)\n";
+        assert_eq!(at(src, "click"), dest("https://example.com"));
+        assert_eq!(at(src, "here"), dest("https://example.com"));
+        assert_eq!(at(src, "deep"), dest("https://deep.example"));
+        assert_eq!(at(src, "link"), dest("https://deep.example"));
+        assert_eq!(at(src, "dest"), dest("https://split.example"));
+
+        // Indented nested list without a blockquote and a deeply nested list
+        // inside a blockquote.
+        let nested = "   - outer\n     - [indented\n       item](https://list.example)\n\n\
+                      > - outer\n>   - inner\n>\n>     [deep\n>     list](https://quoted-list.example)\n";
+        assert_eq!(at(nested, "indented"), dest("https://list.example"));
+        assert_eq!(at(nested, "deep"), dest("https://quoted-list.example"));
+    }
+
+    #[test]
+    fn large_blockquote_reparse_scope_stays_bounded_to_leaf() {
+        let mut src = String::new();
+        for i in 0..2000 {
+            src.push_str(&format!("> filler paragraph {i} with some words\n>\n"));
+        }
+        src.push_str("> [tail\n> link](https://tail.example)\n");
+        let doc = Document::from_text(&src);
+        let out = GfmParser.parse(&src);
+        let pos = src.rfind("tail").unwrap();
+        let leaf = out
+            .blocks
+            .leaves_from(pos)
+            .next()
+            .filter(|l| l.block.range.contains(&pos))
+            .unwrap();
+        let scope = leaf_reparse_scope(&doc, &leaf).unwrap();
+        assert!(
+            scope.len() < 128,
+            "expected O(leaf) scope, got {} bytes",
+            scope.len()
+        );
+        assert_eq!(link_at(&doc, &out, pos), dest("https://tail.example"));
+    }
+
+    #[test]
+    fn link_at_autolink_fallback_ignores_non_text_link_spans() {
+        // Stale parse where a Syntax::LinkMarkup span has Style::LINK, but the
+        // re-parse of the block produces no Markdown link.
+        let src = "[not a link]";
+        let doc = Document::from_text(src);
+        let out = ParseOutput {
+            blocks: crate::tree::BlockTree::from_blocks(vec![crate::tree::Block {
+                kind: BlockKind::Paragraph,
+                range: 0..src.len(),
+                depth: 0,
+            }]),
+            map: crate::map::SourceMap::from_spans(vec![crate::map::Span {
+                range: 0..src.len(),
+                kind: SpanKind::Syntax(crate::map::Syntax::LinkMarkup),
+                style: Style::LINK,
+                heading: 0,
+            }]),
+            ..ParseOutput::default()
+        };
+        assert_eq!(link_at(&doc, &out, 1), None);
+    }
+
+    #[test]
+    fn stale_parse_bounds_and_char_boundaries_do_not_panic() {
+        // Multi-byte UTF-8 document shorter than the stale parse offsets.
+        let doc = Document::from_text("é"); // 2 bytes: byte 1 is mid-char
+        let stale_link_out = ParseOutput {
+            blocks: crate::tree::BlockTree::from_blocks(vec![
+                crate::tree::Block {
+                    kind: BlockKind::Paragraph,
+                    range: 0..10,
+                    depth: 0,
+                },
+                crate::tree::Block {
+                    kind: BlockKind::FootnoteDefinition,
+                    range: 1..10,
+                    depth: 0,
+                },
+                crate::tree::Block {
+                    kind: BlockKind::FootnoteDefinition,
+                    range: 5..12,
+                    depth: 0,
+                },
+            ]),
+            map: crate::map::SourceMap::from_spans(vec![crate::map::Span {
+                range: 0..10,
+                kind: SpanKind::Text,
+                style: Style::LINK,
+                heading: 0,
+            }]),
+            ..ParseOutput::default()
+        };
+        assert_eq!(link_at(&doc, &stale_link_out, 0), None);
+        assert_eq!(footnote_offset(&doc, &stale_link_out, "1"), None);
+        assert!(!is_link(&stale_link_out, usize::MAX));
+
+        // Mid-char boundary inside an autolink fallback span.
+        let mid_char_out = ParseOutput {
+            blocks: crate::tree::BlockTree::from_blocks(vec![crate::tree::Block {
+                kind: BlockKind::Paragraph,
+                range: 0..doc.len(),
+                depth: 0,
+            }]),
+            map: crate::map::SourceMap::from_spans(vec![crate::map::Span {
+                range: 0..1, // byte 1 is inside 'é'
+                kind: SpanKind::Text,
+                style: Style::LINK,
+                heading: 0,
+            }]),
+            ..ParseOutput::default()
+        };
+        assert_eq!(link_at(&doc, &mid_char_out, 0), None);
     }
 
     fn span(range: std::ops::Range<usize>, kind: SpanKind) -> crate::map::Span {

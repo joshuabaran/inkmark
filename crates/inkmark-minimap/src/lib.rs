@@ -133,8 +133,16 @@ impl Minimap {
     pub fn drag_to(&self, screen_y: f32, offset: f32) -> f64 {
         let desired = screen_y - offset;
         let max_top = (self.total - self.viewport).max(0.0);
-        if max_top <= 0.0 {
+        if !max_top.is_finite() || max_top <= 0.0 {
             return 0.0;
+        }
+        let height = self.rect.height();
+        if !desired.is_finite()
+            || !self.rect.top().is_finite()
+            || !height.is_finite()
+            || height <= 0.0
+        {
+            return self.clamp_top(self.view_top);
         }
         // Already there: don't nudge the pane for a pointer that hasn't moved.
         if (desired - self.viewport_rect().top()).abs() <= f32::EPSILON {
@@ -161,7 +169,11 @@ impl Minimap {
     }
 
     fn clamp_top(&self, top: f64) -> f64 {
-        top.clamp(0.0, (self.total - self.viewport).max(0.0))
+        let max_top = (self.total - self.viewport).max(0.0);
+        if !top.is_finite() || !max_top.is_finite() {
+            return 0.0;
+        }
+        top.clamp(0.0, max_top)
     }
 
     pub fn paint_background(&self, painter: &Painter, color: Color32) {
@@ -286,5 +298,33 @@ mod tests {
             assert_eq!(m.drag_to(10_000.0, offset), m.total - m.viewport);
             assert!((box_at(m, 0.0) - m.rect.top()).abs() < 1e-2);
         }
+    }
+
+    #[test]
+    fn drag_to_on_degenerate_rect_preserves_view_top_without_nan() {
+        let degenerate_rects = [
+            Rect::from_min_max(pos2(0.0, 100.0), pos2(88.0, 100.0)),
+            Rect::from_min_max(pos2(0.0, 100.0), pos2(88.0, 90.0)),
+            Rect::from_min_max(pos2(0.0, 100.0), pos2(88.0, f32::NAN)),
+            Rect::from_min_max(pos2(0.0, 100.0), pos2(88.0, f32::INFINITY)),
+        ];
+        for rect in degenerate_rects {
+            let m = Minimap::new(rect, 10_000.0, 800.0, 1200.0);
+            let result = m.drag_to(100.0, 0.0);
+            assert!(result.is_finite(), "rect={rect:?} produced {result}");
+            assert_eq!(result, 1200.0);
+            let moved = m.drag_to(120.0, 0.0);
+            assert!(moved.is_finite(), "rect={rect:?} produced {moved}");
+            assert_eq!(moved, 1200.0);
+        }
+
+        // Non-finite view_top also never propagates NaN.
+        let nan_view = Minimap::new(
+            Rect::from_min_max(pos2(0.0, 100.0), pos2(88.0, f32::NAN)),
+            10_000.0,
+            800.0,
+            f64::NAN,
+        );
+        assert_eq!(nan_view.drag_to(120.0, 0.0), 0.0);
     }
 }
