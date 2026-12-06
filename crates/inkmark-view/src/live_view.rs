@@ -2022,9 +2022,9 @@ impl LiveView {
                 self.move_to(at, false);
             }
         }
-        let in_table = tables::table_start(doc, state.output(), self.selection.head).is_some();
         let mut chosen = None;
         response.context_menu(|ui| {
+            let in_table = tables::table_start(doc, state.output(), self.selection.head).is_some();
             let mut item = |ui: &mut Ui, label: &str, hint: &str, command| {
                 if ui
                     .add(egui::Button::new(label).shortcut_text(hint))
