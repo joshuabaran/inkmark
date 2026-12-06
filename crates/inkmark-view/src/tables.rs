@@ -90,7 +90,6 @@ pub(crate) fn run(
     }
 }
 
-/// The full-line byte range of the table holding `offset`, if any.
 fn table_block_range(doc: &Document, parse: &ParseOutput, offset: usize) -> Option<Range<usize>> {
     if parse.map.len() != doc.len() {
         return None;
@@ -1005,8 +1004,6 @@ mod tests {
 
     #[test]
     fn table_lookup_handles_blockquote_prefix_and_eof() {
-        // Table inside a blockquote, with cursor on the `> ` prefix of line 0,
-        // inside a middle row, and at EOF without trailing newline.
         let src = "Before.\n\n> | a | b |\n> |---|---|\n> | c | d |";
         let doc = Document::from_text(src);
         let parse = GfmParser.parse(src);
@@ -1016,12 +1013,9 @@ mod tests {
 
         assert_eq!(table_start(&doc, &parse, 0), None);
         assert_eq!(table_start(&doc, &parse, table_line0 - 1), None);
-        // On `>` of first line of blockquote table.
         assert_eq!(table_start(&doc, &parse, table_line0), Some(table_line0));
-        // On delimiter row and body row.
         assert_eq!(table_start(&doc, &parse, table_line1), Some(table_line0));
         assert_eq!(table_start(&doc, &parse, table_line2), Some(table_line0));
-        // At EOF without trailing newline.
         assert_eq!(table_start(&doc, &parse, src.len()), Some(table_line0));
         assert_eq!(
             table_text(&doc, &parse, src.len()).as_deref(),

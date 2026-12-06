@@ -48,9 +48,7 @@ const MIN_COLUMN: f32 = 48.0;
 const REVEAL_FRAMES: u8 = 3;
 /// Height of a blank source line, in rows.
 const BLANK_LINE: f32 = 0.6;
-/// Max cached cell metrics per table-cell kind (body / header).
 const CELL_CACHE_CAP: usize = 16_384;
-/// Max cached table grids per view.
 const TABLE_CACHE_CAP: usize = 8;
 
 /// Laid-out text: a leaf's (or a table cell's) display segments.
@@ -141,8 +139,14 @@ struct GridCell {
     body: OnceCell<Body>,
     /// Where the cell's text starts.
     origin: Vec2,
-    /// Wrap width used when laying out `body`.
     wrap: f32,
+}
+
+#[derive(Clone, Copy)]
+struct WrappedMetrics {
+    inner_bits: u32,
+    width: f32,
+    height: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -150,8 +154,32 @@ struct CellMetrics {
     natural_width: f32,
     max_word: f32,
     single_line_height: f32,
-    /// Cached wrapped `(inner_bits, width, height)` for narrow columns.
-    wrapped: Option<(u32, f32, f32)>,
+    wrapped: Option<WrappedMetrics>,
+}
+
+#[derive(Default)]
+struct CellCache {
+    body: HashMap<String, CellMetrics>,
+    header: HashMap<String, CellMetrics>,
+}
+
+impl CellCache {
+    fn map(&self, is_head: bool) -> &HashMap<String, CellMetrics> {
+        if is_head { &self.header } else { &self.body }
+    }
+
+    fn map_mut(&mut self, is_head: bool) -> &mut HashMap<String, CellMetrics> {
+        if is_head {
+            &mut self.header
+        } else {
+            &mut self.body
+        }
+    }
+
+    fn clear(&mut self) {
+        self.body.clear();
+        self.header.clear();
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -302,16 +330,11 @@ pub struct LiveView {
     pub line_height: f32,
     /// Shortcuts, shared with the code pane and the app shell.
     keys: keys::KeyMap,
-    /// Per-frame cache of laid-out leaves reused across settle, scroll-to-caret,
-    /// and paint once input handling has finished.
     frame_placed: HashMap<Range<usize>, Rc<Placed>>,
     frame_placed_active: bool,
-    /// Last `ParseState::revision` seen in `show`; invalidates `table_cache`.
     parse_revision: u64,
-    /// Cached table grids, bounded by `TABLE_CACHE_CAP`.
     table_cache: HashMap<TableCacheKey, Rc<Grid>>,
-    /// Cached table cell metrics: `[0]` body cells, `[1]` header cells.
-    cell_cache: [HashMap<String, CellMetrics>; 2],
+    cell_cache: CellCache,
 }
 
 impl LiveView {
@@ -354,7 +377,7 @@ impl LiveView {
             frame_placed_active: false,
             parse_revision: 0,
             table_cache: HashMap::new(),
-            cell_cache: [HashMap::new(), HashMap::new()],
+            cell_cache: CellCache::default(),
         }
     }
 
@@ -436,8 +459,7 @@ impl LiveView {
 
     fn clear_table_caches(&mut self) {
         self.table_cache.clear();
-        self.cell_cache[0].clear();
-        self.cell_cache[1].clear();
+        self.cell_cache.clear();
     }
 
     fn sync_parse_revision(&mut self, state: &ParseState) {
@@ -1448,7 +1470,6 @@ impl LiveView {
             .get_or_init(|| self.lay_cell(doc, parse, &cell.block, reveal, cell.wrap))
     }
 
-    /// Caret rect for `at`, from the leaf's text origin.
     fn placed_caret_rect(
         &mut self,
         doc: &Document,
@@ -1472,8 +1493,6 @@ impl LiveView {
         p.body.caret_rect(at, upstream)
     }
 
-    /// Source offset at `local`, from the leaf's text origin, and whether
-    /// it's upstream.
     fn placed_hit(
         &mut self,
         doc: &Document,
@@ -1504,9 +1523,7 @@ impl LiveView {
     ) -> (usize, bool) {
         if let Some(grid) = &p.table {
             return match grid.cell_for(at) {
-                Some(cell) => self
-                    .cell_body(doc, parse, cell)
-                    .row_edge(at, end, upstream),
+                Some(cell) => self.cell_body(doc, parse, cell).row_edge(at, end, upstream),
                 None => (at, false),
             };
         }
@@ -1704,83 +1721,108 @@ impl LiveView {
         let mut min_w = vec![MIN_COLUMN; columns];
         let mut pass_a: Vec<Vec<PassACell>> = Vec::with_capacity(rows.len());
         let mut total_cells = 0usize;
-        let mut last_long: Option<(usize, usize, usize, f32, f32, f32)> = None;
+        let mut last_long: Option<(usize, usize, bool, f32, f32, f32)> = None;
         for (row_block, row_cells) in &rows {
-            let cache_idx = usize::from(row_block.kind == BlockKind::TableHead);
+            let is_head = row_block.kind == BlockKind::TableHead;
             let mut row_pa = Vec::with_capacity(row_cells.len().min(columns));
             for (c, cell) in row_cells.iter().take(columns).enumerate() {
                 total_cells += 1;
-                let (natural_width, max_word, single_line_height, cacheable, plain, body) =
-                    if cell.range.is_empty() {
+                let (natural_width, max_word, single_line_height, cacheable, plain, body) = if cell
+                    .range
+                    .is_empty()
+                {
+                    (0.0, 0.0, row_height, false, false, None)
+                } else if cell.range.len() > crate::long_line::LONG_LINE {
+                    if let Some((ls, le, lh, nw, mw, sh)) = last_long
+                        && ls == cell.range.start
+                        && le == cell.range.end
+                        && lh == is_head
+                    {
+                        (nw, mw, sh, false, false, None)
+                    } else {
+                        let body = self.lay_cell(doc, parse, cell, reveal.clone(), 100_000.0);
+                        let natural_width = body.width();
+                        let max_word = max_word_width(&body);
+                        let single_line_height = body_height(&body);
+                        last_long = Some((
+                            cell.range.start,
+                            cell.range.end,
+                            is_head,
+                            natural_width,
+                            max_word,
+                            single_line_height,
+                        ));
+                        (
+                            natural_width,
+                            max_word,
+                            single_line_height,
+                            false,
+                            false,
+                            Some(body),
+                        )
+                    }
+                } else {
+                    let raw = doc.slice(cell.range.clone());
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
                         (0.0, 0.0, row_height, false, false, None)
-                    } else if cell.range.len() > crate::long_line::LONG_LINE {
-                        if let Some((ls, le, li, nw, mw, sh)) = last_long
-                            && ls == cell.range.start
-                            && le == cell.range.end
-                            && li == cache_idx
-                        {
-                            (nw, mw, sh, false, false, None)
+                    } else {
+                        let revealed_in_cell = reveal.as_ref().is_some_and(|r| {
+                            r.line.start <= cell.range.end && r.line.end >= cell.range.start
+                        });
+                        let plain = !revealed_in_cell && !is_head && is_plain_table_cell(trimmed);
+                        let cacheable =
+                            !revealed_in_cell && !trimmed.contains('[') && !trimmed.contains('$');
+                        if cacheable && let Some(&m) = self.cell_cache.map(is_head).get(trimmed) {
+                            (
+                                m.natural_width,
+                                m.max_word,
+                                m.single_line_height,
+                                true,
+                                plain,
+                                None,
+                            )
+                        } else if plain {
+                            let g = self.text.rich_geometry(RichLine {
+                                text: trimmed,
+                                runs: &[],
+                                wrap_width: Some(100_000.0),
+                            });
+                            let natural_width = geometry_width(&g);
+                            let max_word = geometry_max_word_width(trimmed, &g);
+                            let single_line_height = g.height();
+                            let map = self.cell_cache.map_mut(is_head);
+                            if map.len() >= CELL_CACHE_CAP {
+                                map.clear();
+                            }
+                            map.insert(
+                                trimmed.to_owned(),
+                                CellMetrics {
+                                    natural_width,
+                                    max_word,
+                                    single_line_height,
+                                    wrapped: None,
+                                },
+                            );
+                            (
+                                natural_width,
+                                max_word,
+                                single_line_height,
+                                true,
+                                true,
+                                None,
+                            )
                         } else {
                             let body = self.lay_cell(doc, parse, cell, reveal.clone(), 100_000.0);
                             let natural_width = body.width();
                             let max_word = max_word_width(&body);
                             let single_line_height = body_height(&body);
-                            last_long = Some((
-                                cell.range.start,
-                                cell.range.end,
-                                cache_idx,
-                                natural_width,
-                                max_word,
-                                single_line_height,
-                            ));
-                            (
-                                natural_width,
-                                max_word,
-                                single_line_height,
-                                false,
-                                false,
-                                Some(body),
-                            )
-                        }
-                    } else {
-                        let raw = doc.slice(cell.range.clone());
-                        let trimmed = raw.trim();
-                        if trimmed.is_empty() {
-                            (0.0, 0.0, row_height, false, false, None)
-                        } else {
-                            let revealed_in_cell = reveal.as_ref().is_some_and(|r| {
-                                r.line.start <= cell.range.end && r.line.end >= cell.range.start
-                            });
-                            let plain = !revealed_in_cell
-                                && cache_idx == 0
-                                && is_plain_table_cell(trimmed);
-                            let cacheable = !revealed_in_cell
-                                && !trimmed.contains('[')
-                                && !trimmed.contains('$');
-                            if cacheable
-                                && let Some(&m) = self.cell_cache[cache_idx].get(trimmed)
-                            {
-                                (
-                                    m.natural_width,
-                                    m.max_word,
-                                    m.single_line_height,
-                                    true,
-                                    plain,
-                                    None,
-                                )
-                            } else if plain {
-                                let g = self.text.rich_geometry(RichLine {
-                                    text: trimmed,
-                                    runs: &[],
-                                    wrap_width: Some(100_000.0),
-                                });
-                                let natural_width = geometry_width(&g);
-                                let max_word = geometry_max_word_width(trimmed, &g);
-                                let single_line_height = g.height();
-                                if self.cell_cache[cache_idx].len() >= CELL_CACHE_CAP {
-                                    self.cell_cache[cache_idx].clear();
+                            if cacheable {
+                                let map = self.cell_cache.map_mut(is_head);
+                                if map.len() >= CELL_CACHE_CAP {
+                                    map.clear();
                                 }
-                                self.cell_cache[cache_idx].insert(
+                                map.insert(
                                     trimmed.to_owned(),
                                     CellMetrics {
                                         natural_width,
@@ -1789,45 +1831,18 @@ impl LiveView {
                                         wrapped: None,
                                     },
                                 );
-                                (
-                                    natural_width,
-                                    max_word,
-                                    single_line_height,
-                                    true,
-                                    true,
-                                    None,
-                                )
-                            } else {
-                                let body =
-                                    self.lay_cell(doc, parse, cell, reveal.clone(), 100_000.0);
-                                let natural_width = body.width();
-                                let max_word = max_word_width(&body);
-                                let single_line_height = body_height(&body);
-                                if cacheable {
-                                    if self.cell_cache[cache_idx].len() >= CELL_CACHE_CAP {
-                                        self.cell_cache[cache_idx].clear();
-                                    }
-                                    self.cell_cache[cache_idx].insert(
-                                        trimmed.to_owned(),
-                                        CellMetrics {
-                                            natural_width,
-                                            max_word,
-                                            single_line_height,
-                                            wrapped: None,
-                                        },
-                                    );
-                                }
-                                (
-                                    natural_width,
-                                    max_word,
-                                    single_line_height,
-                                    cacheable,
-                                    false,
-                                    Some(body),
-                                )
                             }
+                            (
+                                natural_width,
+                                max_word,
+                                single_line_height,
+                                cacheable,
+                                false,
+                                Some(body),
+                            )
                         }
-                    };
+                    }
+                };
                 // A little slack: wrapping at exactly the measured width can
                 // still break the line after pixel rounding.
                 let width = natural_width + 2.0;
@@ -1873,7 +1888,7 @@ impl LiveView {
         let mut row_h = Vec::with_capacity(rows.len());
         let mut y = 0.0;
         for ((row_block, row), row_pa) in rows.iter().zip(pass_a) {
-            let cache_idx = usize::from(row_block.kind == BlockKind::TableHead);
+            let is_head = row_block.kind == BlockKind::TableHead;
             let mut h = row_min;
             let start = cells.len();
             for (c, (cell, pa)) in row.iter().take(columns).zip(row_pa).enumerate() {
@@ -1884,21 +1899,26 @@ impl LiveView {
                         Some(b) => OnceCell::from(b),
                         None => OnceCell::new(),
                     };
-                    (pa.natural_width, pa.single_line_height, 100_000.0, body_cell)
+                    (
+                        pa.natural_width,
+                        pa.single_line_height,
+                        100_000.0,
+                        body_cell,
+                    )
                 } else {
                     let wrap_bits = wrap_inner.to_bits();
                     let cached_wrapped = if pa.cacheable {
                         let raw = doc.slice(cell.range.clone());
-                        self.cell_cache[cache_idx]
+                        self.cell_cache
+                            .map(is_head)
                             .get(raw.trim())
                             .and_then(|m| m.wrapped)
-                            .filter(|&(bits, _, _)| bits == wrap_bits)
-                            .map(|(_, w, th)| (w, th))
+                            .filter(|w| w.inner_bits == wrap_bits)
                     } else {
                         None
                     };
-                    if let Some((w, th)) = cached_wrapped {
-                        (w, th, wrap_inner, OnceCell::new())
+                    if let Some(w) = cached_wrapped {
+                        (w.width, w.height, wrap_inner, OnceCell::new())
                     } else if pa.plain {
                         let raw = doc.slice(cell.range.clone());
                         let trimmed = raw.trim();
@@ -1909,8 +1929,12 @@ impl LiveView {
                         });
                         let text_w = geometry_width(&g);
                         let text_h = g.height();
-                        if let Some(m) = self.cell_cache[cache_idx].get_mut(trimmed) {
-                            m.wrapped = Some((wrap_bits, text_w, text_h));
+                        if let Some(m) = self.cell_cache.map_mut(is_head).get_mut(trimmed) {
+                            m.wrapped = Some(WrappedMetrics {
+                                inner_bits: wrap_bits,
+                                width: text_w,
+                                height: text_h,
+                            });
                         }
                         (text_w, text_h, wrap_inner, OnceCell::new())
                     } else {
@@ -1932,8 +1956,12 @@ impl LiveView {
                         let text_h = body_height(&body);
                         if pa.cacheable {
                             let raw = doc.slice(cell.range.clone());
-                            if let Some(m) = self.cell_cache[cache_idx].get_mut(raw.trim()) {
-                                m.wrapped = Some((wrap_bits, text_w, text_h));
+                            if let Some(m) = self.cell_cache.map_mut(is_head).get_mut(raw.trim()) {
+                                m.wrapped = Some(WrappedMetrics {
+                                    inner_bits: wrap_bits,
+                                    width: text_w,
+                                    height: text_h,
+                                });
                             }
                         }
                         (text_w, text_h, wrap_inner, OnceCell::from(body))
@@ -3648,7 +3676,6 @@ impl SnippetPiece {
     }
 }
 
-/// Total height of a laid-out `Body`.
 fn body_height(body: &Body) -> f32 {
     body.seg_tops.last().copied().unwrap_or(0.0) + body.geometry.last().map_or(0.0, |g| g.height())
 }
@@ -3718,8 +3745,6 @@ fn geometry_max_word_width(text: &str, geom: &LineGeometry) -> f32 {
     max_w
 }
 
-/// Widest whitespace-delimited word in `body`, measured directly from its
-/// already-shaped cluster coordinates without re-shaping.
 fn max_word_width(body: &Body) -> f32 {
     body.layout
         .segments

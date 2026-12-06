@@ -71,6 +71,14 @@ struct FailedEntry {
     last_used: u64,
 }
 
+#[derive(Clone, Copy)]
+struct CachedMAdvance {
+    font: Option<FontStyle>,
+    row_bits: u32,
+    ppp_bits: u32,
+    advance: f32,
+}
+
 pub(crate) struct MathCache {
     slots: HashMap<Key, Stored>,
     /// Failed or panicking formulas remembered by `(tex, display)` only so
@@ -83,8 +91,7 @@ pub(crate) struct MathCache {
     /// headless layout keeps what it rasterized.
     frame: u64,
     clock: u64,
-    /// Per-frame cache of `"M"` advance width keyed by `(font, row.to_bits(), ppp.to_bits())`.
-    m_advances: Vec<(Option<FontStyle>, u32, u32, f32)>,
+    m_advances: Vec<CachedMAdvance>,
 }
 
 impl Default for MathCache {
@@ -154,18 +161,24 @@ impl MathCache {
         font: Option<FontStyle>,
         paint: &Paint,
     ) -> f32 {
-        let key = (font, paint.row.to_bits(), paint.ppp.to_bits());
-        if let Some(&(_, _, _, adv)) = self
+        let row_bits = paint.row.to_bits();
+        let ppp_bits = paint.ppp.to_bits();
+        if let Some(entry) = self
             .m_advances
             .iter()
-            .find(|&&(f, r, p, _)| (f, r, p) == key)
+            .find(|e| e.font == font && e.row_bits == row_bits && e.ppp_bits == ppp_bits)
         {
-            return adv;
+            return entry.advance;
         }
         let g = shape(text, "M", font, None);
-        let adv = g.caret_x(0, 1);
-        self.m_advances.push((key.0, key.1, key.2, adv));
-        adv
+        let advance = g.caret_x(0, 1);
+        self.m_advances.push(CachedMAdvance {
+            font,
+            row_bits,
+            ppp_bits,
+            advance,
+        });
+        advance
     }
 
     /// Point size of a formula already prepared for `paint`, if it parsed.
@@ -1136,17 +1149,12 @@ mod tests {
     fn widen_all_maps_many_inline_formulas_and_overlapping_ranges() {
         use crate::live_layout::{MathAtom, Piece, Segment};
 
-        // Build a segment with 12 inline formulas: adjacent pairs, shrinking
-        // (n = 1), unchanged (n = 3), growing (n = 5..8), and one failed
-        // formula omitted from the plan, plus overlapping runs/colors/strikes
-        // and empty ranges at boundaries.
         let mut text = String::new();
         let mut pieces = Vec::new();
         let mut maths = Vec::new();
         let mut src = 0usize;
 
         for idx in 0..12 {
-            // Make formulas 4 and 5 directly adjacent with no separator text.
             if idx != 5 {
                 let sep = format!("t{idx}:");
                 let start = text.len();
@@ -1183,7 +1191,7 @@ mod tests {
         });
 
         let full_len = text.len();
-        let adj_boundary = maths[4].display.end; // == maths[5].display.start
+        let adj_boundary = maths[4].display.end;
         let bold = FontStyle {
             bold: true,
             ..FontStyle::default()
@@ -1228,7 +1236,6 @@ mod tests {
             ..Segment::default()
         };
 
-        // Plan omits index 7 (simulating a failed formula) and mixes n < 3, n == 3, n > 3.
         let plan = vec![
             (0, 1),
             (1, 5),
@@ -1243,7 +1250,6 @@ mod tests {
             (11, 5),
         ];
 
-        // Compute expected result via reference sequential replacement.
         let mut expected = seg.clone();
         fn ref_retarget(r: &mut std::ops::Range<usize>, at: usize, old_len: usize, new_len: usize) {
             let old_end = at + old_len;
@@ -1264,7 +1270,9 @@ mod tests {
         for &(i, n) in &plan {
             let at = expected.maths[i].display.start;
             let old_len = expected.maths[i].display.end - at;
-            expected.text.replace_range(at..at + old_len, &"M".repeat(n));
+            expected
+                .text
+                .replace_range(at..at + old_len, &"M".repeat(n));
             expected.maths[i].display.end = at + n;
             for m in &mut expected.maths[i + 1..] {
                 ref_retarget(&mut m.display, at, old_len, n);
@@ -1287,17 +1295,30 @@ mod tests {
 
         assert_eq!(seg.text, expected.text);
         assert_eq!(
-            seg.maths.iter().map(|m| m.display.clone()).collect::<Vec<_>>(),
-            expected.maths.iter().map(|m| m.display.clone()).collect::<Vec<_>>()
+            seg.maths
+                .iter()
+                .map(|m| m.display.clone())
+                .collect::<Vec<_>>(),
+            expected
+                .maths
+                .iter()
+                .map(|m| m.display.clone())
+                .collect::<Vec<_>>()
         );
         assert_eq!(
-            seg.pieces.iter().map(|p| p.display.clone()).collect::<Vec<_>>(),
-            expected.pieces.iter().map(|p| p.display.clone()).collect::<Vec<_>>()
+            seg.pieces
+                .iter()
+                .map(|p| p.display.clone())
+                .collect::<Vec<_>>(),
+            expected
+                .pieces
+                .iter()
+                .map(|p| p.display.clone())
+                .collect::<Vec<_>>()
         );
         assert_eq!(seg.runs, expected.runs);
         assert_eq!(seg.colors, expected.colors);
         assert_eq!(seg.strikes, expected.strikes);
-        // Verify failed formula 7 still holds its raw placeholder in text.
         assert_eq!(&seg.text[seg.maths[7].display.clone()], "\u{FFFC}");
     }
 }
