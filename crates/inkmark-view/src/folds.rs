@@ -77,7 +77,7 @@ impl Folds {
             .filter(|range| range.start <= start && start < range.end)
             .map(|range| range.end)
             .max()?;
-        let next = if end_byte >= doc.len() {
+        let next = if end_byte > doc.len() {
             doc.line_count()
         } else {
             let at = doc.byte_to_line(end_byte);
@@ -384,5 +384,25 @@ mod tests {
         assert_eq!(folds.ranges(), std::slice::from_ref(&(6..24)));
         assert!(!folds.hides_line(&doc, 0));
         assert!(folds.hides_line(&doc, 1));
+    }
+
+    #[test]
+    fn hidden_until_keeps_trailing_empty_line_visible() {
+        let doc = Document::from_text("# Heading\nbody\n");
+        let mut folds = Folds::default();
+        folds.toggle(10..doc.len(), None);
+        assert!(folds.hides_line(&doc, 1));
+        assert!(!folds.hides_line(&doc, 2));
+        assert_eq!(folds.hidden_until(&doc, 1), Some(2));
+        assert_eq!(folds.visible_after(&doc, 0), Some(2));
+
+        let no_nl = Document::from_text("# Heading\nbody");
+        let mut folds_no_nl = Folds::default();
+        folds_no_nl.toggle(10..no_nl.len(), None);
+        assert_eq!(
+            folds_no_nl.hidden_until(&no_nl, 1),
+            Some(no_nl.line_count())
+        );
+        assert_eq!(folds_no_nl.visible_after(&no_nl, 0), None);
     }
 }

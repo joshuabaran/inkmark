@@ -161,12 +161,13 @@ pub(crate) fn smart_enter(doc: &Document, sel: Selection, ctx: EnterContext) -> 
             // Enter on an empty item ends the list. Inside a quote, a blank
             // quote line ends the item and the caret stays in the quote;
             // otherwise the item's line becomes the blank line.
+            let replace = line.start..line.end.max(range.end);
             if quote.is_empty() {
-                return leave_to_blank_line(doc, line);
+                return leave_to_blank_line(doc, replace);
             }
             let keep = format!("{}\n{quote}", quote.trim_end());
-            let caret = line.start + keep.len();
-            return caret_plan(vec![Edit::replace(line, keep)], caret, EditKind::Other);
+            let caret = replace.start + keep.len();
+            return caret_plan(vec![Edit::replace(replace, keep)], caret, EditKind::Other);
         }
         if col >= p.content_start() {
             // A marker at the end of the line has no spacing yet; add one.
@@ -187,7 +188,8 @@ pub(crate) fn smart_enter(doc: &Document, sel: Selection, ctx: EnterContext) -> 
     if !p.quote.is_empty() && col >= p.quote.end {
         if rest_empty {
             // An empty quote line leaves the quote.
-            return leave_to_blank_line(doc, line);
+            let replace = line.start..line.end.max(range.end);
+            return leave_to_blank_line(doc, replace);
         }
         // A new paragraph inside the quote needs a blank quote line between.
         return insert(format!("\n{}\n{quote}", quote.trim_end()));
@@ -195,19 +197,20 @@ pub(crate) fn smart_enter(doc: &Document, sel: Selection, ctx: EnterContext) -> 
     insert("\n\n".to_owned())
 }
 
-/// Empties `line` (an empty item or quote line being left) so it becomes
-/// the blank line that ends the block, and puts the caret on the line after
-/// it: the existing next line if that's blank (or the end of the file), else
-/// a new one. Without the blank line, text typed next would lazily continue
-/// the item or quote.
-fn leave_to_blank_line(doc: &Document, line: Range<usize>) -> EditPlan {
-    let line_no = doc.byte_to_line(line.start);
-    let next_is_blank =
-        line.end < doc.len() && doc.slice(doc.line_range(line_no + 1)).trim().is_empty();
+/// Empties `replace` (an empty item or quote line being left, plus any
+/// selection extending past it) so it becomes the blank line that ends the
+/// block, and puts the caret on the line after it: the existing next line if
+/// that's blank (or the end of the file), else a new one. Without the blank
+/// line, text typed next would lazily continue the item or quote.
+fn leave_to_blank_line(doc: &Document, replace: Range<usize>) -> EditPlan {
+    let next_is_blank = is_at(doc, replace.end, "\n") && {
+        let end_line = doc.byte_to_line(replace.end);
+        end_line + 1 < doc.line_count() && doc.slice(doc.line_range(end_line + 1)).trim().is_empty()
+    };
     let replacement = if next_is_blank { "" } else { "\n" };
-    let caret = line.start + 1;
+    let caret = replace.start + 1;
     caret_plan(
-        vec![Edit::replace(line, replacement)],
+        vec![Edit::replace(replace, replacement)],
         caret,
         EditKind::Other,
     )
@@ -361,12 +364,7 @@ pub(crate) fn toggle_wrap(
     let m = marker.len();
     for candidate in std::iter::once(marker).chain(alternates.iter().copied()) {
         let n = candidate.len();
-        if r.start >= n
-            && is_at(doc, r.start - n, candidate)
-            && is_at(doc, r.end, candidate)
-            // `*` must not be half of a `**`.
-            && !(r.start > n && is_at(doc, r.start - n - 1, &candidate[..1]))
-        {
+        if is_wrapped_in(doc, &r, candidate) {
             return EditPlan {
                 edits: vec![
                     Edit::delete(r.end..r.end + n),
@@ -436,6 +434,35 @@ pub(crate) fn toggle_task(doc: &Document, sel: Selection) -> EditPlan {
         edits: vec![edit],
         selection,
         kind: EditKind::Other,
+    }
+}
+
+/// Whether `r` is wrapped by `candidate`. For repeated single-character
+/// markers (`*`, `**`, `_`, `__`, `` ` ``, `~`, `~~`), count the paired run
+/// around `r`: a 1-char marker only unwraps an odd paired run (so `*` does
+/// not steal half of `**`, but does unwrap `***`), and a 2-char marker unwraps
+/// any paired run of at least 2 (including `***`).
+fn is_wrapped_in(doc: &Document, r: &Range<usize>, candidate: &str) -> bool {
+    let n = candidate.len();
+    if n == 0 || r.start < n || !is_at(doc, r.start - n, candidate) || !is_at(doc, r.end, candidate)
+    {
+        return false;
+    }
+    let first = candidate.as_bytes()[0];
+    if first.is_ascii() && candidate.bytes().all(|b| b == first) {
+        let ch = &candidate[..1];
+        let mut left = n;
+        while r.start > left && is_at(doc, r.start - left - 1, ch) {
+            left += 1;
+        }
+        let mut right = n;
+        while is_at(doc, r.end + right, ch) {
+            right += 1;
+        }
+        let paired = left.min(right);
+        if n == 1 { paired % 2 == 1 } else { paired >= n }
+    } else {
+        true
     }
 }
 
@@ -762,6 +789,92 @@ mod tests {
         assert_eq!(
             apply(&text, sel, |d, s| set_heading(d, s, 1)),
             "> - # It|em"
+        );
+    }
+
+    #[test]
+    fn smart_enter_on_empty_item_or_quote_deletes_multiline_selection() {
+        let (text, sel) = at("- [\nfoo]\nbar");
+        assert_eq!(
+            apply(&text, sel, |d, s| smart_enter(
+                d,
+                s,
+                EnterContext::default()
+            )),
+            "\n|\nbar"
+        );
+        let (text, sel) = at("> - [\n> foo]\n> bar");
+        assert_eq!(
+            apply(&text, sel, |d, s| smart_enter(
+                d,
+                s,
+                EnterContext::default()
+            )),
+            ">\n> |\n> bar"
+        );
+        let (text, sel) = at("> [\nfoo]\nbar");
+        assert_eq!(
+            apply(&text, sel, |d, s| smart_enter(
+                d,
+                s,
+                EnterContext::default()
+            )),
+            "\n|\nbar"
+        );
+        // Selection ending mid-line removes the selected prefix too, including
+        // right before a multi-byte character.
+        let (text, sel) = at("- [\nhello ]world");
+        assert_eq!(
+            apply(&text, sel, |d, s| smart_enter(
+                d,
+                s,
+                EnterContext::default()
+            )),
+            "\n|world"
+        );
+        let (text, sel) = at("- [\nhello ]écho");
+        assert_eq!(
+            apply(&text, sel, |d, s| smart_enter(
+                d,
+                s,
+                EnterContext::default()
+            )),
+            "\n|écho"
+        );
+    }
+
+    #[test]
+    fn toggle_wrap_unwraps_combined_bold_and_italic() {
+        let (text, sel) = at("***[word]***");
+        assert_eq!(
+            apply(&text, sel, |d, s| toggle_wrap(d, s, "**", &["__"])),
+            "*[word]*"
+        );
+        assert_eq!(
+            apply(&text, sel, |d, s| toggle_wrap(d, s, "*", &["_"])),
+            "**[word]**"
+        );
+
+        let (text, sel) = at("___[word]___");
+        assert_eq!(
+            apply(&text, sel, |d, s| toggle_wrap(d, s, "**", &["__"])),
+            "_[word]_"
+        );
+        assert_eq!(
+            apply(&text, sel, |d, s| toggle_wrap(d, s, "*", &["_"])),
+            "__[word]__"
+        );
+
+        // Nested emphasis at the end of a parent span unwraps only its own marker.
+        let (text, sel) = at("**foo *[bar]***");
+        assert_eq!(
+            apply(&text, sel, |d, s| toggle_wrap(d, s, "*", &["_"])),
+            "**foo [bar]**"
+        );
+        let (text, sel) = at("*foo **[bar]***");
+        assert_eq!(
+            apply(&text, sel, |d, s| toggle_wrap(d, s, "**", &["__"])),
+            "*foo [bar]*"
         );
     }
 }
