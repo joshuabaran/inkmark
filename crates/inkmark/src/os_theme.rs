@@ -195,13 +195,17 @@ pub fn parse_palette(text: &str) -> Result<Palette, String> {
             Some(_) => Err(format!("{key} isn't a \"#rrggbb\" string")),
         }
     };
-    let dark = match table.get("mode").and_then(|m| m.as_str()) {
-        Some("light") => false,
-        Some("dark") | None => {
+    let dark = match table.get("mode") {
+        Some(toml::Value::String(s)) if s == "light" => false,
+        Some(toml::Value::String(s)) if s == "dark" => true,
+        Some(toml::Value::String(other)) => {
+            return Err(format!("mode = {other:?} isn't dark or light"));
+        }
+        Some(_) => return Err("mode isn't a \"dark\" or \"light\" string".to_owned()),
+        None => {
             // No mode: judge by the background.
             color("background")?.is_none_or(|bg| theme::contrast(bg, Color32::BLACK) < 7.0)
         }
-        Some(other) => return Err(format!("mode = {other:?} isn't dark or light")),
     };
     Ok(Palette {
         dark,
@@ -243,6 +247,26 @@ mod tests {
         );
         assert!(parse_palette("mode = \"sepia\"").is_err());
         assert!(parse_palette("not toml").is_err());
+    }
+
+    #[test]
+    fn explicit_dark_mode_is_not_overridden_and_non_string_mode_is_rejected() {
+        let p = parse_palette("mode = \"dark\"\nbackground = \"#fafafa\"\n").unwrap();
+        assert!(p.dark, "explicit mode = \"dark\" must stay dark");
+
+        let p = parse_palette("mode = \"light\"\nbackground = \"#060B1E\"\n").unwrap();
+        assert!(!p.dark, "explicit mode = \"light\" must stay light");
+
+        let p = parse_palette("background = \"#fafafa\"\n").unwrap();
+        assert!(
+            !p.dark,
+            "missing mode still falls back to background luminance"
+        );
+
+        let err = parse_palette("mode = 123\n").unwrap_err();
+        assert!(err.contains("mode"), "{err}");
+        let err = parse_palette("mode = true\n").unwrap_err();
+        assert!(err.contains("mode"), "{err}");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 const MAX_ENTRIES: usize = 10;
+const HEADER_V2: &str = "# inkmark-recent 2";
 
 pub struct Recent {
     /// Where the list is stored; `None` if there's no home to store it in.
@@ -24,13 +25,7 @@ impl Recent {
         let entries = store
             .as_deref()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|s| {
-                s.lines()
-                    .filter(|l| !l.is_empty())
-                    .map(PathBuf::from)
-                    .take(MAX_ENTRIES)
-                    .collect()
-            })
+            .map(|s| parse_entries(&s))
             .unwrap_or_default();
         Self { store, entries }
     }
@@ -59,13 +54,12 @@ impl Recent {
         if let Some(dir) = store.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut text: String = self
-            .entries
-            .iter()
-            .filter_map(|p| p.to_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut text = String::from(HEADER_V2);
         text.push('\n');
+        for path in self.entries.iter().filter_map(|p| p.to_str()) {
+            text.push_str(&escape_path(path));
+            text.push('\n');
+        }
         let _ = std::fs::write(store, text);
     }
 
@@ -88,6 +82,59 @@ impl Recent {
             self.save();
         }
     }
+}
+
+fn parse_entries(text: &str) -> Vec<PathBuf> {
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return Vec::new();
+    };
+    if first == HEADER_V2 {
+        lines
+            .filter(|l| !l.is_empty())
+            .filter_map(unescape_path)
+            .map(PathBuf::from)
+            .take(MAX_ENTRIES)
+            .collect()
+    } else {
+        std::iter::once(first)
+            .chain(lines)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .take(MAX_ENTRIES)
+            .collect()
+    }
+}
+
+fn escape_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_path(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// `path` in one spelling, so a file is listed once. A file that doesn't
@@ -148,6 +195,41 @@ mod tests {
         assert_eq!(
             recent.entries()[0],
             dir.path().join("new.md").canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn paths_with_newlines_carriage_returns_and_backslashes_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("recent");
+        let p_nl = dir.path().join("line1\nline2.md");
+        let p_cr = dir.path().join("cr\rfile.md");
+        let p_bs = dir.path().join("back\\slash\\n.md");
+        std::fs::write(&p_nl, "").unwrap();
+        std::fs::write(&p_cr, "").unwrap();
+        std::fs::write(&p_bs, "").unwrap();
+
+        let mut recent = Recent::from_store(Some(store.clone()));
+        recent.add(&p_nl);
+        recent.add(&p_cr);
+        recent.add(&p_bs);
+
+        let reloaded = Recent::from_store(Some(store));
+        assert_eq!(reloaded.entries(), recent.entries());
+    }
+
+    #[test]
+    fn legacy_unescaped_recent_file_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("recent");
+        std::fs::write(&store, "/notes/a.md\n/notes/b\\c.md\n").unwrap();
+        let loaded = Recent::from_store(Some(store));
+        assert_eq!(
+            loaded.entries(),
+            &[
+                PathBuf::from("/notes/a.md"),
+                PathBuf::from("/notes/b\\c.md")
+            ]
         );
     }
 }

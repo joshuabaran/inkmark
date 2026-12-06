@@ -42,9 +42,9 @@ pub(crate) fn encode(session: &Session) -> String {
     } else {
         session.active.min(session.tabs.len() - 1)
     };
-    let mut out = format!("1\n{active}\n");
+    let mut out = format!("2\n{active}\n");
     for tab in &session.tabs {
-        let path = tab.path.to_string_lossy();
+        let path = escape_path(&tab.path.to_string_lossy());
         let kind = if tab.preview { "preview" } else { "pinned" };
         let millis = frac_millis(tab.scroll_frac);
         out.push_str(&format!(
@@ -59,13 +59,15 @@ pub(crate) fn encode(session: &Session) -> String {
 /// session: the window had nothing open.
 pub(crate) fn parse(text: &str) -> Option<Session> {
     let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-    if lines.next()?.trim() != "1" {
-        return None;
-    }
+    let escaped = match lines.next()?.trim() {
+        "1" => false,
+        "2" => true,
+        _ => return None,
+    };
     let active: usize = lines.next()?.trim().parse().ok()?;
     let mut tabs = Vec::new();
     for line in lines {
-        tabs.push(parse_tab(line)?);
+        tabs.push(parse_tab(line, escaped)?);
     }
     if !tabs.is_empty() && active >= tabs.len() {
         return None;
@@ -73,28 +75,64 @@ pub(crate) fn parse(text: &str) -> Option<Session> {
     Some(Session { active, tabs })
 }
 
-fn parse_tab(line: &str) -> Option<StoredTab> {
+fn parse_tab(line: &str, escaped: bool) -> Option<StoredTab> {
     let mut rest = line.trim_start();
     let kind = take(&mut rest)?;
     let caret: usize = take(&mut rest)?.parse().ok()?;
     let scroll_line: usize = take(&mut rest)?.parse().ok()?;
     let millis: u32 = take(&mut rest)?.parse().ok()?;
-    let path = rest.trim_start();
-    if path.is_empty() {
+    let raw_path = rest.trim_start();
+    if raw_path.is_empty() {
         return None;
     }
+    let path = if escaped {
+        PathBuf::from(unescape_path(raw_path)?)
+    } else {
+        PathBuf::from(raw_path)
+    };
     let preview = match kind {
         "preview" => true,
         "pinned" => false,
         _ => return None,
     };
     Some(StoredTab {
-        path: PathBuf::from(path),
+        path,
         preview,
         caret,
         scroll_line,
         scroll_frac: (millis.min(1000) as f32) / 1000.0,
     })
+}
+
+fn escape_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_path(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 fn take<'a>(rest: &mut &'a str) -> Option<&'a str> {
@@ -172,7 +210,8 @@ mod tests {
     fn an_empty_session_round_trips_and_garbage_is_ignored() {
         let empty = parse("1\n0\n").unwrap();
         assert!(empty.tabs.is_empty());
-        assert_eq!(encode(&empty), "1\n0\n");
+        assert_eq!(encode(&empty), "2\n0\n");
+        assert!(parse("2\n0\n").unwrap().tabs.is_empty());
 
         assert!(parse("").is_none());
         assert!(parse("nope\n").is_none());
@@ -180,6 +219,38 @@ mod tests {
         assert!(parse("1\n0\npinned 1 2\n").is_none());
         assert!(parse("1\n1\npinned 0 0 0 /a.md\n").is_none());
         assert!(parse("1\nx\npinned 0 0 0 /a.md\n").is_none());
-        assert!(parse("2\n0\n").is_none());
+        assert!(parse("3\n0\n").is_none());
+    }
+
+    #[test]
+    fn paths_with_newlines_carriage_returns_and_backslashes_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("tabs");
+        let session = Session {
+            active: 1,
+            tabs: vec![
+                tab("/notes/line1\nline2.md", false, 5, 1, 0.25),
+                tab("/notes/cr\rfile.md", true, 0, 0, 0.0),
+                tab("/notes/back\\slash\\n.md", false, 2, 0, 0.5),
+            ],
+        };
+        save(&store, &session).unwrap();
+        let loaded = load(&store).unwrap();
+        assert_eq!(loaded.active, 1);
+        assert_eq!(loaded.tabs.len(), 3);
+        assert_eq!(loaded.tabs[0].path, PathBuf::from("/notes/line1\nline2.md"));
+        assert_eq!(loaded.tabs[1].path, PathBuf::from("/notes/cr\rfile.md"));
+        assert_eq!(
+            loaded.tabs[2].path,
+            PathBuf::from("/notes/back\\slash\\n.md")
+        );
+    }
+
+    #[test]
+    fn legacy_v1_session_files_still_parse_including_literal_backslashes() {
+        let parsed = parse("1\n0\npinned 4 1 500 /notes/a\\b.md\n").unwrap();
+        assert_eq!(parsed.active, 0);
+        assert_eq!(parsed.tabs.len(), 1);
+        assert_eq!(parsed.tabs[0].path, PathBuf::from("/notes/a\\b.md"));
     }
 }

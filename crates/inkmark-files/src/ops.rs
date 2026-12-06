@@ -48,6 +48,7 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, OpError> {
     let dir = path.parent().ok_or(OpError::Invalid)?;
     let to = dir.join(name);
     if to == path {
+        std::fs::symlink_metadata(path).map_err(io_error)?;
         return Ok(to);
     }
     rename_no_replace(path, &to)?;
@@ -67,10 +68,17 @@ pub fn move_into(path: &Path, dir: &Path) -> Result<PathBuf, OpError> {
                 .ok()
                 .is_some_and(|a| Some(a) == b.canonicalize().ok())
     };
-    if path.parent().is_some_and(|parent| same(parent, dir)) {
+    let parent = path.parent().map(|parent| {
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
+    });
+    if parent.is_some_and(|parent| same(parent, dir)) {
         return Ok(path.to_path_buf());
     }
-    if path.is_dir() {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
         let from = path.canonicalize().map_err(io_error)?;
         let into = dir.canonicalize().map_err(io_error)?;
         if into.starts_with(&from) {
@@ -111,6 +119,11 @@ fn is_into_itself(from: &Path, to: &Path) -> bool {
     };
     let Some(parent) = to.parent() else {
         return false;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
     };
     parent
         .canonicalize()

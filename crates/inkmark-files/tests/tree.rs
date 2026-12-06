@@ -501,6 +501,160 @@ fn a_finished_listing_says_when_a_path_is_missing() {
     assert!(!tree.settled_without(&nested));
 }
 
+#[test]
+fn reveal_clears_after_reaching_target_and_does_not_reexpand_collapsed_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let deep = dir.path().join("a/b");
+    fs::create_dir_all(&deep).unwrap();
+    let target = deep.join("c.md");
+    touch(&target);
+
+    let mut tree = Tree::new(dir.path());
+    tree.reveal(&target);
+    tree.load_pending();
+
+    assert!(names(&mut tree).iter().any(|name| name == "    c.md"));
+    assert_eq!(tree.reveal_target(), None);
+
+    let a_index = row(&mut tree, "a").index;
+    tree.collapse(a_index);
+    assert!(!row(&mut tree, "a").expanded);
+
+    // Subsequent invalidations or expansions must not undo the manual collapse.
+    let root = tree.dirs_at(dir.path())[0];
+    tree.invalidate(root);
+    tree.load_pending();
+    assert!(
+        !row(&mut tree, "a").expanded,
+        "stale reveal re-expanded a manually collapsed ancestor"
+    );
+
+    // Aborted reveals (outside root, or missing under a loaded folder) also clear.
+    tree.reveal(Path::new("/tmp/inkmark-outside-root/x.md"));
+    assert_eq!(tree.reveal_target(), None);
+
+    tree.reveal(&dir.path().join("missing.md"));
+    assert_eq!(tree.reveal_target(), None);
+}
+
+#[test]
+fn reveal_handles_non_utf8_path_components() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let non_utf8 = dir.path().join(OsStr::from_bytes(b"dir\xff"));
+    fs::create_dir(&non_utf8).unwrap();
+    let note = non_utf8.join("note.md");
+    touch(&note);
+
+    let mut tree = Tree::new(dir.path());
+    tree.reveal(&note);
+    tree.load_pending();
+
+    assert!(
+        tree.rows().iter().any(|r| r.path == note),
+        "reveal did not expand non-UTF-8 ancestor directory"
+    );
+    assert_eq!(tree.reveal_target(), None);
+}
+
+#[test]
+fn reuse_resets_looped_when_cyclic_symlink_is_replaced_by_normal_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let self_loop = dir.path().join("loop");
+    symlink("loop", &self_loop).unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let up = sub.join("up");
+    symlink("..", &up).unwrap();
+
+    let mut tree = Tree::new(dir.path());
+    tree.load_pending();
+    assert!(matches!(
+        row(&mut tree, "loop").kind,
+        Kind::Dir { looped: true, .. }
+    ));
+
+    let sub_index = row(&mut tree, "sub").index;
+    tree.expand(sub_index);
+    let up_index = row(&mut tree, "up").index;
+    tree.expand(up_index);
+    assert!(matches!(
+        row(&mut tree, "up").kind,
+        Kind::Dir { looped: true, .. }
+    ));
+
+    // Replace both cyclic symlinks with real directories.
+    fs::remove_file(&self_loop).unwrap();
+    fs::create_dir(&self_loop).unwrap();
+    touch(&self_loop.join("fresh.md"));
+
+    fs::remove_file(&up).unwrap();
+    fs::create_dir(&up).unwrap();
+    touch(&up.join("inside.md"));
+
+    let root = tree.dirs_at(dir.path())[0];
+    tree.invalidate(root);
+    tree.invalidate(sub_index);
+    tree.load_pending();
+
+    let loop_row = row(&mut tree, "loop");
+    assert!(
+        matches!(loop_row.kind, Kind::Dir { looped: false, .. }),
+        "replaced self-loop stayed marked looped: {:?}",
+        loop_row.kind
+    );
+    tree.expand(loop_row.index);
+    assert!(names(&mut tree).iter().any(|name| name == "  fresh.md"));
+
+    let up_row = row(&mut tree, "up");
+    assert!(
+        matches!(up_row.kind, Kind::Dir { looped: false, .. }),
+        "replaced ancestor-loop stayed marked looped: {:?}",
+        up_row.kind
+    );
+    assert!(names(&mut tree).iter().any(|name| name == "    inside.md"));
+}
+
+#[test]
+fn reuse_clears_cached_canon_when_symlink_target_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    fs::create_dir_all(a.join("sub")).unwrap();
+    fs::create_dir(&b).unwrap();
+    touch(&a.join("note.md"));
+    symlink("../a", b.join("sub")).unwrap();
+    let link = dir.path().join("link");
+    symlink("a", &link).unwrap();
+
+    let mut tree = Tree::new(dir.path());
+    tree.load_pending();
+    let link_index = row(&mut tree, "link").index;
+    tree.expand(link_index);
+    let sub_index = row(&mut tree, "sub").index;
+
+    // Retarget `link` from `a` to `b` and reload only the parent (`root`),
+    // as the watcher does when a symlink entry in `root` is replaced.
+    // Now `link/sub` resolves through `b/sub` to `a`, which is not an ancestor.
+    fs::remove_file(&link).unwrap();
+    symlink("b", &link).unwrap();
+
+    let root = tree.dirs_at(dir.path())[0];
+    tree.invalidate(root);
+    tree.load_pending();
+
+    tree.expand(sub_index);
+    let sub_row = row(&mut tree, "sub");
+    assert!(
+        matches!(sub_row.kind, Kind::Dir { looped: false, .. }),
+        "stale cached canon caused false loop detection: {:?}",
+        sub_row.kind
+    );
+    assert!(names(&mut tree).iter().any(|name| name == "    note.md"));
+}
+
 struct ModeGuard(PathBuf);
 
 impl Drop for ModeGuard {

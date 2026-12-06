@@ -70,6 +70,9 @@ fn apply_font(settings: &mut Settings, font: &toml::Value) -> Result<(), String>
             Some(toml::Value::Float(f)) => *f as f32,
             Some(_) => return Err(format!("font.{key} must be a number")),
         };
+        if !value.is_finite() {
+            return Err(format!("font.{key} must be a finite number"));
+        }
         Ok(Some(value.clamp(*SIZES.start(), *SIZES.end())))
     };
     settings.code_font = name("code")?;
@@ -220,6 +223,16 @@ mod tests {
         assert!(parse("[font").is_err());
         // Other tables are for later.
         assert_eq!(parse("[editor]\ntab = 4\n").unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn non_finite_font_sizes_are_rejected() {
+        for bad in ["nan", "+nan", "-nan", "inf", "+inf", "-inf"] {
+            let err = parse(&format!("[font]\ncode_size = {bad}\n")).unwrap_err();
+            assert!(err.contains("font.code_size"), "{bad}: {err}");
+            let err = parse(&format!("[font]\ntext_size = {bad}\n")).unwrap_err();
+            assert!(err.contains("font.text_size"), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -24,7 +24,9 @@ impl Sidebar {
             if let Some(flag) = lines.next() {
                 visible = flag != "0";
             }
-            if let Some(parsed) = lines.next().and_then(|line| line.parse::<f32>().ok()) {
+            if let Some(parsed) = lines.next().and_then(|line| line.parse::<f32>().ok())
+                && parsed.is_finite()
+            {
                 width = parsed.clamp(MIN_WIDTH, MAX_WIDTH);
             }
         }
@@ -42,5 +44,22 @@ impl Sidebar {
         }
         let flag = if self.visible { "1" } else { "0" };
         let _ = std::fs::write(store, format!("{flag}\n{}\n", self.width));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_width_falls_back_to_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sidebar");
+        for bad in ["NaN", "inf", "-inf"] {
+            std::fs::write(&path, format!("1\n{bad}\n")).unwrap();
+            let sidebar = Sidebar::load(Some(path.clone()));
+            assert!(sidebar.width.is_finite(), "{bad}: {}", sidebar.width);
+            assert_eq!(sidebar.width, DEFAULT_WIDTH, "{bad}");
+        }
     }
 }

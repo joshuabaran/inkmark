@@ -3373,7 +3373,7 @@ impl App {
     fn move_entry(&mut self, path: PathBuf, dir: PathBuf) {
         let followed = self.tabs_under(&path);
         match move_into(&path, &dir) {
-            Ok(new) if new == path => {}
+            Ok(new) if same_file(&new, &path) => {}
             Ok(new) => self.moved(&path, &new, &followed),
             Err(e) => {
                 self.error = Some(format!("Couldn't move {}: {e}", display_name(&path)));
@@ -3381,20 +3381,19 @@ impl App {
         }
     }
 
-    /// Every tab whose file is `path` or inside it, and whether that tab
-    /// matched the disk just now. Asked before a rename or move changes
-    /// ctime. The bool is false when the disk copy already differs.
-    fn tabs_under(&self, path: &Path) -> Vec<(usize, bool)> {
+    /// Every tab whose file is `path` or inside it, whether that tab matched
+    /// the disk just now, and its relative suffix beneath `path`. Asked before
+    /// a rename or move changes ctime or leaves symlinks dangling. The bool is
+    /// false when the disk copy already differs.
+    fn tabs_under(&self, path: &Path) -> Vec<(usize, bool, PathBuf)> {
         self.tabs
             .iter()
             .enumerate()
             .filter_map(|(index, tab)| {
                 let open = tab.doc.path()?;
-                if !open.starts_with(path) {
-                    return None;
-                }
+                let rest = strip_normalized_prefix(open, path)?;
                 let unchanged = matches!(tab.doc.disk_status(), Ok(DiskStatus::Unchanged));
-                Some((index, unchanged))
+                Some((index, unchanged, rest))
             })
             .collect()
     }
@@ -3402,22 +3401,26 @@ impl App {
     /// `old` became `new`: every tab on that path, the recent list, and
     /// the sidebar follow. `followed` is the snapshot from before the
     /// rename or move.
-    fn moved(&mut self, old: &Path, new: &Path, followed: &[(usize, bool)]) {
-        let relocate = |path: &Path| -> Option<PathBuf> {
-            let rest = path.strip_prefix(old).ok()?;
-            Some(if rest.as_os_str().is_empty() {
+    fn moved(&mut self, old: &Path, new: &Path, followed: &[(usize, bool, PathBuf)]) {
+        let old_norm = normalized_path(old);
+        let join_rest = |rest: &Path| -> PathBuf {
+            if rest.as_os_str().is_empty() {
                 new.to_path_buf()
             } else {
                 new.join(rest)
-            })
+            }
+        };
+        let relocate = |path: &Path| -> Option<PathBuf> {
+            let norm = normalized_path(path);
+            let rest = norm.strip_prefix(&old_norm).ok()?;
+            Some(join_rest(rest))
         };
         let mut session_moved = false;
-        for &(index, was_unchanged) in followed {
-            let Some(open) = self.tabs[index].doc.path().map(Path::to_path_buf) else {
-                continue;
-            };
-            if let Some(path) = relocate(&open) {
-                self.tabs[index].doc.moved_to(path, was_unchanged);
+        for (index, was_unchanged, rest) in followed {
+            if self.tabs[*index].doc.path().is_some() {
+                self.tabs[*index]
+                    .doc
+                    .moved_to(join_rest(rest), *was_unchanged);
                 session_moved = true;
             }
         }
@@ -3471,10 +3474,18 @@ impl App {
             )
         });
         let (mut confirm, mut cancel) = (confirm_key, cancel_key);
-        let open_inside = self
+        let affected_tabs: Vec<usize> = self
             .tabs
             .iter()
-            .any(|tab| tab.doc.path().is_some_and(|open| open.starts_with(&path)));
+            .enumerate()
+            .filter_map(|(index, tab)| {
+                tab.doc
+                    .path()
+                    .is_some_and(|open| path_under(open, &path))
+                    .then_some(index)
+            })
+            .collect();
+        let open_inside = !affected_tabs.is_empty();
         egui::Modal::new(egui::Id::unique("trash")).show(ctx, |ui| {
             ui.set_min_width(420.0);
             ui.heading(format!("Move “{}” to the trash?", display_name(&path)));
@@ -3501,13 +3512,9 @@ impl App {
                     if let Some(dir) = path.parent() {
                         self.browser.refresh_dir(dir);
                     }
-                    if open_inside {
-                        for tab in &mut self.tabs {
-                            if tab.doc.path().is_some_and(|open| open.starts_with(&path)) {
-                                tab.banner = Some(Banner::DiskMissing);
-                                tab.disk = Some(Banner::DiskMissing);
-                            }
-                        }
+                    for index in affected_tabs {
+                        self.tabs[index].banner = Some(Banner::DiskMissing);
+                        self.tabs[index].disk = Some(Banner::DiskMissing);
                     }
                 }
                 Err(e) => {
@@ -3797,7 +3804,13 @@ impl App {
             SearchOpen::File(path) => (path, None),
             SearchOpen::Match { path, range, text } => (path, Some(Jump::Select { range, text })),
         };
-        if !self.tabs.is_empty() && self.tab().doc.path() == Some(path.as_path()) {
+        if !self.tabs.is_empty()
+            && self
+                .tab()
+                .doc
+                .path()
+                .is_some_and(|open| same_file(open, &path))
+        {
             if pin {
                 self.tab_mut().preview = false;
             }
@@ -3912,7 +3925,9 @@ impl App {
                 }
             }
             links::Target::File { path, anchor }
-                if Some(path.as_path()) == open_path.as_deref() =>
+                if open_path
+                    .as_deref()
+                    .is_some_and(|open| same_file(open, &path)) =>
             {
                 self.pin_if(pin);
                 if anchor.is_none_or(|a| self.jump_to_anchor(&a)) {
@@ -3972,14 +3987,15 @@ impl App {
             return;
         };
         let open = self.tab().doc.path().map(Path::to_path_buf);
+        let same_as_open = |path: &Path| open.as_deref().is_some_and(|open| same_file(open, path));
         match &place.path {
             // Gone since (deleted, or moved by another program): say so,
             // and keep the place, rather than open an empty file there.
-            Some(path) if Some(path.as_path()) != open.as_deref() && !path.exists() => {
+            Some(path) if !same_as_open(path) && !path.exists() => {
                 self.show_hint(format!("{} no longer exists", display_name(path)));
                 self.unwind(travel);
             }
-            Some(path) if Some(path.as_path()) != open.as_deref() => {
+            Some(path) if !same_as_open(path) => {
                 let path = path.clone();
                 let offset = place.offset;
                 self.request_open(path.clone());
@@ -4014,10 +4030,13 @@ impl App {
         }
     }
 
-    /// The tab `open_tab` just activated, when its file is exactly `path`.
+    /// The tab `open_tab` just activated, when its file is `path`.
     fn open_landed(&self, path: &Path) -> Option<u64> {
         let tab = self.tabs.get(self.active)?;
-        (tab.doc.path() == Some(path)).then_some(tab.id)
+        tab.doc
+            .path()
+            .is_some_and(|open| same_file(open, path))
+            .then_some(tab.id)
     }
 
     /// Records a jump and a history change against the tab that opened
@@ -4062,7 +4081,11 @@ impl App {
             }
             return;
         };
-        if self.tabs[index].doc.path() != Some(pending.path.as_path()) {
+        if !self.tabs[index]
+            .doc
+            .path()
+            .is_some_and(|open| same_file(open, &pending.path))
+        {
             if self.confirm.is_none() {
                 self.pending_history = None;
                 self.unwind(pending.travel);
@@ -4121,7 +4144,11 @@ impl App {
             }
             return;
         };
-        if self.tabs[index].doc.path() != Some(pending.path.as_path()) {
+        if !self.tabs[index]
+            .doc
+            .path()
+            .is_some_and(|open| same_file(open, &pending.path))
+        {
             if self.confirm.is_none() {
                 self.pending_jump = None;
             }
@@ -4552,9 +4579,27 @@ fn same_file(a: &Path, b: &Path) -> bool {
     normalized_path(a) == normalized_path(b)
 }
 
-/// `path` with `.` and `..` collapsed, then the longest existing prefix
-/// canonicalized. The missing tail is appended unchanged.
+/// The portion of `path` beneath `base` after normalizing both paths, or
+/// `None` when `path` is neither `base` nor inside it.
+fn strip_normalized_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
+    let norm_path = normalized_path(path);
+    let norm_base = normalized_path(base);
+    norm_path
+        .strip_prefix(&norm_base)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+fn path_under(path: &Path, base: &Path) -> bool {
+    strip_normalized_prefix(path, base).is_some()
+}
+
+/// `path` canonicalized when it exists, or with `.` and `..` collapsed and
+/// the longest existing prefix canonicalized plus the missing tail unchanged.
 fn normalized_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let collapsed = collapse_dots(&absolute);
     let mut missing = Vec::new();
@@ -10830,5 +10875,198 @@ mod tests {
         assert!(app.after_save.is_none());
         assert!(app.hint.is_some());
         assert!(kinds.try_recv().is_err());
+    }
+
+    #[test]
+    fn following_relative_link_with_anchor_to_already_open_tab_jumps_and_records_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let other = dir.path().join("other.md");
+        let index = sub.join("index.md");
+        fs::write(&other, "# Top\n\nintro\n\n## Setup\n\nsteps\n").unwrap();
+        fs::write(&index, "Start.\n\nSee [setup](../other.md#setup).\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = app(dir.path(), Some(other.clone()));
+        let mut time = 0.0;
+        settle(&ctx, &mut app, &mut time);
+        app.open_tab(index.clone(), true);
+        settle(&ctx, &mut app, &mut time);
+
+        let clicked_from = offset_of(&app, "Start") + 2;
+        app.jump_to(clicked_from);
+        drive(&ctx, &mut app, &mut time, vec![]);
+
+        app.follow(offset_of(&app, "setup"));
+        settle(&ctx, &mut app, &mut time);
+
+        assert_eq!(app.tabs.len(), 2, "must reuse the already-open tab");
+        assert!(same_file(app.tab().doc.path().unwrap(), &other));
+        assert_eq!(
+            app.selection().head,
+            offset_of(&app, "Setup"),
+            "anchor jump must not be dropped for a non-canonical path"
+        );
+        assert_eq!(app.back.len(), 1, "history must be committed");
+        assert!(same_file(app.back[0].path.as_deref().unwrap(), &index));
+
+        app.go_back();
+        settle(&ctx, &mut app, &mut time);
+        assert!(same_file(app.tab().doc.path().unwrap(), &index));
+        assert_eq!(app.selection().head, clicked_from);
+        assert!(app.back.is_empty());
+        assert_eq!(app.forward.len(), 1);
+    }
+
+    #[test]
+    fn travel_and_search_hit_match_non_canonical_open_tab_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("b.md");
+        fs::write(&a, "alpha target omega\n").unwrap();
+        fs::write(&b, "beta\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = app(dir.path(), Some(a.clone()));
+        let mut time = 0.0;
+        settle(&ctx, &mut app, &mut time);
+        app.open_tab(b.clone(), true);
+        settle(&ctx, &mut app, &mut time);
+
+        // Travel back using a non-canonical path spelling of the already-open a.md tab.
+        let non_canon_a = sub.join("../a.md");
+        app.back.push(Place {
+            path: Some(non_canon_a.clone()),
+            offset: 6,
+        });
+        app.go_back();
+        settle(&ctx, &mut app, &mut time);
+
+        assert!(same_file(app.tab().doc.path().unwrap(), &a));
+        assert_eq!(app.selection().head, 6);
+        assert!(
+            app.back.is_empty(),
+            "travel must not unwind back stack when open landed on the same file"
+        );
+        assert_eq!(app.forward.len(), 1);
+        assert!(same_file(app.forward[0].path.as_deref().unwrap(), &b));
+
+        // Travel within the active tab via a non-canonical path spelling.
+        app.back.push(Place {
+            path: Some(non_canon_a.clone()),
+            offset: 13,
+        });
+        app.go_back();
+        assert_eq!(app.selection().head, 13);
+        assert!(app.back.is_empty());
+        assert_eq!(app.forward.len(), 2);
+
+        // Search hit targeting the active tab via a non-canonical path selects and records history.
+        let shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        drive(
+            &ctx,
+            &mut app,
+            &mut time,
+            vec![shortcut(egui::Key::F, shift)],
+        );
+        drive(
+            &ctx,
+            &mut app,
+            &mut time,
+            vec![egui::Event::Text("target".into())],
+        );
+        let before_back = app.back.len();
+        app.open_search_hit(SearchChoice {
+            open: SearchOpen::Match {
+                path: non_canon_a,
+                range: 6..12,
+                text: "target".into(),
+            },
+            pin: true,
+        });
+        assert_eq!(
+            app.selection(),
+            Selection {
+                anchor: 6,
+                head: 12,
+            }
+        );
+        assert_eq!(app.back.len(), before_back + 1);
+    }
+
+    #[test]
+    fn rename_move_and_trash_follow_tabs_opened_via_relative_or_symlink_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let sub = real.join("sub");
+        let archive = dir.path().join("archive");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&archive).unwrap();
+
+        let file_a = real.join("a.md");
+        let file_b = real.join("b.md");
+        fs::write(&file_a, "alpha\n").unwrap();
+        fs::write(&file_b, "beta\n").unwrap();
+
+        let rel_a = sub.join("../a.md");
+        #[cfg(unix)]
+        let (tab_b_path, link_dir) = {
+            let link_dir = dir.path().join("link_dir");
+            let link_b = dir.path().join("link_b.md");
+            std::os::unix::fs::symlink(&real, &link_dir).unwrap();
+            std::os::unix::fs::symlink(&file_b, &link_b).unwrap();
+            (link_b, Some(link_dir))
+        };
+        #[cfg(not(unix))]
+        let (tab_b_path, link_dir): (PathBuf, Option<PathBuf>) = (sub.join("../b.md"), None);
+
+        let ctx = egui::Context::default();
+        let mut app = app(dir.path(), Some(rel_a));
+        app.open_tab(tab_b_path, true);
+        app.trash = Box::new(FolderTrash(bin.path().to_path_buf()));
+
+        // Rename real/a.md from the sidebar: tab 0 opened via real/sub/../a.md must follow.
+        app.begin_rename(file_a.clone());
+        app.rename.as_mut().unwrap().name = "renamed.md".into();
+        let mut time = 0.0;
+        drive(
+            &ctx,
+            &mut app,
+            &mut time,
+            vec![shortcut(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        let renamed_a = real.join("renamed.md");
+        assert!(renamed_a.exists());
+        assert_eq!(app.tabs[0].doc.path(), Some(renamed_a.as_path()));
+
+        // Trash real/b.md from the sidebar: tab 1 opened via symlink/relative path must be marked missing.
+        app.trash_confirm = Some(file_b.clone());
+        drive(
+            &ctx,
+            &mut app,
+            &mut time,
+            vec![shortcut(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(!file_b.exists());
+        assert!(
+            matches!(app.tabs[1].banner, Some(Banner::DiskMissing)),
+            "trashing the target must mark a tab opened via symlink/relative path missing"
+        );
+        assert!(matches!(app.tabs[1].disk, Some(Banner::DiskMissing)));
+
+        // Move folder `real` into `archive` while a tab is open via symlinked directory.
+        let folder_tab_path = link_dir
+            .as_ref()
+            .map(|d| d.join("renamed.md"))
+            .unwrap_or_else(|| sub.join("../renamed.md"));
+        app.tabs[0].doc.set_path(&folder_tab_path);
+        app.move_entry(real.clone(), archive.clone());
+        let moved_a = archive.join("real/renamed.md");
+        assert!(moved_a.exists());
+        assert_eq!(app.tabs[0].doc.path(), Some(moved_a.as_path()));
     }
 }
