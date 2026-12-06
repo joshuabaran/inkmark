@@ -3,20 +3,23 @@
 #
 # They open a small floating window. On Hyprland its app id is inkmark-e2e:
 # it floats, starts unfocused, and focus is given back to whatever was
-# active. idle, shutdown, and big do not send keys. soak does real work
-# about once a minute: temp files, a private theme folder, and a paste.
+# active. idle, shutdown, and big do not send keys. clipboard sends Ctrl+V,
+# Ctrl+A, and Ctrl+C and briefly takes focus. soak does real work about once
+# a minute: temp files, a private theme folder, and a paste.
 #
 #   scripts/e2e.sh idle [seconds]       stay open this long (default 300)
 #   scripts/e2e.sh shutdown [seconds]   close itself after this long (default 20)
 #   scripts/e2e.sh clipboard [seconds]  copy, paste, and close normally (default 4)
-#   scripts/e2e.sh big [seconds]        idle on the 5 MB Tolstoy file (default 180)
+#   scripts/e2e.sh big [seconds]        idle on the 5 MB file (default 180)
 #   scripts/e2e.sh soak [seconds]       work every E2E_ACT_EVERY seconds (default 1800, every 90)
 #
 # Soak never touches the desktop theme. The process gets its own
 # XDG_STATE_HOME, and the theme folder under that tree is replaced the way
-# `omarchy theme set` replaces `current/theme`. A paste focuses inkmark-e2e
-# for a moment and then returns focus. Text already on the clipboard is
-# copied back afterwards. Temp files stay inside the script's temp dir.
+# `omarchy theme set` replaces `current/theme`. A paste or copy (in soak or
+# clipboard) focuses inkmark-e2e for a moment and then returns focus. Text
+# already on the clipboard is saved to a temp file and copied back afterwards
+# (in clipboard mode, after inkmark exits so inkmark owns the selection during
+# shutdown). Temp files stay inside the script's temp dir.
 #
 # A failure leaves target/e2e-$mode.log (and the full Wayland debug log when
 # it is small enough to keep). All modes end with a normal close
@@ -65,7 +68,8 @@ theme_i=0
 palettes=()
 clipboard_dirty=0
 clipboard_had_text=0
-clipboard_saved=""
+clipboard_file=$tmp/clipboard.saved
+paste_used_clipboard=0
 
 hypr_rule_on() {
   command -v hyprctl >/dev/null 2>&1 || return 0
@@ -141,41 +145,76 @@ print(addr)
 ' || true
 }
 
-# Put back whatever text was on the clipboard before a paste. A picture or
-# other non-text offer is never overwritten, so there is nothing to restore.
+# Save any plain-text clipboard content to a temp file so trailing newlines
+# and raw bytes survive round-trip. Returns 0 on success, 1 if clipboard tools
+# are missing, 2 if the clipboard is larger than 1 MB, 3 if it holds non-text.
+save_clipboard() {
+  command -v wl-paste >/dev/null 2>&1 || return 1
+  command -v wl-copy >/dev/null 2>&1 || return 1
+  if [ "$clipboard_dirty" = 1 ]; then
+    return 0
+  fi
+  local types bytes
+  types=$(wl-paste -l 2>/dev/null || true)
+  clipboard_had_text=0
+  rm -f "$clipboard_file"
+  if printf '%s\n' "$types" | grep -qx 'text/plain'; then
+    wl-paste --no-newline --type text/plain > "$clipboard_file" 2>/dev/null || true
+    bytes=$(wc -c < "$clipboard_file")
+    if [ "$bytes" -gt 1000000 ]; then
+      rm -f "$clipboard_file"
+      return 2
+    fi
+    clipboard_had_text=1
+  elif [ -n "$types" ]; then
+    return 3
+  fi
+  return 0
+}
+
+# Put back whatever text was on the clipboard before a paste or copy. A
+# picture or other non-text offer is never overwritten, so there is nothing
+# to restore.
 restore_clipboard() {
   [ "$clipboard_dirty" = 1 ] || return 0
-  if [ "$clipboard_had_text" = 1 ]; then
-    printf '%s' "$clipboard_saved" | wl-copy --type text/plain
+  if [ "$clipboard_had_text" = 1 ] && [ -f "$clipboard_file" ]; then
+    wl-copy --type text/plain < "$clipboard_file"
   else
     wl-copy --clear
   fi
   clipboard_dirty=0
 }
 
+send_chord() {
+  local addr=$1 mods=$2 key=$3 hold=${4:-0.03}
+  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"${mods}\", key = \"${key}\", state = \"down\", window = \"address:${addr}\" }))"
+  sleep "$hold"
+  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"${mods}\", key = \"${key}\", state = \"up\", window = \"address:${addr}\" }))"
+}
+
 paste_or_type() {
   local text=$1
-  local addr back types
+  local restore_now=${2:-1}
+  local addr back rc
+  paste_used_clipboard=0
   command -v hyprctl >/dev/null 2>&1 || return 0
   command -v wl-copy >/dev/null 2>&1 || return 0
   addr=$(window_addr)
   [ -n "$addr" ] || { echo "paste skipped: no inkmark-e2e window"; return 0; }
   back=$(active_addr)
-  types=$(wl-paste -l 2>/dev/null || true)
-  clipboard_had_text=0
-  clipboard_saved=""
-  if printf '%s\n' "$types" | grep -qx 'text/plain'; then
-    clipboard_saved=$(wl-paste --no-newline --type text/plain 2>/dev/null || true)
-    clipboard_had_text=1
-    # A huge clipboard stays put. Typing still exercises the editor.
-    if [ "${#clipboard_saved}" -gt 1000000 ]; then
-      echo "clipboard left alone (large); typing instead"
-      type_chars "$text" "$addr" "$back"
-      return 0
-    fi
-  elif [ -n "$types" ]; then
+  set +e
+  save_clipboard
+  rc=$?
+  set -e
+  if [ "$rc" -eq 2 ]; then
+    echo "clipboard left alone (large); typing instead"
+    type_chars "$text" "$addr" "$back"
+    return 0
+  elif [ "$rc" -eq 3 ]; then
     echo "clipboard left alone (not text); typing instead"
     type_chars "$text" "$addr" "$back"
+    return 0
+  elif [ "$rc" -ne 0 ]; then
     return 0
   fi
   printf '%s' "$text" | wl-copy --type text/plain || {
@@ -183,57 +222,72 @@ paste_or_type() {
     return 0
   }
   clipboard_dirty=1
+  paste_used_clipboard=1
   # The seat only offers the clipboard to the focused window.
   repl "hl.dispatch(hl.dsp.focus({ window = \"address:${addr}\" }))"
   sleep 0.05
-  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\", window = \"address:${addr}\" }))"
-  sleep 0.05
-  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"up\", window = \"address:${addr}\" }))"
+  send_chord "$addr" CTRL V 0.05
   # Stay focused while the data transfer finishes, then go back.
   sleep 0.25
   if [ -n "$back" ] && [ "$back" != "$addr" ]; then
     repl "hl.dispatch(hl.dsp.focus({ window = \"address:${back}\" }))"
   fi
-  restore_clipboard
+  if [ "$restore_now" = 1 ]; then
+    restore_clipboard
+  fi
 }
 
+# Select all and copy, then wait until wl-paste returns a clipboard containing
+# $expected (proving both paste and copy landed). Leaves clipboard_dirty=1 so
+# inkmark still owns the selection through shutdown; wait_shutdown and cleanup
+# restore the user's clipboard after the process exits.
 copy_all() {
-  local addr back types
-  command -v hyprctl >/dev/null 2>&1 || return 0
+  local expected=$1
+  local addr back rc attempt got
+  command -v hyprctl >/dev/null 2>&1 || { echo "copy skipped: hyprctl missing"; return 1; }
   addr=$(window_addr)
-  [ -n "$addr" ] || { echo "copy skipped: no inkmark-e2e window"; return 0; }
+  [ -n "$addr" ] || { echo "copy skipped: no inkmark-e2e window"; return 1; }
   back=$(active_addr)
-  if command -v wl-paste >/dev/null 2>&1 && command -v wl-copy >/dev/null 2>&1; then
-    types=$(wl-paste -l 2>/dev/null || true)
-    clipboard_had_text=0
-    clipboard_saved=""
-    if printf '%s\n' "$types" | grep -qx 'text/plain'; then
-      clipboard_saved=$(wl-paste --no-newline --type text/plain 2>/dev/null || true)
-      if [ "${#clipboard_saved}" -gt 1000000 ]; then
-        echo "copy skipped: large clipboard preserved"
-        return 0
-      fi
-      clipboard_had_text=1
-    elif [ -n "$types" ]; then
-      echo "copy skipped: non-text clipboard preserved"
-      return 0
-    fi
-    clipboard_dirty=1
+  set +e
+  save_clipboard
+  rc=$?
+  set -e
+  if [ "$rc" -eq 1 ]; then
+    echo "copy skipped: wl-paste or wl-copy missing"
+    return 1
+  elif [ "$rc" -eq 2 ]; then
+    echo "copy skipped: large clipboard preserved"
+    return 1
+  elif [ "$rc" -eq 3 ]; then
+    echo "copy skipped: non-text clipboard preserved"
+    return 1
   fi
+  clipboard_dirty=1
+  # Clear before Ctrl+C so polling below can only match what inkmark copied.
+  wl-copy --clear || true
   repl "hl.dispatch(hl.dsp.focus({ window = \"address:${addr}\" }))"
   sleep 0.05
-  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"A\", state = \"down\", window = \"address:${addr}\" }))"
-  sleep 0.03
-  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"A\", state = \"up\", window = \"address:${addr}\" }))"
+  send_chord "$addr" CTRL A 0.03
   sleep 0.05
-  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"down\", window = \"address:${addr}\" }))"
-  sleep 0.03
-  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"up\", window = \"address:${addr}\" }))"
-  sleep 0.1
+  send_chord "$addr" CTRL C 0.03
+  got=""
+  for ((attempt = 0; attempt < 20; attempt++)); do
+    sleep 0.1
+    got=$(wl-paste --no-newline --type text/plain 2>/dev/null || true)
+    case "$got" in
+      *"# e2e clipboard"*"$expected"*|*"$expected"*"# e2e clipboard"*)
+        if [ -n "$back" ] && [ "$back" != "$addr" ]; then
+          repl "hl.dispatch(hl.dsp.focus({ window = \"address:${back}\" }))"
+        fi
+        return 0
+        ;;
+    esac
+  done
   if [ -n "$back" ] && [ "$back" != "$addr" ]; then
     repl "hl.dispatch(hl.dsp.focus({ window = \"address:${back}\" }))"
   fi
-  restore_clipboard
+  echo "copy timed out waiting for '$expected' on clipboard"
+  return 1
 }
 
 type_chars() {
@@ -322,7 +376,7 @@ for c in cs:
         break
 ' || true)
   fi
-  echo "action $soak_n create/rename/delete + theme + paste at t=${i}s ($theme_name) title=${title}"
+  echo "action $soak_n create/rename/delete + theme + paste at t=$((SECONDS - start_s))s ($theme_name) title=${title}"
   set -e
   return 0
 }
@@ -354,7 +408,7 @@ fi
 
 quit_after=$seconds
 if [ "$mode" != shutdown ]; then
-  quit_after=$((seconds + 1))
+  quit_after=$((seconds + 2))
 fi
 launch_env=(
   INKMARK_E2E=1
@@ -432,38 +486,10 @@ fail() {
 
 wait_shutdown() {
   local label=$1
-  local limit=30
-  local w
-  for ((w = 0; w < limit; w++)); do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      set +e
-      wait "$pid"
-      code=$?
-      set -e
-      if [ "$code" -ne 0 ]; then
-        fail "$code" "$pid"
-      fi
-      pid=""
-      if ! grep -q 'event_loop returned ok' "$log"; then
-        echo "$label exited 0 without an event_loop line"
-        fail 0 0
-      fi
-      keep_summary
-      echo "$label ok"
-      grep -E '^[0-9]{4}-' "$log" | tail -5 || true
-      exit 0
-    fi
-    sleep 1
-  done
-  echo "$label did not exit"
-  fail 124 "$pid"
-}
-
-if [ "$mode" = shutdown ]; then
-  limit=$((seconds + 30))
-  restored=0
-  for ((i = 0; i < limit; i++)); do
-    if window_here && [ "$restored" -eq 0 ]; then
+  local limit=${2:-30}
+  local end_s=$((SECONDS + limit))
+  while [ "$SECONDS" -lt "$end_s" ]; do
+    if [ "$restored" -eq 0 ] && window_here; then
       restore_focus
       restored=1
     fi
@@ -476,25 +502,53 @@ if [ "$mode" = shutdown ]; then
         fail "$code" "$pid"
       fi
       pid=""
+      # The process has exited; safe to restore the clipboard now without
+      # racing a late copy frame.
+      restore_clipboard || true
+      # `event_loop returned ok` is logged before main() returns; the upstream
+      # Wayland clipboard crash would happen later during TLS teardown in
+      # exit(), so the exit code above is the real check.
       if ! grep -q 'event_loop returned ok' "$log"; then
-        echo "shutdown exited 0 without an event_loop line"
+        echo "$label exited 0 without an event_loop line"
         fail 0 0
       fi
       keep_summary
-      echo "shutdown ok"
+      echo "$label ok"
+      if [ "$mode" != shutdown ]; then
+        grep -E '^[0-9]{4}-' "$log" | tail -5 || true
+      fi
       exit 0
     fi
     sleep 1
   done
-  echo "shutdown did not exit"
+  echo "$label did not exit"
   fail 124 "$pid"
+}
+
+restored=0
+if [ "$mode" = shutdown ]; then
+  wait_shutdown "shutdown" "$((seconds + 30))"
 fi
 
 seen=0
-restored=0
-clipboard_done=0
-for ((i = 0; i < seconds; i++)); do
+clipboard_exercised=0
+start_s=$SECONDS
+deadline=$((start_s + seconds))
+next_act=$((start_s + act_every))
+appear_limit=$((seconds - 1))
+if [ "$appear_limit" -gt 20 ]; then
+  appear_limit=20
+elif [ "$appear_limit" -lt 1 ]; then
+  appear_limit=1
+fi
+
+while [ "$SECONDS" -lt "$deadline" ]; do
   if ! kill -0 "$pid" 2>/dev/null; then
+    # If the app already initiated its scheduled e2e_quit, let wait_shutdown
+    # verify the exit code and log instead of treating it as a mid-run crash.
+    if [ -f "$log" ] && grep -q 'e2e_quit' "$log"; then
+      break
+    fi
     set +e
     wait "$pid"
     code=$?
@@ -508,23 +562,41 @@ for ((i = 0; i < seconds; i++)); do
       restored=1
     fi
   elif [ "$seen" -eq 1 ]; then
+    if [ -f "$log" ] && grep -q 'e2e_quit' "$log"; then
+      break
+    fi
     echo "window disappeared while pid $pid was still running"
     fail 0 "$pid"
-  elif [ "$i" -eq 20 ]; then
+  elif [ $((SECONDS - start_s)) -ge "$appear_limit" ]; then
     echo "window never appeared"
     fail 0 "$pid"
   fi
-  if [ "$mode" = clipboard ] && [ "$seen" -eq 1 ] && [ "$clipboard_done" -eq 0 ]; then
-    paste_or_type "clipboard-repro"
-    copy_all
-    clipboard_done=1
+  if [ "$mode" = clipboard ] && [ "$seen" -eq 1 ] && [ "$clipboard_exercised" -eq 0 ]; then
+    paste_or_type "clipboard-repro" 0
+    if [ "$paste_used_clipboard" -ne 1 ]; then
+      echo "clipboard mode could not paste via clipboard"
+      fail 0 "$pid"
+    fi
+    if ! copy_all "clipboard-repro"; then
+      fail 0 "$pid"
+    fi
+    clipboard_exercised=1
   fi
-  if [ "$mode" = soak ] && [ "$seen" -eq 1 ] && [ "$i" -ge "$next_act" ]; then
-    soak_act || echo "action failed at t=${i}s"
-    next_act=$((i + act_every))
+  if [ "$mode" = soak ] && [ "$seen" -eq 1 ] && [ "$SECONDS" -ge "$next_act" ]; then
+    soak_act || echo "action failed at t=$((SECONDS - start_s))s"
+    next_act=$((SECONDS + act_every))
   fi
   sleep 1
 done
+
+if [ "$seen" -eq 0 ]; then
+  echo "window never appeared"
+  fail 0 "$pid"
+fi
+if [ "$mode" = clipboard ] && [ "$clipboard_exercised" -ne 1 ]; then
+  echo "clipboard mode did not exercise paste and copy"
+  fail 0 "$pid"
+fi
 
 if [ "$mode" = soak ]; then
   wait_shutdown "soak (${seconds}s, ${soak_n} actions)"
