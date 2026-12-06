@@ -42,6 +42,23 @@ pub struct TextConfig {
     pub wrap_width: Option<f32>,
 }
 
+impl TextConfig {
+    /// Whether two configs share every field that affects glyph advances and
+    /// line metrics (everything except `wrap_width`). Exhaustive destructuring
+    /// ensures new fields are explicitly classified.
+    fn same_metrics(&self, other: &Self) -> bool {
+        let Self {
+            monospace,
+            font_size,
+            line_height,
+            wrap_width: _,
+        } = self;
+        *monospace == other.monospace
+            && *font_size == other.font_size
+            && *line_height == other.line_height
+    }
+}
+
 /// Font choices that change layout (colors don't; they apply at paint time).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FontStyle {
@@ -335,6 +352,9 @@ impl TextRenderer {
         {
             return false;
         }
+        let metrics_changed = self.config.is_none_or(|prev| !prev.same_metrics(&config))
+            || self.pixels_per_point != pixels_per_point
+            || self.font_generation != generation;
         self.font_generation = generation;
         self.config = Some(config);
         self.pixels_per_point = pixels_per_point;
@@ -342,9 +362,11 @@ impl TextRenderer {
         // Drop the table, not only its entries, so a font change does not
         // keep the buckets from thousands of old lines.
         self.lines = HashMap::new();
-        self.wide_scale_cache.clear();
         self.cached_bytes = 0;
-        self.avg_advance_px = self.measure_avg_advance();
+        if metrics_changed {
+            self.wide_scale_cache.clear();
+            self.avg_advance_px = self.measure_avg_advance();
+        }
         true
     }
 
@@ -1374,6 +1396,65 @@ mod tests {
             1.0,
         );
         assert!(text.wide_scale_cache.is_empty());
+    }
+
+    #[test]
+    fn wrap_only_change_preserves_metrics_and_wide_scale_cache() {
+        let ctx = egui::Context::default();
+        let mut text = TextRenderer::new(&ctx);
+        let base = TextConfig {
+            monospace: true,
+            font_size: 14.0,
+            line_height: 21.0,
+            wrap_width: Some(400.0),
+        };
+        assert!(text.begin_frame(base, 1.0));
+        let avg = text.avg_advance();
+        text.geometry("中文");
+        assert!(!text.wide_scale_cache.is_empty());
+
+        // Wrap-width-only change keeps avg_advance and wide_scale_cache.
+        assert!(text.begin_frame(
+            TextConfig {
+                wrap_width: Some(300.0),
+                ..base
+            },
+            1.0
+        ));
+        assert_eq!(text.avg_advance(), avg);
+        assert!(!text.wide_scale_cache.is_empty());
+
+        // Changing monospace, line_height, font_size, or pixels_per_point clears wide_scale_cache.
+        for (cfg, ppp) in [
+            (
+                TextConfig {
+                    monospace: false,
+                    ..base
+                },
+                1.0,
+            ),
+            (
+                TextConfig {
+                    line_height: 24.0,
+                    ..base
+                },
+                1.0,
+            ),
+            (
+                TextConfig {
+                    font_size: 18.0,
+                    ..base
+                },
+                1.0,
+            ),
+            (base, 2.0),
+        ] {
+            text.begin_frame(base, 1.0);
+            text.geometry("中文");
+            assert!(!text.wide_scale_cache.is_empty());
+            assert!(text.begin_frame(cfg, ppp));
+            assert!(text.wide_scale_cache.is_empty());
+        }
     }
 
     #[test]
