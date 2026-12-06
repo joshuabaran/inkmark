@@ -80,25 +80,50 @@ pub(crate) fn run(
     match command {
         // In a table, the new one goes after it rather than splitting it.
         TableCommand::Insert => {
-            let at = Table::at(doc, parse, offset).map_or(offset, |(t, _)| t.range.end);
+            let at = table_block_range(doc, parse, offset).map_or(offset, |r| r.end);
             (Some(insert_table(doc, at)), true)
         }
-        TableCommand::Edit(op) => {
-            let in_table = Table::at(doc, parse, offset).is_some();
-            (table_edit(doc, parse, offset, op), in_table)
-        }
+        TableCommand::Edit(op) => match Table::at(doc, parse, offset) {
+            Some((table, cell)) => (table_edit_parsed(doc, table, cell, offset, op), true),
+            None => (None, false),
+        },
     }
+}
+
+fn table_block_range(doc: &Document, parse: &ParseOutput, offset: usize) -> Option<Range<usize>> {
+    if parse.map.len() != doc.len() {
+        return None;
+    }
+    // By line: the table's range ends after its last newline, which is
+    // the next line's start, and a container prefix before the table
+    // (`> `, a list marker) is on the table's line but not in its block.
+    let offset = offset.min(doc.len());
+    let line = doc.byte_to_line(offset);
+    let leaf = parse.blocks.leaves_from(doc.line_to_byte(line)).next()?;
+    let block = &leaf.block;
+    if !matches!(block.kind, BlockKind::Table { .. })
+        || block.range.start > block.range.end
+        || block.range.end > doc.len()
+    {
+        return None;
+    }
+    let first = doc.byte_to_line(block.range.start);
+    let last = doc.byte_to_line(block.range.end.saturating_sub(1).max(block.range.start));
+    if !(first..=last).contains(&line) {
+        return None;
+    }
+    Some(doc.line_to_byte(first)..doc.line_range(last).end)
 }
 
 /// The start of the table holding `offset`, if any (to notice the caret
 /// leaving it).
 pub(crate) fn table_start(doc: &Document, parse: &ParseOutput, offset: usize) -> Option<usize> {
-    Table::at(doc, parse, offset).map(|(t, _)| t.range.start)
+    table_block_range(doc, parse, offset).map(|r| r.start)
 }
 
 /// The source of the table holding `offset`, if any.
 pub(crate) fn table_text(doc: &Document, parse: &ParseOutput, offset: usize) -> Option<String> {
-    Table::at(doc, parse, offset).map(|(t, _)| doc.slice(t.range).into_owned())
+    table_block_range(doc, parse, offset).map(|r| doc.slice(r).into_owned())
 }
 
 /// A table read from its source.
@@ -122,28 +147,10 @@ impl Table {
     /// The table holding `offset`, and the cell the offset is in (the
     /// delimiter row counts as the header's).
     pub fn at(doc: &Document, parse: &ParseOutput, offset: usize) -> Option<(Self, Cell)> {
-        if parse.map.len() != doc.len() {
-            return None;
-        }
-        // By line: the table's range ends after its last newline, which is
-        // the next line's start, and a container prefix before the table
-        // (`> `, a list marker) is on the table's line but not in its block.
+        let range = table_block_range(doc, parse, offset)?;
         let offset = offset.min(doc.len());
-        let line = doc.byte_to_line(offset);
-        let lines = |b: &inkmark_parse::Block| {
-            doc.byte_to_line(b.range.start)
-                ..=doc.byte_to_line(b.range.end.saturating_sub(1).max(b.range.start))
-        };
-        let block = parse.blocks.iter().find(|b| {
-            matches!(b.kind, BlockKind::Table { .. })
-                && b.range.start <= b.range.end
-                && b.range.end <= doc.len()
-                && lines(b).contains(&line)
-        })?;
-        let (first, last) = lines(&block).into_inner();
-        let range = doc.line_to_byte(first)..doc.line_range(last).end;
         let text = doc.slice(range.clone()).into_owned();
-        let table = Self::parse(&text, range.clone())?;
+        let table = Self::parse(&text, range)?;
         let cell = table.cell_at_offset(doc, offset);
         Some((table, cell))
     }
@@ -305,41 +312,47 @@ impl Table {
     fn render(&self) -> (String, Vec<Vec<usize>>) {
         let cols = self.columns();
         let line_of = |row: usize| if row == 0 { 0 } else { row + 1 };
+        let prefix_widths: Vec<usize> = self.prefixes.iter().map(|p| text_width(p, 0)).collect();
         // Column widths, left to right: a cell with a tab is as wide as the
         // tab stops it crosses, which depend on where the column starts.
         let mut widths: Vec<usize> = Vec::with_capacity(cols);
+        let mut col_offset: usize = 2;
         for c in 0..cols {
             let w = self
                 .rows
                 .iter()
                 .enumerate()
                 .filter_map(|(r, cells)| {
-                    let prefix = self
-                        .prefixes
-                        .get(line_of(r))
-                        .map_or(0, |p| text_width(p, 0));
-                    let start = prefix + 2 + widths.iter().map(|w| w + 3).sum::<usize>();
+                    let prefix = prefix_widths.get(line_of(r)).copied().unwrap_or(0);
+                    let start = prefix + col_offset;
                     cells.get(c).map(|s| text_width(s, start))
                 })
                 .max()
                 .unwrap_or(0)
                 .max(3);
             widths.push(w);
+            col_offset += w + 3;
         }
         let align = |c: usize| self.aligns.get(c).copied().unwrap_or(Align::None);
-        let mut out = String::new();
-        let mut starts = Vec::new();
-        let prefix = |line: usize| {
+        let mut out = String::with_capacity(self.range.len());
+        let mut starts = Vec::with_capacity(self.rows.len());
+        let prefix = |line: usize| -> &str {
             self.prefixes
                 .get(line)
                 .or(self.prefixes.last())
-                .cloned()
-                .unwrap_or_default()
+                .map_or("", String::as_str)
+        };
+        let prefix_width = |line: usize| -> usize {
+            prefix_widths
+                .get(line)
+                .or(prefix_widths.last())
+                .copied()
+                .unwrap_or(0)
         };
         let row_line = |row: usize| if row == 0 { 0 } else { row + 1 };
         for (r, cells) in self.rows.iter().enumerate() {
             if r == 1 {
-                out.push_str(&prefix(1));
+                out.push_str(prefix(1));
                 out.push('|');
                 for (c, &w) in widths.iter().enumerate() {
                     out.push(' ');
@@ -348,12 +361,15 @@ impl Table {
                 }
                 out.push('\n');
             }
-            out.push_str(&prefix(row_line(r)));
+            let line = row_line(r);
+            out.push_str(prefix(line));
             out.push('|');
-            let mut row_starts = Vec::new();
-            for c in 0..cells.len().max(cols) {
+            let mut col_pos = prefix_width(line) + 1;
+            let row_cols = cells.len().max(cols);
+            let mut row_starts = Vec::with_capacity(row_cols);
+            for c in 0..row_cols {
                 let text = cells.get(c).map(String::as_str).unwrap_or("");
-                let start = text_width(&out[out.rfind('\n').map_or(0, |i| i + 1)..], 0) + 1;
+                let start = col_pos + 1;
                 let width = text_width(text, start);
                 let w = widths.get(c).copied().unwrap_or(width);
                 let pad = w.saturating_sub(width);
@@ -366,18 +382,19 @@ impl Table {
                     Align::None | Align::Left => (0, pad),
                 };
                 out.push(' ');
-                out.push_str(&" ".repeat(before));
+                out.extend(std::iter::repeat_n(' ', before));
                 row_starts.push(out.len());
                 out.push_str(text);
-                out.push_str(&" ".repeat(after));
+                out.extend(std::iter::repeat_n(' ', after));
                 out.push_str(" |");
+                col_pos = start + before + width + after + 2;
             }
             starts.push(row_starts);
             out.push('\n');
         }
         // A table of just a header still has its delimiter row.
         if self.rows.len() == 1 {
-            out.push_str(&prefix(1));
+            out.push_str(prefix(1));
             out.push('|');
             for (c, &w) in widths.iter().enumerate() {
                 out.push(' ');
@@ -395,13 +412,24 @@ impl Table {
 /// it lands in, at the same place in the cell's text when it stays there.
 /// `None` outside a table, when `op` doesn't apply, or when nothing would
 /// change.
+#[cfg(test)]
 pub(crate) fn table_edit(
     doc: &Document,
     parse: &ParseOutput,
     offset: usize,
     op: TableOp,
 ) -> Option<EditPlan> {
-    let (mut table, cell) = Table::at(doc, parse, offset)?;
+    let (table, cell) = Table::at(doc, parse, offset)?;
+    table_edit_parsed(doc, table, cell, offset, op)
+}
+
+fn table_edit_parsed(
+    doc: &Document,
+    mut table: Table,
+    cell: Cell,
+    offset: usize,
+    op: TableOp,
+) -> Option<EditPlan> {
     let in_cell = cell_offset(doc, &table, cell, offset);
     let before = table.text_of(cell);
     let target = table.apply(op, cell)?;
@@ -972,5 +1000,29 @@ mod tests {
         let shrunk = Document::from_text("short");
         assert_eq!(Table::at(&shrunk, &parse, 0), None);
         assert_eq!(Table::at(&shrunk, &parse, 100), None);
+    }
+
+    #[test]
+    fn table_lookup_handles_blockquote_prefix_and_eof() {
+        let src = "Before.\n\n> | a | b |\n> |---|---|\n> | c | d |";
+        let doc = Document::from_text(src);
+        let parse = GfmParser.parse(src);
+        let table_line0 = src.find("> | a").unwrap();
+        let table_line1 = src.find("> |---").unwrap();
+        let table_line2 = src.find("> | c").unwrap();
+
+        assert_eq!(table_start(&doc, &parse, 0), None);
+        assert_eq!(table_start(&doc, &parse, table_line0 - 1), None);
+        assert_eq!(table_start(&doc, &parse, table_line0), Some(table_line0));
+        assert_eq!(table_start(&doc, &parse, table_line1), Some(table_line0));
+        assert_eq!(table_start(&doc, &parse, table_line2), Some(table_line0));
+        assert_eq!(table_start(&doc, &parse, src.len()), Some(table_line0));
+        assert_eq!(
+            table_text(&doc, &parse, src.len()).as_deref(),
+            Some("> | a | b |\n> |---|---|\n> | c | d |")
+        );
+        let (table, cell) = Table::at(&doc, &parse, src.len()).expect("table at EOF");
+        assert_eq!(table.range, table_line0..src.len());
+        assert_eq!(cell, (1, 1));
     }
 }
