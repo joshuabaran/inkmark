@@ -8,6 +8,7 @@
 #
 #   scripts/e2e.sh idle [seconds]       stay open this long (default 300)
 #   scripts/e2e.sh shutdown [seconds]   close itself after this long (default 20)
+#   scripts/e2e.sh clipboard [seconds]  copy, paste, and close normally (default 4)
 #   scripts/e2e.sh big [seconds]        idle on the 5 MB Tolstoy file (default 180)
 #   scripts/e2e.sh soak [seconds]       work every E2E_ACT_EVERY seconds (default 1800, every 90)
 #
@@ -18,9 +19,8 @@
 # copied back afterwards. Temp files stay inside the script's temp dir.
 #
 # A failure leaves target/e2e-$mode.log (and the full Wayland debug log when
-# it is small enough to keep). Idle and soak are stopped with SIGKILL so a
-# known crash while the clipboard thread shuts down does not fire a desktop
-# notification.
+# it is small enough to keep). All modes end with a normal close
+# (INKMARK_E2E_QUIT_AFTER) and assert exit 0 plus `event_loop returned ok`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -28,10 +28,11 @@ mode=${1:-idle}
 case "$mode" in
   idle) seconds=${2:-300} ;;
   shutdown) seconds=${2:-20} ;;
+  clipboard) seconds=${2:-4} ;;
   big) seconds=${2:-180} ;;
   soak) seconds=${2:-1800} ;;
   *)
-    echo "usage: scripts/e2e.sh idle [seconds] | shutdown [seconds] | big [seconds] | soak [seconds]" >&2
+    echo "usage: scripts/e2e.sh idle [seconds] | shutdown [seconds] | clipboard [seconds] | big [seconds] | soak [seconds]" >&2
     exit 2
     ;;
 esac
@@ -196,6 +197,45 @@ paste_or_type() {
   restore_clipboard
 }
 
+copy_all() {
+  local addr back types
+  command -v hyprctl >/dev/null 2>&1 || return 0
+  addr=$(window_addr)
+  [ -n "$addr" ] || { echo "copy skipped: no inkmark-e2e window"; return 0; }
+  back=$(active_addr)
+  if command -v wl-paste >/dev/null 2>&1 && command -v wl-copy >/dev/null 2>&1; then
+    types=$(wl-paste -l 2>/dev/null || true)
+    clipboard_had_text=0
+    clipboard_saved=""
+    if printf '%s\n' "$types" | grep -qx 'text/plain'; then
+      clipboard_saved=$(wl-paste --no-newline --type text/plain 2>/dev/null || true)
+      if [ "${#clipboard_saved}" -gt 1000000 ]; then
+        echo "copy skipped: large clipboard preserved"
+        return 0
+      fi
+      clipboard_had_text=1
+    elif [ -n "$types" ]; then
+      echo "copy skipped: non-text clipboard preserved"
+      return 0
+    fi
+    clipboard_dirty=1
+  fi
+  repl "hl.dispatch(hl.dsp.focus({ window = \"address:${addr}\" }))"
+  sleep 0.05
+  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"A\", state = \"down\", window = \"address:${addr}\" }))"
+  sleep 0.03
+  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"A\", state = \"up\", window = \"address:${addr}\" }))"
+  sleep 0.05
+  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"down\", window = \"address:${addr}\" }))"
+  sleep 0.03
+  repl "hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"up\", window = \"address:${addr}\" }))"
+  sleep 0.1
+  if [ -n "$back" ] && [ "$back" != "$addr" ]; then
+    repl "hl.dispatch(hl.dsp.focus({ window = \"address:${back}\" }))"
+  fi
+  restore_clipboard
+}
+
 type_chars() {
   local text=$1 addr=$2 back=$3
   local i ch
@@ -312,16 +352,18 @@ else
   printf '# e2e %s\n\nidle\n' "$mode" > "$note"
 fi
 
+quit_after=$seconds
+if [ "$mode" != shutdown ]; then
+  quit_after=$((seconds + 1))
+fi
 launch_env=(
   INKMARK_E2E=1
   INKMARK_LOG="$log"
   INKMARK_HEARTBEAT_SECS=5
+  INKMARK_E2E_QUIT_AFTER="$quit_after"
   RUST_BACKTRACE=1
   WAYLAND_DEBUG=1
 )
-if [ "$mode" = shutdown ]; then
-  launch_env+=(INKMARK_E2E_QUIT_AFTER="$seconds")
-fi
 if [ "$mode" = soak ]; then
   launch_env+=(XDG_STATE_HOME="$state")
 fi
@@ -388,6 +430,35 @@ fail() {
   exit 1
 }
 
+wait_shutdown() {
+  local label=$1
+  local limit=30
+  local w
+  for ((w = 0; w < limit; w++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      set +e
+      wait "$pid"
+      code=$?
+      set -e
+      if [ "$code" -ne 0 ]; then
+        fail "$code" "$pid"
+      fi
+      pid=""
+      if ! grep -q 'event_loop returned ok' "$log"; then
+        echo "$label exited 0 without an event_loop line"
+        fail 0 0
+      fi
+      keep_summary
+      echo "$label ok"
+      grep -E '^[0-9]{4}-' "$log" | tail -5 || true
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "$label did not exit"
+  fail 124 "$pid"
+}
+
 if [ "$mode" = shutdown ]; then
   limit=$((seconds + 30))
   restored=0
@@ -421,6 +492,7 @@ fi
 
 seen=0
 restored=0
+clipboard_done=0
 for ((i = 0; i < seconds; i++)); do
   if ! kill -0 "$pid" 2>/dev/null; then
     set +e
@@ -442,6 +514,11 @@ for ((i = 0; i < seconds; i++)); do
     echo "window never appeared"
     fail 0 "$pid"
   fi
+  if [ "$mode" = clipboard ] && [ "$seen" -eq 1 ] && [ "$clipboard_done" -eq 0 ]; then
+    paste_or_type "clipboard-repro"
+    copy_all
+    clipboard_done=1
+  fi
   if [ "$mode" = soak ] && [ "$seen" -eq 1 ] && [ "$i" -ge "$next_act" ]; then
     soak_act || echo "action failed at t=${i}s"
     next_act=$((i + act_every))
@@ -450,14 +527,9 @@ for ((i = 0; i < seconds; i++)); do
 done
 
 if [ "$mode" = soak ]; then
-  echo "soak ok (${seconds}s, ${soak_n} actions, pid $pid still running)"
+  wait_shutdown "soak (${seconds}s, ${soak_n} actions)"
+elif [ "$mode" = clipboard ]; then
+  wait_shutdown "clipboard (${seconds}s)"
 else
-  echo "idle ok (${seconds}s, pid $pid still running)"
+  wait_shutdown "$mode (${seconds}s)"
 fi
-# SIGKILL skips the clipboard-thread drop, which has segfaulted on purpose
-# in a smaller repro and would post a crash notification.
-kill -KILL "$pid" 2>/dev/null || true
-wait "$pid" 2>/dev/null || true
-pid=""
-keep_summary
-grep -E '^[0-9]{4}-' "$log" | tail -5 || true
