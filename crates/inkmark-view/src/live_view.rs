@@ -718,6 +718,9 @@ impl LiveView {
         let keep = (rewrapped && self.pending_scroll.is_none() && self.lines.synced_to(doc))
             .then(|| self.scroll_pos(doc, state.output()));
         self.sync(doc, true);
+        if self.lines.converging() {
+            ui.ctx().request_repaint();
+        }
         if let Some(pos) = self.pending_scroll.take().or(keep) {
             self.apply_scroll_pos(doc, state.output(), pos, frame.width);
         }

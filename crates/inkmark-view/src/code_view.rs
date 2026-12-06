@@ -508,6 +508,9 @@ impl CodeView {
         // document, and the folds may still be in the previous one (the
         // code pane was hidden while the live pane was edited).
         self.sync(doc, true);
+        if self.lines.converging() {
+            ui.ctx().request_repaint();
+        }
         if self.pending_reveal {
             self.pending_reveal = false;
             self.reveal_selection(doc);

@@ -64,7 +64,7 @@ impl HeightCache {
             self.measured_lines.clear();
             return;
         }
-        if self.measured_lines.len().saturating_mul(8) > self.heights.len() {
+        if self.measured_count.saturating_mul(8) > self.heights.len() {
             self.heights.clone_from(&self.estimates);
             self.tree.clone_from(&self.estimate_tree);
             self.measured.fill(false);
@@ -136,6 +136,8 @@ impl HeightCache {
                 self.measured_lines.push(line);
                 if self.measured_lines.len() > self.measured_count.saturating_mul(2).max(64) {
                     self.measured_lines.retain(|&l| self.measured[l]);
+                    self.measured_lines.sort_unstable();
+                    self.measured_lines.dedup();
                 }
             } else {
                 self.measured_count -= 1;
@@ -525,5 +527,61 @@ mod tests {
         assert!(cache.is_measured(1));
         assert!((cache.total() - 95.0).abs() < 1e-6);
         assert!((cache.estimate_total() - 70.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn repeated_same_line_edits_do_not_grow_measured_lines_unboundedly() {
+        let mut cache = HeightCache::new([10.0; 100]);
+        for i in 0..1000 {
+            cache.splice(5..6, [10.0 + (i % 3) as f32].into_iter());
+            cache.set_measured(5, 25.0);
+        }
+        assert_eq!(cache.measured_count(), 1);
+        assert!(
+            cache.measured_lines.len() <= 64,
+            "measured_lines grew to {}",
+            cache.measured_lines.len()
+        );
+        cache.clear_measured();
+        assert_eq!(cache.measured_count(), 0);
+        assert!((cache.total() - cache.estimate_total()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shrinking_splice_drops_removed_measured_and_remaps_both_sides() {
+        let mut cache = HeightCache::new([10.0; 50]);
+        cache.set_measured(5, 30.0);
+        cache.set_measured(12, 40.0);
+        cache.set_measured(40, 50.0);
+        // Replace 10 lines (10..20) with 3 lines (net -7): 5 stays 5, 12 dropped, 40 -> 33.
+        cache.splice(10..20, [15.0, 15.0, 15.0].into_iter());
+        assert_eq!(cache.len(), 43);
+        assert_eq!(cache.measured_count(), 2);
+        assert!(cache.is_measured(5));
+        assert!(!cache.is_measured(12));
+        assert!(cache.is_measured(33));
+        cache.clear_measured();
+        assert_eq!(cache.measured_count(), 0);
+        assert!(!cache.is_measured(5));
+        assert!(!cache.is_measured(33));
+        assert_eq!(cache.height(5), 10.0);
+        assert_eq!(cache.height(33), 10.0);
+        assert!((cache.total() - cache.estimate_total()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clear_measured_at_sparse_dense_boundary_matches_exact_sum() {
+        for count in [25usize, 26] {
+            let mut cache = HeightCache::new((0..200).map(|i| 10.0 + (i % 7) as f32));
+            let expected: f64 = (0..200).map(|i| f64::from(10.0 + (i % 7) as f32)).sum();
+            for i in 0..count {
+                cache.set_measured(i * 4, 88.0);
+            }
+            assert_eq!(cache.measured_count(), count);
+            cache.clear_measured();
+            assert_eq!(cache.measured_count(), 0);
+            assert!((cache.total() - expected).abs() < 1e-6);
+            assert!((cache.estimate_total() - expected).abs() < 1e-6);
+        }
     }
 }

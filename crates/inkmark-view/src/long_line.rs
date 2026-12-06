@@ -518,6 +518,31 @@ mod tests {
         let mut got = Vec::new();
         windowed.selection_rects(sel, true, 6.0, &mut got);
         assert_eq!(got, expected);
+
+        // Window ending exactly on the last row preserves `is_last` + `through_newline`.
+        let count = rows.count();
+        let tail_win = count.saturating_sub(2)..count;
+        let tail = rows.geometry(tail_win.clone(), cell, row_h, |r| text[r].to_owned());
+        let tail_sel = rows.range(count - 1).start..text.len();
+        let mut full_tail = Vec::new();
+        full.selection_rects(tail_sel.clone(), true, 6.0, &mut full_tail);
+        let mut got_tail = Vec::new();
+        tail.selection_rects(tail_sel, true, 6.0, &mut got_tail);
+        assert_eq!(got_tail, full_tail);
+        assert_eq!(
+            tail.hit_row_affine(count - 1, f32::INFINITY),
+            full.hit_row_affine(count - 1, f32::INFINITY)
+        );
+
+        // Empty and out-of-range windows materialize zero rows without panicking.
+        for empty_win in [0..0, count..count + 5] {
+            let empty = rows.geometry(empty_win, cell, row_h, |r| text[r].to_owned());
+            assert_eq!(empty.row_count(), count);
+            assert!(empty.inner.rows.is_empty());
+            let mut rects = Vec::new();
+            empty.selection_rects(0..text.len(), true, 6.0, &mut rects);
+            assert!(rects.is_empty());
+        }
     }
 
     #[test]

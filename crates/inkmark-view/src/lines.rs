@@ -13,8 +13,9 @@ pub(crate) const SCROLLBAR_WIDTH: f32 = 10.0;
 
 /// Lines re-estimated per frame after a layout invalidation, so width or zoom
 /// changes stay O(measured) on the invalidation frame and converge estimates
-/// lazily without stalling any frame.
-const REESTIMATE_CHUNK: usize = 128;
+/// lazily without stalling any frame. Off-screen scrollbar and minimap totals
+/// are approximate while [`LineIndex::converging`] is `true`.
+const REESTIMATE_CHUNK: usize = 512;
 
 /// A scroll position both panes understand: `frac` of the way through
 /// source line `line`.
@@ -63,6 +64,13 @@ impl LineIndex {
     /// changed). Edits made since the last sync are still mapped.
     pub fn invalidate(&mut self) {
         self.heights_stale = true;
+    }
+
+    /// Whether off-screen line estimates are still converging after a layout
+    /// invalidation. Panes request a repaint while this is `true` so
+    /// convergence finishes even when the window is otherwise idle.
+    pub fn converging(&self) -> bool {
+        self.reestimate_from.is_some()
     }
 
     /// Whether the heights were last synced to `doc` as it is now, so they
@@ -128,7 +136,7 @@ impl LineIndex {
         }
         if let Some(start) = self.reestimate_from {
             let len = doc.line_count().min(self.heights.len());
-            let end = (start + REESTIMATE_CHUNK).min(len);
+            let end = (start + REESTIMATE_CHUNK).min(len).max(start);
             for (offset, line) in doc.rope().lines_at(start).take(end - start).enumerate() {
                 self.heights
                     .set_estimate(start + offset, estimate(line.len_chars()));
@@ -505,6 +513,7 @@ mod tests {
         assert!(!lines.heights.is_measured(3));
         assert_eq!(lines.heights.height(3), 10.0);
         assert_eq!(lines.reestimate_from, Some(0));
+        assert!(lines.converging());
 
         // Subsequent syncs converge estimates lazily in chunks while keeping
         // newly measured lines intact.
@@ -515,8 +524,9 @@ mod tests {
         assert_eq!(lines.heights.estimate(5), 20.0);
         assert_eq!(lines.heights.height(5), 55.0);
         assert_eq!(lines.heights.estimate(REESTIMATE_CHUNK), 10.0);
+        assert!(lines.converging());
 
-        // Edits interleaved with lazy re-estimation shift the cursor cleanly.
+        // Edits interleaved with lazy re-estimation: before, straddling, and after cursor.
         doc.apply(
             vec![inkmark_buffer::Edit::replace(0..0, "inserted\n")],
             inkmark_buffer::Selection::caret(0),
@@ -525,11 +535,85 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(lines.sync(&doc, |_| 20.0), Synced::Changed(_)));
-        while lines.reestimate_from.is_some() {
+        // Straddling edit removing lines across `reestimate_from`.
+        let cursor = lines.reestimate_from.unwrap();
+        let straddle_start = doc.line_to_byte(cursor.saturating_sub(2));
+        let straddle_end = doc.line_to_byte((cursor + 3).min(doc.line_count() - 1));
+        doc.apply(
+            vec![inkmark_buffer::Edit::replace(
+                straddle_start..straddle_end,
+                "mid\n",
+            )],
+            inkmark_buffer::Selection::caret(straddle_start),
+            inkmark_buffer::Selection::caret(straddle_start + 4),
+            inkmark_buffer::EditKind::Other,
+        )
+        .unwrap();
+        assert!(matches!(lines.sync(&doc, |_| 20.0), Synced::Changed(_)));
+        // Edit after cursor leaves cursor untouched.
+        let tail = doc.len();
+        doc.apply(
+            vec![inkmark_buffer::Edit::replace(tail..tail, "tail\n")],
+            inkmark_buffer::Selection::caret(tail),
+            inkmark_buffer::Selection::caret(tail + 5),
+            inkmark_buffer::EditKind::Other,
+        )
+        .unwrap();
+        assert!(matches!(lines.sync(&doc, |_| 20.0), Synced::Changed(_)));
+
+        while lines.converging() {
             assert!(matches!(lines.sync(&doc, |_| 20.0), Synced::Unchanged));
         }
+        assert!(!lines.converging());
         for l in 0..doc.line_count() {
             assert_eq!(lines.heights.estimate(l), 20.0);
         }
+    }
+
+    #[test]
+    fn invalidate_mid_convergence_restarts_and_handles_stale_edits_and_small_docs() {
+        let text = "line\n".repeat(REESTIMATE_CHUNK * 2 + 17);
+        let mut doc = Document::from_text(&text);
+        let mut lines = LineIndex::new();
+        assert!(matches!(lines.sync(&doc, |_| 10.0), Synced::Rebuilt));
+        lines.anchor.line = 10;
+
+        // First invalidation + 1 chunk of convergence.
+        lines.invalidate();
+        assert!(matches!(lines.sync(&doc, |_| 20.0), Synced::Rebuilt));
+        assert!(matches!(lines.sync(&doc, |_| 20.0), Synced::Unchanged));
+        assert_eq!(lines.reestimate_from, Some(REESTIMATE_CHUNK));
+
+        // Second invalidation mid-convergence with an edit above the anchor.
+        lines.heights.set_measured(2, 99.0);
+        lines.invalidate();
+        doc.apply(
+            vec![inkmark_buffer::Edit::replace(0..0, "top\n")],
+            inkmark_buffer::Selection::caret(0),
+            inkmark_buffer::Selection::caret(4),
+            inkmark_buffer::EditKind::Other,
+        )
+        .unwrap();
+        assert!(matches!(lines.sync(&doc, |_| 30.0), Synced::Changed(_)));
+        assert_eq!(lines.anchor.line, 11);
+        assert_eq!(lines.heights.measured_count(), 0);
+        assert_eq!(lines.reestimate_from, Some(0));
+        while lines.converging() {
+            assert!(matches!(lines.sync(&doc, |_| 30.0), Synced::Unchanged));
+        }
+        for l in 0..doc.line_count() {
+            assert_eq!(lines.heights.estimate(l), 30.0);
+        }
+
+        // Single-line / empty document converges in one pass after invalidation.
+        let one = Document::from_text("");
+        let mut small = LineIndex::new();
+        assert!(matches!(small.sync(&one, |_| 12.0), Synced::Rebuilt));
+        small.invalidate();
+        assert!(matches!(small.sync(&one, |_| 24.0), Synced::Rebuilt));
+        assert!(small.converging());
+        assert!(matches!(small.sync(&one, |_| 24.0), Synced::Unchanged));
+        assert!(!small.converging());
+        assert_eq!(small.heights.estimate(0), 24.0);
     }
 }
