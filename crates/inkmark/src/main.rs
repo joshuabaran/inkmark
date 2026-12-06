@@ -31,7 +31,6 @@ const HINT_TIME: Duration = Duration::from_secs(4);
 const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Ctrl+Shift+T remembers this many closed tabs. Older ones are dropped.
 const CLOSED_TABS: usize = 10;
-const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "txt"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pane {
@@ -301,6 +300,20 @@ struct NewFilePrompt {
     error: Option<String>,
 }
 
+enum TabKind {
+    Markdown {
+        parse: Box<ParseState>,
+        live: Box<LiveView>,
+    },
+    ReadOnlyText,
+}
+
+fn is_preview_text_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(inkmark_files::is_preview_text_name)
+}
+
 /// One open document: its text, its undo stack, and the view state that
 /// belongs to it. The window holds a list of these.
 ///
@@ -315,9 +328,8 @@ struct Tab {
     /// Stable for the life of the tab. The first tab is 1.
     id: u64,
     doc: Document,
-    parse: ParseState,
     code: CodeView,
-    live: LiveView,
+    kind: TabKind,
     /// The pane with keyboard focus (or that last had it).
     focus: Pane,
     banner: Option<Banner>,
@@ -342,10 +354,44 @@ impl Tab {
             )
     }
 
+    fn is_read_only(&self) -> bool {
+        matches!(self.kind, TabKind::ReadOnlyText)
+    }
+
+    fn markdown(&self) -> Option<(&ParseState, &LiveView)> {
+        match &self.kind {
+            TabKind::Markdown { parse, live } => Some((parse, live)),
+            TabKind::ReadOnlyText => None,
+        }
+    }
+
+    fn markdown_mut(&mut self) -> Option<(&mut ParseState, &mut LiveView)> {
+        match &mut self.kind {
+            TabKind::Markdown { parse, live } => Some((parse, live)),
+            TabKind::ReadOnlyText => None,
+        }
+    }
+
+    fn parse(&self) -> Option<&ParseState> {
+        self.markdown().map(|(parse, _)| parse)
+    }
+
+    fn parse_mut(&mut self) -> Option<&mut ParseState> {
+        self.markdown_mut().map(|(parse, _)| parse)
+    }
+
+    fn live(&self) -> Option<&LiveView> {
+        self.markdown().map(|(_, live)| live)
+    }
+
+    fn live_mut(&mut self) -> Option<&mut LiveView> {
+        self.markdown_mut().map(|(_, live)| live)
+    }
+
     fn selection(&self) -> inkmark_buffer::Selection {
-        match self.focus {
-            Pane::Code => self.code.selection(),
-            Pane::Live => self.live.selection(),
+        match (&self.kind, self.focus) {
+            (TabKind::Markdown { live, .. }, Pane::Live) => live.selection(),
+            _ => self.code.selection(),
         }
     }
 }
@@ -527,9 +573,11 @@ fn clamp_offset(doc: &Document, offset: usize) -> usize {
 /// The caret and the scroll of the pane that has the keyboard.
 fn tab_place(tab: &Tab) -> (usize, ScrollPos) {
     let caret = tab.selection().head;
-    let scroll = match tab.focus {
-        Pane::Code => tab.code.scroll_pos(),
-        Pane::Live => tab.live.scroll_pos(&tab.doc, tab.parse.output()),
+    let scroll = match (&tab.kind, tab.focus) {
+        (TabKind::Markdown { parse, live }, Pane::Live) => {
+            live.scroll_pos(&tab.doc, parse.output())
+        }
+        _ => tab.code.scroll_pos(),
     };
     (caret, scroll)
 }
@@ -601,11 +649,18 @@ impl App {
                 id: 1,
                 doc: Document::default(),
                 code: CodeView::with_fonts(fonts.clone(), egui::Id::unique(("code_view", 1u64))),
-                live: LiveView::with_fonts(fonts.clone(), egui::Id::unique(("live_view", 1u64))),
-                // GitHub Flavored Markdown; PulldownParser is plain CommonMark.
-                parse: ParseState::new(Arc::new(GfmParser), &Document::default(), move || {
-                    parse_ctx.request_repaint()
-                }),
+                kind: TabKind::Markdown {
+                    // GitHub Flavored Markdown; PulldownParser is plain CommonMark.
+                    parse: Box::new(ParseState::new(
+                        Arc::new(GfmParser),
+                        &Document::default(),
+                        move || parse_ctx.request_repaint(),
+                    )),
+                    live: Box::new(LiveView::with_fonts(
+                        fonts.clone(),
+                        egui::Id::unique(("live_view", 1u64)),
+                    )),
+                },
                 // Live-only must be the focus before the first restore.
                 // Focusing the code pane from here switches the mode to
                 // code and writes that into the layout file.
@@ -721,15 +776,21 @@ impl App {
         }
         for tab in &mut app.tabs {
             tab.code.show_minimap = code_minimap;
-            tab.live.show_minimap = live_minimap;
+            if let Some(live) = tab.live_mut() {
+                live.show_minimap = live_minimap;
+            }
         }
         app.install_keys();
-        // A live-only window keeps the keyboard on the pane that is showing.
-        if app.mode == Mode::Live {
-            app.tab_mut().focus = Pane::Live;
-            app.tab_mut().live.request_focus(ctx);
-        } else {
-            app.tab_mut().code.request_focus(ctx);
+        if !app.tabs.is_empty() {
+            if app.mode == Mode::Live && !app.tab().is_read_only() {
+                app.tab_mut().focus = Pane::Live;
+                if let Some(live) = app.tab_mut().live_mut() {
+                    live.request_focus(ctx);
+                }
+            } else {
+                app.tab_mut().focus = Pane::Code;
+                app.tab_mut().code.request_focus(ctx);
+            }
         }
         app
     }
@@ -739,7 +800,9 @@ impl App {
         let keys = self.keys.clone();
         for tab in &mut self.tabs {
             tab.code.set_keys(keys.clone());
-            tab.live.set_keys(keys.clone());
+            if let Some(live) = tab.live_mut() {
+                live.set_keys(keys.clone());
+            }
         }
         self.browser.set_keys(keys);
     }
@@ -779,10 +842,10 @@ impl App {
             self.activate(index);
             return true;
         }
+        let read_only = is_preview_text_path(path);
         let doc = match Document::open(path) {
             Ok(doc) => doc,
-            // A path that doesn't exist yet becomes a new file there.
-            Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(OpenError::Io(e)) if !read_only && e.kind() == std::io::ErrorKind::NotFound => {
                 let mut doc = Document::default();
                 doc.set_path(path);
                 doc
@@ -801,19 +864,19 @@ impl App {
                 self.tabs[index].preview = false;
             } else {
                 self.activate(index);
-                self.replace_document(doc);
+                self.replace_document(doc, read_only);
                 self.tabs[self.active].preview = true;
                 self.focus_active();
                 return true;
             }
         }
         if self.sole_blank_tab() {
-            self.replace_document(doc);
+            self.replace_document(doc, read_only);
             self.tabs[self.active].preview = !pin;
             self.note_mru(self.active);
             self.focus_active();
         } else {
-            self.push_tab(doc);
+            self.push_tab(doc, read_only);
             if !pin {
                 self.tabs[self.active].preview = true;
             }
@@ -1104,17 +1167,18 @@ impl App {
                 return ExistingOpen::Failed(message);
             }
         };
+        let read_only = is_preview_text_path(path);
         self.forget_unopened(path);
         if remember_recent {
             self.recent.add(path);
         }
         if self.sole_blank_tab() {
-            self.replace_document(doc);
+            self.replace_document(doc, read_only);
             self.tabs[self.active].preview = false;
             self.note_mru(self.active);
             self.focus_active();
         } else {
-            self.push_tab(doc);
+            self.push_tab(doc, read_only);
         }
         ExistingOpen::Opened
     }
@@ -1136,11 +1200,10 @@ impl App {
         let selection = Selection::caret(caret);
         tab.code.mirror_selection(selection);
         tab.code.set_scroll_pos(scroll);
-        tab.live.mirror_selection(selection);
-        let Tab {
-            doc, parse, live, ..
-        } = tab;
-        live.set_scroll_pos(doc, parse.output(), scroll);
+        if let TabKind::Markdown { parse, live } = &mut tab.kind {
+            live.mirror_selection(selection);
+            live.set_scroll_pos(&tab.doc, parse.output(), scroll);
+        }
     }
 
     /// No file argument, or a file argument: put the saved tabs back.
@@ -1325,59 +1388,84 @@ impl App {
         self.focus_pane(&ctx, pane);
     }
 
+    fn current_live_style(&self) -> (f32, f32, bool) {
+        let source = self
+            .tabs
+            .get(self.active)
+            .and_then(Tab::live)
+            .or_else(|| self.tabs.iter().find_map(Tab::live));
+        if let Some(live) = source {
+            (live.font_size, live.line_height, live.show_minimap)
+        } else {
+            let text_size = self.settings.text_size.unwrap_or(TEXT_SIZE);
+            (
+                text_size,
+                (text_size * TEXT_LINE).round(),
+                self.layout.live_minimap,
+            )
+        }
+    }
+
+    fn make_markdown_kind(&self, id: u64, doc: &Document) -> TabKind {
+        let (text_size, text_height, live_minimap) = self.current_live_style();
+        let mut live =
+            LiveView::with_fonts(self.fonts.clone(), egui::Id::unique(("live_view", id)));
+        live.font_size = text_size;
+        live.line_height = text_height;
+        live.show_minimap = live_minimap;
+        live.set_keys(self.keys.clone());
+        let ctx = self.ctx.clone();
+        let parse = ParseState::new(Arc::new(GfmParser), doc, move || ctx.request_repaint());
+        TabKind::Markdown {
+            parse: Box::new(parse),
+            live: Box::new(live),
+        }
+    }
+
     /// A pinned tab after the ones already open, using the window's current
     /// keys, font size, line height, and minimap flags.
-    fn push_tab(&mut self, doc: Document) {
+    fn push_tab(&mut self, doc: Document, read_only: bool) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let was_empty = self.tabs.is_empty();
-        let (code_size, code_height, code_minimap, text_size, text_height, live_minimap) =
+        let (code_size, code_height, code_minimap) =
             if let Some(source) = self.tabs.get(self.active) {
                 (
                     source.code.font_size,
                     source.code.line_height,
                     source.code.show_minimap,
-                    source.live.font_size,
-                    source.live.line_height,
-                    source.live.show_minimap,
                 )
             } else {
                 let code_size = self.settings.code_size.unwrap_or(CODE_SIZE);
-                let text_size = self.settings.text_size.unwrap_or(TEXT_SIZE);
                 (
                     code_size,
                     (code_size * CODE_LINE).round(),
                     self.layout.code_minimap,
-                    text_size,
-                    (text_size * TEXT_LINE).round(),
-                    self.layout.live_minimap,
                 )
             };
-        let fonts = self.fonts.clone();
-        let keys = self.keys.clone();
-        let ctx = self.ctx.clone();
-        let focus = if self.mode == Mode::Live {
-            Pane::Live
-        } else {
-            Pane::Code
-        };
-        let mut code = CodeView::with_fonts(fonts.clone(), egui::Id::unique(("code_view", id)));
+        let mut code =
+            CodeView::with_fonts(self.fonts.clone(), egui::Id::unique(("code_view", id)));
         code.font_size = code_size;
         code.line_height = code_height;
         code.show_minimap = code_minimap;
-        code.set_keys(keys.clone());
-        let mut live = LiveView::with_fonts(fonts, egui::Id::unique(("live_view", id)));
-        live.font_size = text_size;
-        live.line_height = text_height;
-        live.show_minimap = live_minimap;
-        live.set_keys(keys);
-        let parse = ParseState::new(Arc::new(GfmParser), &doc, move || ctx.request_repaint());
+        code.read_only = read_only;
+        code.set_keys(self.keys.clone());
+        let (kind, focus) = if read_only {
+            (TabKind::ReadOnlyText, Pane::Code)
+        } else {
+            let kind = self.make_markdown_kind(id, &doc);
+            let focus = if self.mode == Mode::Live {
+                Pane::Live
+            } else {
+                Pane::Code
+            };
+            (kind, focus)
+        };
         self.tabs.push(Tab {
             id,
             doc,
-            parse,
             code,
-            live,
+            kind,
             focus,
             banner: None,
             disk: None,
@@ -1394,14 +1482,30 @@ impl App {
         self.focus_active();
     }
 
-    fn replace_document(&mut self, doc: Document) {
+    fn replace_document(&mut self, doc: Document, read_only: bool) {
         let id = self.tab().id;
         self.forget_tab_images(id);
+        let new_markdown =
+            (!read_only && self.tab().is_read_only()).then(|| self.make_markdown_kind(id, &doc));
+        let default_focus = if self.mode == Mode::Live {
+            Pane::Live
+        } else {
+            Pane::Code
+        };
         let tab = self.tab_mut();
         tab.doc = doc;
         tab.code.reset();
-        tab.live.reset();
-        tab.parse.reset(&tab.doc);
+        tab.code.read_only = read_only;
+        if read_only {
+            tab.kind = TabKind::ReadOnlyText;
+            tab.focus = Pane::Code;
+        } else if let Some(kind) = new_markdown {
+            tab.kind = kind;
+            tab.focus = default_focus;
+        } else if let TabKind::Markdown { parse, live } = &mut tab.kind {
+            live.reset();
+            parse.reset(&tab.doc);
+        }
         tab.banner = None;
         tab.disk = None;
         tab.find.reset_matches();
@@ -1415,8 +1519,9 @@ impl App {
         let Some(path) = self.tab().doc.path().map(|p| p.to_path_buf()) else {
             return;
         };
+        let read_only = is_preview_text_path(&path);
         match Document::open(&path) {
-            Ok(doc) => self.replace_document(doc),
+            Ok(doc) => self.replace_document(doc, read_only),
             Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.tab_mut().banner = Some(Banner::DiskMissing);
                 self.tab_mut().disk = Some(Banner::DiskMissing);
@@ -1428,7 +1533,7 @@ impl App {
     }
 
     fn save(&mut self) {
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() || self.tab().is_read_only() {
             self.after_save = None;
             return;
         }
@@ -1457,7 +1562,7 @@ impl App {
     }
 
     fn save_as(&mut self, path: PathBuf) {
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() || self.tab().is_read_only() {
             self.after_save = None;
             return;
         }
@@ -1563,13 +1668,17 @@ impl App {
             let result = match kind {
                 DialogKind::Open => DialogResult::Open(
                     dialog
-                        .add_filter("Markdown", MARKDOWN_EXTENSIONS)
+                        .add_filter("Markdown", inkmark_files::MARKDOWN_EXTENSIONS)
+                        .add_filter(
+                            "Text & Data (read-only)",
+                            inkmark_files::PREVIEW_TEXT_EXTENSIONS,
+                        )
                         .pick_file(),
                 ),
                 DialogKind::SaveAs(id) => DialogResult::SaveAs(
                     id,
                     dialog
-                        .add_filter("Markdown", MARKDOWN_EXTENSIONS)
+                        .add_filter("Markdown", inkmark_files::MARKDOWN_EXTENSIONS)
                         .set_file_name("untitled.md")
                         .save_file(),
                 ),
@@ -1695,8 +1804,10 @@ impl App {
         for tab in &mut self.tabs {
             tab.code.font_size = code_size;
             tab.code.line_height = code_height;
-            tab.live.font_size = text_size;
-            tab.live.line_height = text_height;
+            if let Some(live) = tab.live_mut() {
+                live.font_size = text_size;
+                live.line_height = text_height;
+            }
         }
         // Show what's wrong; once nothing is, take down only our own banner.
         if problems.is_empty() {
@@ -1779,13 +1890,15 @@ impl App {
             return;
         };
         self.forget_tab_images(self.tabs[index].id);
-        let (code_sel, live_sel, code_scroll, live_scroll, folds) = {
+        let (code_sel, live_state, code_scroll, folds) = {
             let tab = &self.tabs[index];
+            let live_state = tab
+                .markdown()
+                .map(|(parse, live)| (live.selection(), live.scroll_pos(&tab.doc, parse.output())));
             (
                 tab.code.selection(),
-                tab.live.selection(),
+                live_state,
                 tab.code.scroll_pos(),
-                tab.live.scroll_pos(&tab.doc, tab.parse.output()),
                 tab.code.hidden_ranges().to_vec(),
             )
         };
@@ -1794,8 +1907,10 @@ impl App {
                 let tab = &mut self.tabs[index];
                 tab.doc = doc;
                 tab.code.reset();
-                tab.live.reset();
-                tab.parse.reset(&tab.doc);
+                if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                    live.reset();
+                    parse.reset(&tab.doc);
+                }
                 tab.banner = None;
                 tab.disk = None;
                 tab.find.reset_matches();
@@ -1804,15 +1919,15 @@ impl App {
                 // and would throw away the line the view was on.
                 tab.code
                     .mirror_selection(clamp_selection(code_sel, &tab.doc));
-                tab.live
-                    .mirror_selection(clamp_selection(live_sel, &tab.doc));
                 tab.code.set_scroll_pos(clamp_scroll(code_scroll, lines));
                 tab.code.restore_hidden_ranges(&folds, &tab.doc);
-                let pos = clamp_scroll(live_scroll, lines);
-                let Tab {
-                    doc, parse, live, ..
-                } = tab;
-                live.set_scroll_pos(doc, parse.output(), pos);
+                if let (TabKind::Markdown { parse, live }, Some((live_sel, live_scroll))) =
+                    (&mut tab.kind, live_state)
+                {
+                    live.mirror_selection(clamp_selection(live_sel, &tab.doc));
+                    let pos = clamp_scroll(live_scroll, lines);
+                    live.set_scroll_pos(&tab.doc, parse.output(), pos);
+                }
             }
             Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.tabs[index].disk = Some(Banner::DiskMissing);
@@ -1833,36 +1948,48 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
+        if self.tab().is_read_only() {
+            let tab = self.tab_mut();
+            tab.focus = Pane::Code;
+            tab.code.request_focus(ctx);
+            return;
+        }
         let mode_before = self.mode;
         let mut mode = self.mode;
         {
             let tab = self.tab_mut();
             let selection = tab.selection();
-            let parse = tab.parse.output();
+            let Tab {
+                doc, code, kind, ..
+            } = tab;
+            let TabKind::Markdown { parse, live } = kind else {
+                unreachable!("read-only tab returned early");
+            };
+            let parse = parse.output();
             match pane {
                 Pane::Code => {
                     if mode == Mode::Live {
-                        let pos = tab.live.scroll_pos(&tab.doc, parse);
-                        tab.code.set_scroll_pos(pos);
+                        let pos = live.scroll_pos(doc, parse);
+                        code.set_scroll_pos(pos);
                         mode = Mode::Code;
                         // The code pane was hidden, so reveal the caret there.
-                        tab.code.set_selection(selection);
-                    } else if tab.code.selection() != selection {
-                        tab.code.set_selection(selection);
+                        code.set_selection(selection);
+                    } else if code.selection() != selection {
+                        code.set_selection(selection);
                     }
                     // Same caret again would restart reveal and nudge a settled scroll.
-                    tab.code.request_focus(ctx);
+                    code.request_focus(ctx);
                 }
                 Pane::Live => {
                     if mode == Mode::Code {
-                        let pos = tab.code.scroll_pos();
-                        tab.live.set_scroll_pos(&tab.doc, parse, pos);
+                        let pos = code.scroll_pos();
+                        live.set_scroll_pos(doc, parse, pos);
                         mode = Mode::Live;
-                        tab.live.set_selection(selection);
-                    } else if tab.live.selection() != selection {
-                        tab.live.set_selection(selection);
+                        live.set_selection(selection);
+                    } else if live.selection() != selection {
+                        live.set_selection(selection);
                     }
-                    tab.live.request_focus(ctx);
+                    live.request_focus(ctx);
                 }
             }
             tab.focus = pane;
@@ -1875,7 +2002,7 @@ impl App {
 
     /// Split → code → live → split.
     fn cycle_mode(&mut self, ctx: &egui::Context) {
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() || self.tab().is_read_only() {
             return;
         }
         match self.mode {
@@ -1888,8 +2015,9 @@ impl App {
             Mode::Live => {
                 // The code pane was hidden: bring it to where live is.
                 let pos = {
-                    let tab = self.tab_mut();
-                    tab.live.scroll_pos(&tab.doc, tab.parse.output())
+                    let tab = self.tab();
+                    let (parse, live) = tab.markdown().expect("markdown tab");
+                    live.scroll_pos(&tab.doc, parse.output())
                 };
                 self.tab_mut().code.set_scroll_pos(pos);
                 self.mode = Mode::Split;
@@ -1904,7 +2032,9 @@ impl App {
     fn remember_layout(&mut self) {
         if let Some(tab) = self.tabs.get(self.active) {
             self.layout.code_minimap = tab.code.show_minimap;
-            self.layout.live_minimap = tab.live.show_minimap;
+            if let Some(live) = tab.live() {
+                self.layout.live_minimap = live.show_minimap;
+            }
         }
         self.layout.mode = self.mode;
         self.layout.save();
@@ -2017,32 +2147,58 @@ impl App {
             Action::ToggleMinimap => {
                 // The code pane and the live pane each keep their own
                 // minimap. The choice is the window's, so every tab follows.
-                let focus = self.tab().focus;
+                let focus = if self.tab().is_read_only() {
+                    Pane::Code
+                } else {
+                    self.tab().focus
+                };
                 let on = match focus {
                     Pane::Code => !self.tab().code.show_minimap,
-                    Pane::Live => !self.tab().live.show_minimap,
+                    Pane::Live => !self.tab().live().is_some_and(|live| live.show_minimap),
                 };
                 for tab in &mut self.tabs {
                     match focus {
                         Pane::Code => tab.code.show_minimap = on,
-                        Pane::Live => tab.live.show_minimap = on,
+                        Pane::Live => {
+                            if let Some(live) = tab.live_mut() {
+                                live.show_minimap = on;
+                            }
+                        }
                     }
                 }
                 self.remember_layout();
             }
-            Action::CycleMode => self.cycle_mode(ctx),
-            Action::FocusCode => self.focus_pane(ctx, Pane::Code),
-            Action::FocusLive => self.focus_pane(ctx, Pane::Live),
+            Action::CycleMode => {
+                if !self.tab().is_read_only() {
+                    self.cycle_mode(ctx);
+                }
+            }
+            Action::FocusCode => {
+                if !self.tab().is_read_only() {
+                    self.focus_pane(ctx, Pane::Code);
+                }
+            }
+            Action::FocusLive => {
+                if !self.tab().is_read_only() {
+                    self.focus_pane(ctx, Pane::Live);
+                }
+            }
             Action::Back => self.go_back(),
             Action::Forward => self.go_forward(),
             Action::OpenFolder => {
                 self.spawn_dialog(DialogKind::Folder);
             }
             Action::SaveAs => {
-                let id = self.tab().id;
-                self.spawn_dialog(DialogKind::SaveAs(id));
+                if !self.tab().is_read_only() {
+                    let id = self.tab().id;
+                    self.spawn_dialog(DialogKind::SaveAs(id));
+                }
             }
-            Action::Save => self.save(),
+            Action::Save => {
+                if !self.tab().is_read_only() {
+                    self.save();
+                }
+            }
             Action::OpenFile => {
                 self.spawn_dialog(DialogKind::Open);
             }
@@ -2066,7 +2222,11 @@ impl App {
             Action::ShowKeys => self.toggle_keys(),
             Action::ShowSyntax => self.toggle_syntax(),
             Action::Find => self.open_find(ctx, false),
-            Action::Replace => self.open_find(ctx, true),
+            Action::Replace => {
+                if !self.tab().is_read_only() {
+                    self.open_find(ctx, true);
+                }
+            }
             Action::FindNext => self.find_move(true),
             Action::FindPrevious => self.find_move(false),
             Action::GoToLine => self.open_goto(ctx),
@@ -2082,6 +2242,9 @@ impl App {
         if self.tabs.is_empty() || self.modal_open() {
             return;
         }
+        if replace && self.tab().is_read_only() {
+            return;
+        }
         self.goto.close();
         self.search.close();
         let selection = self.selection();
@@ -2093,7 +2256,9 @@ impl App {
             tab.find.open(range.start, seed, replace, already_open);
             // The bar takes the keys; the caret comes back when it closes.
             tab.code.release_focus(ctx);
-            tab.live.release_focus(ctx);
+            if let Some(live) = tab.live_mut() {
+                live.release_focus(ctx);
+            }
         }
         self.find_open = true;
     }
@@ -2107,7 +2272,9 @@ impl App {
         self.search.close();
         self.goto.open();
         self.tab_mut().code.release_focus(ctx);
-        self.tab_mut().live.release_focus(ctx);
+        if let Some(live) = self.tab_mut().live_mut() {
+            live.release_focus(ctx);
+        }
     }
 
     /// Ctrl+Shift+F. A hidden sidebar is shown, and the query takes the keys.
@@ -2124,7 +2291,9 @@ impl App {
         self.search.open();
         if !self.tabs.is_empty() {
             self.tab_mut().code.release_focus(ctx);
-            self.tab_mut().live.release_focus(ctx);
+            if let Some(live) = self.tab_mut().live_mut() {
+                live.release_focus(ctx);
+            }
         }
     }
 
@@ -2217,9 +2386,10 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
-        match self.tab().focus {
-            Pane::Code => self.tab().code.request_focus(ctx),
-            Pane::Live => self.tab().live.request_focus(ctx),
+        let tab = self.tab();
+        match (&tab.kind, tab.focus) {
+            (TabKind::Markdown { live, .. }, Pane::Live) => live.request_focus(ctx),
+            _ => tab.code.request_focus(ctx),
         }
     }
 
@@ -2260,14 +2430,15 @@ impl App {
     /// Ctrl+Z and Ctrl+Y while the bar holds the keyboard. A field would
     /// undo its own text, and a button click leaves the panes unfocused.
     fn find_history_keys(&mut self, ctx: &egui::Context) {
-        if self.tabs.is_empty() || !self.find_open || self.modal_open() {
+        if self.tabs.is_empty() || !self.find_open || self.modal_open() || self.tab().is_read_only()
+        {
             return;
         }
         let (field, pane) = {
             let tab = self.tab();
             (
                 tab.find.field_focused(ctx),
-                tab.code.has_focus(ctx) || tab.live.has_focus(ctx),
+                tab.code.has_focus(ctx) || tab.live().is_some_and(|live| live.has_focus(ctx)),
             )
         };
         if pane && !field {
@@ -2316,14 +2487,17 @@ impl App {
 
     fn show_match_in(&mut self, index: usize, selection: Selection) {
         let tab = &mut self.tabs[index];
-        match tab.focus {
-            Pane::Code => {
-                tab.code.set_selection(selection);
-                tab.live.mirror_selection(selection);
-            }
-            Pane::Live => {
-                tab.live.set_selection(selection);
+        match (&mut tab.kind, tab.focus) {
+            (TabKind::Markdown { live, .. }, Pane::Live) => {
+                live.set_selection(selection);
                 tab.code.mirror_selection(selection);
+            }
+            (TabKind::Markdown { live, .. }, Pane::Code) => {
+                tab.code.set_selection(selection);
+                live.mirror_selection(selection);
+            }
+            (TabKind::ReadOnlyText, _) => {
+                tab.code.set_selection(selection);
             }
         }
     }
@@ -2508,14 +2682,22 @@ impl App {
             return;
         }
         let head = self.selection().head;
-        let (line, column, encoding, path, dirty) = {
-            let doc = &self.tab().doc;
+        let (line, column, encoding, path, dirty, read_only) = {
+            let tab = self.tab();
+            let doc = &tab.doc;
             let line = doc.byte_to_line(head);
             let column = doc.slice(doc.line_to_byte(line)..head).chars().count() + 1;
             let path = doc
                 .path()
                 .map_or_else(|| "untitled".into(), |p| p.display().to_string());
-            (line, column, doc.encoding(), path, doc.is_dirty())
+            (
+                line,
+                column,
+                doc.encoding(),
+                path,
+                doc.is_dirty(),
+                tab.is_read_only(),
+            )
         };
         let files_tip = binding_tip(&self.keys, Action::ToggleSidebar);
         let outline_tip = binding_tip(&self.keys, Action::ToggleOutline);
@@ -2549,6 +2731,9 @@ impl App {
                     LineEnding::CrLf => "CRLF",
                 });
                 ui.label(format!("Ln {}, Col {column}", line + 1));
+                if read_only {
+                    ui.label("read-only");
+                }
             });
         });
         let ctx = ui.ctx().clone();
@@ -2621,7 +2806,9 @@ impl App {
         }
         if open {
             self.tab_mut().code.release_focus(ctx);
-            self.tab_mut().live.release_focus(ctx);
+            if let Some(live) = self.tab_mut().live_mut() {
+                live.release_focus(ctx);
+            }
             ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("file_browser")));
         } else if self.modal_was_open {
             self.restore_editor_focus(ctx);
@@ -3194,29 +3381,27 @@ impl App {
 
     /// Font sizes from the open tab, so the two columns match the panes.
     fn sync_syntax_type(&mut self) {
+        let (text_size, text_height, _) = self.current_live_style();
         if let Some(tab) = self.tabs.get(self.active) {
             self.syntax.set_type_size(
                 tab.code.font_size,
                 tab.code.line_height,
-                tab.live.font_size,
-                tab.live.line_height,
+                text_size,
+                text_height,
             );
             return;
         }
         let code_size = self.settings.code_size.unwrap_or(CODE_SIZE);
-        let text_size = self.settings.text_size.unwrap_or(TEXT_SIZE);
         self.syntax.set_type_size(
             code_size,
             (code_size * CODE_LINE).round(),
             text_size,
-            (text_size * TEXT_LINE).round(),
+            text_height,
         );
     }
 
-    /// Replaces the selection with `source`. A bare caret inserts it there.
-    /// With no note open, copies it instead. The cheatsheet stays open.
     fn insert_snippet(&mut self, ctx: &egui::Context, source: &str) {
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() || self.tab().is_read_only() {
             ctx.copy_text(source.to_owned());
             self.show_hint("Copied the snippet");
             return;
@@ -3787,8 +3972,12 @@ impl App {
                 // Field borrow: `tab()` would take all of `self`, and the
                 // outline is borrowed beside the document.
                 let tab = &self.tabs[self.active];
-                self.outline
-                    .refresh(tab.id, tab.parse.revision(), &tab.doc, tab.parse.output());
+                if let Some(parse) = tab.parse() {
+                    self.outline
+                        .refresh(tab.id, parse.revision(), &tab.doc, parse.output());
+                } else {
+                    self.outline.clear();
+                }
             }
             let caret = self
                 .tabs
@@ -3924,7 +4113,10 @@ impl App {
     fn follow_link(&mut self, at: usize, pin: bool) {
         let link = {
             let tab = self.tab();
-            inkmark_parse::link_at(&tab.doc, tab.parse.output(), at)
+            let Some(parse) = tab.parse() else {
+                return;
+            };
+            inkmark_parse::link_at(&tab.doc, parse.output(), at)
         };
         let Some(link) = link else {
             return;
@@ -3935,7 +4127,9 @@ impl App {
                 self.pin_if(pin);
                 let offset = {
                     let tab = self.tab();
-                    inkmark_parse::footnote_offset(&tab.doc, tab.parse.output(), &label)
+                    tab.parse().and_then(|parse| {
+                        inkmark_parse::footnote_offset(&tab.doc, parse.output(), &label)
+                    })
                 };
                 match offset {
                     Some(offset) => {
@@ -4145,7 +4339,8 @@ impl App {
     fn jump_to_anchor_in(&mut self, index: usize, anchor: &str) -> bool {
         let offset = {
             let tab = &self.tabs[index];
-            inkmark_parse::heading_offset(&tab.doc, tab.parse.output(), anchor)
+            tab.parse()
+                .and_then(|parse| inkmark_parse::heading_offset(&tab.doc, parse.output(), anchor))
         };
         match offset {
             Some(offset) => {
@@ -4170,7 +4365,9 @@ impl App {
         let tab = &mut self.tabs[index];
         let caret = inkmark_buffer::Selection::caret(clamp_offset(&tab.doc, offset));
         tab.code.set_selection(caret);
-        tab.live.set_selection(caret);
+        if let Some(live) = tab.live_mut() {
+            live.set_selection(caret);
+        }
     }
 
     /// Applies a jump waiting on the tab an open landed in, once that tab's
@@ -4197,14 +4394,20 @@ impl App {
             return;
         }
         // A background tab is not drawn, so this is what accepts its parse.
-        let wait = {
+        let (wait, settled) = {
             let tab = &mut self.tabs[index];
-            tab.parse.update(&tab.doc)
+            match &mut tab.kind {
+                TabKind::Markdown { parse, .. } => {
+                    let wait = parse.update(&tab.doc);
+                    (wait, parse.is_settled())
+                }
+                TabKind::ReadOnlyText => (None, true),
+            }
         };
         if let Some(wait) = wait {
             self.ctx.request_repaint_after(wait);
         }
-        if !self.tabs[index].parse.is_settled() {
+        if !settled {
             return;
         }
         self.pending_jump = None;
@@ -4271,9 +4474,11 @@ impl App {
         let active = self.active;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let awake = index == active || Some(tab.id) == pending;
-            tab.parse.set_awake(awake);
-            if !awake {
-                tab.parse.park_if_idle();
+            if let Some(parse) = tab.parse_mut() {
+                parse.set_awake(awake);
+                if !awake {
+                    parse.park_if_idle();
+                }
             }
         }
     }
@@ -4290,7 +4495,9 @@ impl App {
         }
         for tab in &mut self.tabs {
             let id = tab.id;
-            tab.live.share_images(cache.clone(), id);
+            if let Some(live) = tab.live_mut() {
+                live.share_images(cache.clone(), id);
+            }
         }
     }
 
@@ -4316,7 +4523,9 @@ impl App {
         let total: usize = self
             .tabs
             .iter()
-            .map(|tab| tab.code.cached_line_bytes() + tab.live.cached_line_bytes())
+            .map(|tab| {
+                tab.code.cached_line_bytes() + tab.live().map_or(0, |live| live.cached_line_bytes())
+            })
             .sum();
         if total <= budget {
             return;
@@ -4327,7 +4536,9 @@ impl App {
                 continue;
             }
             tab.code.release_line_cache();
-            tab.live.release_line_cache();
+            if let Some(live) = tab.live_mut() {
+                live.release_line_cache();
+            }
         }
     }
 
@@ -4335,14 +4546,20 @@ impl App {
         self.sync_parsers();
         self.share_images(ui.ctx());
         let ctx = ui.ctx().clone();
-        let hint = self.tab_mut().live.take_hint();
+        let hint = self.tab_mut().live_mut().and_then(|live| live.take_hint());
         if let Some(hint) = hint {
             self.show_hint(hint);
         }
         // Ctrl+clicks from the last frame, now that the click is over.
         let followed = {
             let tab = self.tab_mut();
-            tab.live.take_follow().or(tab.code.take_follow())
+            let live_follow = tab.live_mut().and_then(|live| live.take_follow());
+            let code_follow = tab.code.take_follow();
+            if tab.is_read_only() {
+                None
+            } else {
+                live_follow.or(code_follow)
+            }
         };
         if let Some(click) = followed {
             self.follow_link(click.at, click.pin);
@@ -4357,14 +4574,33 @@ impl App {
                 self.hint = None;
             }
         }
+        if self.tab().is_read_only() {
+            let tab = self.tab_mut();
+            tab.code.show(ui, &mut tab.doc, None);
+            if tab.code.has_focus(&ctx) {
+                tab.focus = Pane::Code;
+            }
+            let _ = tab.code.take_scrolled();
+            return;
+        }
         match self.mode {
             Mode::Code => {
                 let tab = self.tab_mut();
-                tab.code.show(ui, &mut tab.doc, Some(&mut tab.parse));
+                let Tab {
+                    doc, code, kind, ..
+                } = tab;
+                let TabKind::Markdown { parse, .. } = kind else {
+                    unreachable!("read-only tab returned early");
+                };
+                code.show(ui, doc, Some(parse));
             }
             Mode::Live => {
                 let tab = self.tab_mut();
-                tab.live.show(ui, &mut tab.doc, Some(&mut tab.parse));
+                let Tab { doc, kind, .. } = tab;
+                let TabKind::Markdown { parse, live } = kind else {
+                    unreachable!("read-only tab returned early");
+                };
+                live.show(ui, doc, Some(parse));
             }
             Mode::Split => {
                 let rect = ui.available_rect_before_wrap();
@@ -4375,11 +4611,21 @@ impl App {
                 let right = Rect::from_min_max(pos2(mid + half, rect.top()), rect.max);
                 ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
                     let tab = self.tab_mut();
-                    tab.code.show(ui, &mut tab.doc, Some(&mut tab.parse));
+                    let Tab {
+                        doc, code, kind, ..
+                    } = tab;
+                    let TabKind::Markdown { parse, .. } = kind else {
+                        unreachable!("read-only tab returned early");
+                    };
+                    code.show(ui, doc, Some(parse));
                 });
                 ui.scope_builder(UiBuilder::new().max_rect(right), |ui| {
                     let tab = self.tab_mut();
-                    tab.live.show(ui, &mut tab.doc, Some(&mut tab.parse));
+                    let Tab { doc, kind, .. } = tab;
+                    let TabKind::Markdown { parse, live } = kind else {
+                        unreachable!("read-only tab returned early");
+                    };
+                    live.show(ui, doc, Some(parse));
                 });
                 let hit_half = layout::SPLIT_HIT / 2.0;
                 let hit = Rect::from_min_max(
@@ -4420,27 +4666,36 @@ impl App {
         let mode = self.mode;
         {
             let tab = self.tab_mut();
-            if tab.code.has_focus(&ctx) {
-                tab.focus = Pane::Code;
-            } else if tab.live.has_focus(&ctx) {
-                tab.focus = Pane::Live;
+            let Tab {
+                doc,
+                code,
+                kind,
+                focus,
+                ..
+            } = tab;
+            let TabKind::Markdown { parse, live } = kind else {
+                unreachable!("read-only tab returned early");
+            };
+            if code.has_focus(&ctx) {
+                *focus = Pane::Code;
+            } else if live.has_focus(&ctx) {
+                *focus = Pane::Live;
             }
             // The other pane mirrors the caret and follows the scroll position.
-            let (code_scrolled, live_scrolled) =
-                (tab.code.take_scrolled(), tab.live.take_scrolled());
-            let parse = tab.parse.output();
-            match tab.focus {
-                Pane::Code => tab.live.mirror_selection(tab.code.selection()),
-                Pane::Live => tab.code.mirror_selection(tab.live.selection()),
+            let (code_scrolled, live_scrolled) = (code.take_scrolled(), live.take_scrolled());
+            let parse = parse.output();
+            match *focus {
+                Pane::Code => live.mirror_selection(code.selection()),
+                Pane::Live => code.mirror_selection(live.selection()),
             }
-            if mode == Mode::Split && parse.map.len() == tab.doc.len() {
+            if mode == Mode::Split && parse.map.len() == doc.len() {
                 if code_scrolled {
-                    let pos = tab.code.scroll_pos();
-                    tab.live.set_scroll_pos(&tab.doc, parse, pos);
+                    let pos = code.scroll_pos();
+                    live.set_scroll_pos(doc, parse, pos);
                     ctx.request_repaint();
                 } else if live_scrolled {
-                    let pos = tab.live.scroll_pos(&tab.doc, parse);
-                    tab.code.set_scroll_pos(pos);
+                    let pos = live.scroll_pos(doc, parse);
+                    code.set_scroll_pos(pos);
                     ctx.request_repaint();
                 }
             }
@@ -4494,10 +4749,13 @@ impl App {
             self.find_history_keys(&ctx);
             let selection = self.selection();
             let modal = self.modal_open();
+            let read_only = self.tab().is_read_only();
             let step = {
                 let tab = self.tab_mut();
                 egui::Panel::bottom("find")
-                    .show(ui, |ui| tab.find.show(ui, &mut tab.doc, selection, modal))
+                    .show(ui, |ui| {
+                        tab.find.show(ui, &mut tab.doc, selection, modal, read_only)
+                    })
                     .inner
             };
             if step.closed {
@@ -4552,7 +4810,7 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
-        let settled = self.tab().parse.is_settled();
+        let settled = self.tab().parse().is_none_or(|parse| parse.is_settled());
         let lines = self.tab().doc.line_count();
         let Some(m) = self.measure.as_mut() else {
             return;
@@ -4564,7 +4822,9 @@ impl App {
                 let pos = inkmark_view::ScrollPos { line, frac: 0.0 };
                 let tab = self.tab_mut();
                 tab.code.set_scroll_pos(pos);
-                tab.live.set_scroll_pos(&tab.doc, tab.parse.output(), pos);
+                if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                    live.set_scroll_pos(&tab.doc, parse.output(), pos);
+                }
             }
             measure::Step::Caret(pane) => {
                 let pane = match pane {
@@ -5062,10 +5322,11 @@ mod tests {
             line: 120,
             frac: 0.0,
         };
-        let parse = app.tab().parse.output().clone();
         {
             let tab = app.tab_mut();
-            tab.live.set_scroll_pos(&tab.doc, &parse, pos);
+            if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                live.set_scroll_pos(&tab.doc, parse.output(), pos);
+            }
         }
         app.cycle_mode(&ctx);
         assert!(app.mode == Mode::Split);
@@ -5245,7 +5506,7 @@ mod tests {
         drive(&ctx, &mut app, &mut time, vec![]);
         assert!(!layout_path.exists(), "a frame wrote the layout");
         assert!(app.mode == Mode::Split);
-        assert!(app.tab().code.show_minimap && app.tab().live.show_minimap);
+        assert!(app.tab().code.show_minimap && app.tab().live().unwrap().show_minimap);
 
         drive(
             &ctx,
@@ -5261,7 +5522,7 @@ mod tests {
             vec![shortcut(egui::Key::M, egui::Modifiers::COMMAND)],
         );
         assert!(!app.tab().code.show_minimap);
-        assert!(app.tab().live.show_minimap);
+        assert!(app.tab().live().unwrap().show_minimap);
         let stored = fs::read_to_string(&layout_path).unwrap();
         assert!(stored.starts_with("code\n0\n1\n"), "{stored}");
 
@@ -5269,7 +5530,7 @@ mod tests {
         let mut app = App::with_recent(&ctx, None, recent::Recent::from_store(Some(store.clone())));
         assert!(app.mode == Mode::Code && app.tab().focus == Pane::Code);
         assert!(!app.tab().code.show_minimap);
-        assert!(app.tab().live.show_minimap);
+        assert!(app.tab().live().unwrap().show_minimap);
 
         // Ctrl+2 leaves code-only and shows the live pane.
         drive(
@@ -5285,12 +5546,12 @@ mod tests {
             &mut time,
             vec![shortcut(egui::Key::M, egui::Modifiers::COMMAND)],
         );
-        assert!(!app.tab().code.show_minimap && !app.tab().live.show_minimap);
+        assert!(!app.tab().code.show_minimap && !app.tab().live().unwrap().show_minimap);
 
         let ctx = egui::Context::default();
         let app = App::with_recent(&ctx, None, recent::Recent::from_store(Some(store)));
         assert!(app.mode == Mode::Live && app.tab().focus == Pane::Live);
-        assert!(!app.tab().code.show_minimap && !app.tab().live.show_minimap);
+        assert!(!app.tab().code.show_minimap && !app.tab().live().unwrap().show_minimap);
     }
 
     #[test]
@@ -5388,7 +5649,7 @@ mod tests {
         assert_eq!(reloaded.layout.code_fraction, fraction);
         assert_eq!(reloaded.layout.outline_width, outline_width);
         assert!(reloaded.mode == Mode::Split);
-        assert!(reloaded.tab().code.show_minimap && reloaded.tab().live.show_minimap);
+        assert!(reloaded.tab().code.show_minimap && reloaded.tab().live().unwrap().show_minimap);
     }
 
     #[test]
@@ -5995,7 +6256,7 @@ mod tests {
     /// Frames until the parse is in and any jump from a followed link is done.
     fn settle(ctx: &egui::Context, app: &mut App, time: &mut f64) {
         let start = Instant::now();
-        while !app.tab().parse.is_settled() || app.pending_jump.is_some() {
+        while !app.tab().parse().unwrap().is_settled() || app.pending_jump.is_some() {
             drive(ctx, app, time, vec![]);
             assert!(start.elapsed() < Duration::from_secs(5), "never settled");
             std::thread::sleep(Duration::from_millis(2));
@@ -6442,7 +6703,7 @@ mod tests {
             vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
         );
         let note = offset_of(&app, "The source");
-        assert_eq!(app.tab().live.selection().head, note);
+        assert_eq!(app.tab().live().unwrap().selection().head, note);
         assert_eq!(app.tab().code.selection().head, note);
     }
 
@@ -6693,7 +6954,14 @@ mod tests {
 
         fn settle(&mut self) {
             let start = Instant::now();
-            while !self.app.tab().parse.is_settled() || self.app.pending_jump.is_some() {
+            while self
+                .app
+                .tabs
+                .get(self.app.active)
+                .and_then(Tab::parse)
+                .is_some_and(|parse| !parse.is_settled())
+                || self.app.pending_jump.is_some()
+            {
                 self.frame(vec![]);
                 assert!(start.elapsed() < Duration::from_secs(5));
                 std::thread::sleep(Duration::from_millis(2));
@@ -6798,8 +7066,9 @@ mod tests {
         let live = run
             .app
             .tab()
-            .live
-            .scroll_pos(&run.app.tab().doc, run.app.tab().parse.output())
+            .live()
+            .unwrap()
+            .scroll_pos(&run.app.tab().doc, run.app.tab().parse().unwrap().output())
             .line;
         let x = 1000.0 - 10.0 - inkmark_minimap::WIDTH / 2.0;
         // Right pane's minimap, at the screen edge. Left pane's is near the split.
@@ -6838,8 +7107,9 @@ mod tests {
         let bar = run
             .app
             .tab()
-            .live
-            .scroll_pos(&run.app.tab().doc, run.app.tab().parse.output())
+            .live()
+            .unwrap()
+            .scroll_pos(&run.app.tab().doc, run.app.tab().parse().unwrap().output())
             .line;
         assert!(
             notch >= before + 4,
@@ -6890,7 +7160,7 @@ mod tests {
             run.frame(vec![]);
         }
         let lines = run.app.tab().doc.line_count();
-        let height = run.app.tab().live.content_height();
+        let height = run.app.tab().live().unwrap().content_height();
         run.app
             .tab_mut()
             .code
@@ -6905,8 +7175,9 @@ mod tests {
                 frac: 0.0,
             };
             let doc_lines = tab.doc.line_count();
-            let parse = tab.parse.output().clone();
-            tab.live.set_scroll_pos(&tab.doc, &parse, pos);
+            if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                live.set_scroll_pos(&tab.doc, parse.output(), pos);
+            }
             let _ = doc_lines;
         }
         for _ in 0..5 {
@@ -6916,11 +7187,12 @@ mod tests {
         let live = run
             .app
             .tab()
-            .live
-            .scroll_pos(&run.app.tab().doc, run.app.tab().parse.output())
+            .live()
+            .unwrap()
+            .scroll_pos(&run.app.tab().doc, run.app.tab().parse().unwrap().output())
             .line;
-        let top = run.app.tab().live.view_top();
-        let height_after = run.app.tab().live.content_height();
+        let top = run.app.tab().live().unwrap().view_top();
+        let height_after = run.app.tab().live().unwrap().content_height();
         assert!(
             code > 40 && live > 40,
             "lines {lines} height {height:.0} after {height_after:.0} code {code} live {live} top {top:?}"
@@ -6931,12 +7203,13 @@ mod tests {
             .set_scroll_pos(inkmark_view::ScrollPos { line: 0, frac: 0.0 });
         {
             let tab = run.app.tab_mut();
-            let parse = tab.parse.output().clone();
-            tab.live.set_scroll_pos(
-                &tab.doc,
-                &parse,
-                inkmark_view::ScrollPos { line: 0, frac: 0.0 },
-            );
+            if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                live.set_scroll_pos(
+                    &tab.doc,
+                    parse.output(),
+                    inkmark_view::ScrollPos { line: 0, frac: 0.0 },
+                );
+            }
         }
         for _ in 0..3 {
             run.frame(vec![]);
@@ -6996,8 +7269,9 @@ mod tests {
         let live_line = run
             .app
             .tab()
-            .live
-            .scroll_pos(&run.app.tab().doc, run.app.tab().parse.output())
+            .live()
+            .unwrap()
+            .scroll_pos(&run.app.tab().doc, run.app.tab().parse().unwrap().output())
             .line;
         let code_line = run.app.tab().code.scroll_pos().line;
         assert!(
@@ -8010,7 +8284,7 @@ mod tests {
             asked.borrow_mut().push(alias.to_owned());
             None
         });
-        assert_eq!(app.tab().live.font_size, 20.0);
+        assert_eq!(app.tab().live().unwrap().font_size, 20.0);
         assert_eq!(app.tab().code.font_size, CODE_SIZE);
         assert!(
             app.error.as_deref().unwrap().contains("No Such Mono 123"),
@@ -8029,7 +8303,7 @@ mod tests {
         app.apply_settings_from(Some(&config), |_| None);
         assert!(app.error.as_deref().unwrap().contains("code_size"));
         assert_eq!(
-            app.tab().live.font_size,
+            app.tab().live().unwrap().font_size,
             20.0,
             "a bad file keeps the last good settings"
         );
@@ -8064,7 +8338,10 @@ mod tests {
                 .contains("using the system font")
         );
         // Line height follows the size.
-        assert_eq!(app.tab().live.line_height, (24.0 * TEXT_LINE).round());
+        assert_eq!(
+            app.tab().live().unwrap().line_height,
+            (24.0 * TEXT_LINE).round()
+        );
         assert_eq!(app.tab().code.line_height, 21.0);
 
         // Fixed: the settings' own error goes away.
@@ -8091,12 +8368,12 @@ mod tests {
                     .unwrap()
                     .contains("keeping the previous")
             );
-            assert_eq!(app.tab().live.font_size, 24.0);
+            assert_eq!(app.tab().live().unwrap().font_size, 24.0);
         }
         // A deleted file means defaults.
         fs::remove_file(&config).unwrap();
         app.apply_settings_from(Some(&config), system);
-        assert_eq!(app.tab().live.font_size, TEXT_SIZE);
+        assert_eq!(app.tab().live().unwrap().font_size, TEXT_SIZE);
         assert!(app.error.is_none());
     }
 
@@ -8172,7 +8449,7 @@ mod tests {
         // and bold stays on Ctrl+B.
         fs::write(&config, "[font]\ntext_size = 20\n[keys]\nbold = \"nope\"\n").unwrap();
         r.app.apply_settings_from(Some(&config), |_| None);
-        assert_eq!(r.app.tab().live.font_size, 20.0);
+        assert_eq!(r.app.tab().live().unwrap().font_size, 20.0);
         assert!(
             r.app.error.as_deref().unwrap().contains("keys.bold"),
             "{:?}",
@@ -8253,7 +8530,7 @@ mod tests {
             offset: 0,
         });
         r.app.tab_mut().focus = Pane::Live;
-        r.app.tab_mut().live.request_focus(&r.ctx);
+        r.app.tab_mut().live_mut().unwrap().request_focus(&r.ctx);
         r.app.jump_to(text(&r.app).find('d').unwrap());
         r.frame(vec![]);
         r.key(
@@ -8400,18 +8677,30 @@ mod tests {
 
         run.click_text("Beta");
         assert_eq!(run.app.tab().code.selection(), Selection::caret(beta));
-        assert_eq!(run.app.tab().live.selection(), Selection::caret(beta));
+        assert_eq!(
+            run.app.tab().live().unwrap().selection(),
+            Selection::caret(beta)
+        );
 
         run.click_text("Alpha");
         assert_eq!(run.app.tab().code.selection(), Selection::caret(alpha));
-        assert_eq!(run.app.tab().live.selection(), Selection::caret(alpha));
+        assert_eq!(
+            run.app.tab().live().unwrap().selection(),
+            Selection::caret(alpha)
+        );
 
         run.key(egui::Key::ArrowLeft, egui::Modifiers::ALT);
         assert_eq!(run.app.tab().code.selection(), Selection::caret(beta));
-        assert_eq!(run.app.tab().live.selection(), Selection::caret(beta));
+        assert_eq!(
+            run.app.tab().live().unwrap().selection(),
+            Selection::caret(beta)
+        );
         run.key(egui::Key::ArrowLeft, egui::Modifiers::ALT);
         assert_eq!(run.app.tab().code.selection(), Selection::caret(start));
-        assert_eq!(run.app.tab().live.selection(), Selection::caret(start));
+        assert_eq!(
+            run.app.tab().live().unwrap().selection(),
+            Selection::caret(start)
+        );
 
         run.click_text("Beta");
         run.frame(vec![egui::Event::Text("Q".into())]);
@@ -8651,7 +8940,7 @@ mod tests {
         // The live pane gets its own focus back, lock included.
         run.app.focus_pane(&run.ctx, Pane::Live);
         run.frame(vec![]);
-        assert!(run.app.tab().live.has_focus(&run.ctx));
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
         run.key(egui::Key::F1, egui::Modifiers::NONE);
         assert!(run.app.show_keys);
         run.frame(vec![]);
@@ -8659,17 +8948,17 @@ mod tests {
             run.ctx
                 .memory(|m| m.has_focus(egui::Id::unique("keys_filter")))
         );
-        assert!(!run.app.tab().live.has_focus(&run.ctx));
+        assert!(!run.app.tab().live().unwrap().has_focus(&run.ctx));
         run.key(egui::Key::F1, egui::Modifiers::NONE);
         assert!(!run.app.show_keys);
-        assert!(run.app.tab().live.has_focus(&run.ctx));
-        let before = run.app.tab().live.selection();
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
+        let before = run.app.tab().live().unwrap().selection();
         run.key(egui::Key::ArrowRight, egui::Modifiers::NONE);
-        assert!(run.app.tab().live.has_focus(&run.ctx));
-        assert_ne!(run.app.tab().live.selection(), before);
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
+        assert_ne!(run.app.tab().live().unwrap().selection(), before);
         run.frame(vec![egui::Event::Text("Q".into())]);
         assert!(text(&run.app).contains('Q'));
-        assert!(run.app.tab().live.has_focus(&run.ctx));
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
     }
 
     /// Escape closes the list even when config binds it to an app action.
@@ -8831,7 +9120,7 @@ mod tests {
         // The live pane gets its own focus back, lock included.
         run.app.focus_pane(&run.ctx, Pane::Live);
         run.frame(vec![]);
-        assert!(run.app.tab().live.has_focus(&run.ctx));
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
         run.key(egui::Key::Slash, shift);
         assert!(run.app.show_syntax);
         for _ in 0..4 {
@@ -8843,17 +9132,17 @@ mod tests {
             }
             run.frame(vec![]);
         }
-        assert!(!run.app.tab().live.has_focus(&run.ctx));
+        assert!(!run.app.tab().live().unwrap().has_focus(&run.ctx));
         run.key(egui::Key::Escape, egui::Modifiers::NONE);
         assert!(!run.app.show_syntax);
-        assert!(run.app.tab().live.has_focus(&run.ctx));
-        let before = run.app.tab().live.selection();
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
+        let before = run.app.tab().live().unwrap().selection();
         run.key(egui::Key::ArrowRight, egui::Modifiers::NONE);
-        assert!(run.app.tab().live.has_focus(&run.ctx));
-        assert_ne!(run.app.tab().live.selection(), before);
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
+        assert_ne!(run.app.tab().live().unwrap().selection(), before);
         run.frame(vec![egui::Event::Text("Q".into())]);
         assert!(text(&run.app).contains('Q'));
-        assert!(run.app.tab().live.has_focus(&run.ctx));
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
 
         // Listed in the key-binding overlay.
         run.key(egui::Key::F1, egui::Modifiers::NONE);
@@ -8873,7 +9162,7 @@ mod tests {
         assert!(run.text_rect("Toggle bold").is_none());
         run.key(egui::Key::Escape, egui::Modifiers::NONE);
         assert!(!run.app.show_keys);
-        assert!(run.app.tab().live.has_focus(&run.ctx));
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
 
         // Escape closes the sheet and does not Save, even when Save is Escape.
         run.app.focus_pane(&run.ctx, Pane::Code);
@@ -9248,7 +9537,8 @@ mod tests {
         let path = dir.path().join("notes.md");
         fs::write(&path, "intro\n\n#\n\nbody\n").unwrap();
         let mut run = Run::new(dir.path(), Some(path));
-        let found = inkmark_parse::headings(&run.app.tab().doc, run.app.tab().parse.output());
+        let found =
+            inkmark_parse::headings(&run.app.tab().doc, run.app.tab().parse().unwrap().output());
         assert_eq!(found[0].text, "");
         run.click_text("Empty heading");
         assert_eq!(
@@ -9256,7 +9546,7 @@ mod tests {
             Selection::caret(found[0].offset)
         );
         assert_eq!(
-            run.app.tab().live.selection(),
+            run.app.tab().live().unwrap().selection(),
             Selection::caret(found[0].offset)
         );
     }
@@ -9311,12 +9601,18 @@ mod tests {
         run.key(egui::Key::Enter, egui::Modifiers::NONE);
         run.frame(vec![]);
         assert_eq!(run.app.tab().code.selection(), Selection::caret(two));
-        assert_eq!(run.app.tab().live.selection(), Selection::caret(two));
+        assert_eq!(
+            run.app.tab().live().unwrap().selection(),
+            Selection::caret(two)
+        );
         assert!(run.text_rect("Go to line").is_none());
 
         run.key(egui::Key::ArrowLeft, egui::Modifiers::ALT);
         assert_eq!(run.app.tab().code.selection(), Selection::caret(0));
-        assert_eq!(run.app.tab().live.selection(), Selection::caret(0));
+        assert_eq!(
+            run.app.tab().live().unwrap().selection(),
+            Selection::caret(0)
+        );
 
         run.key(egui::Key::G, egui::Modifiers::COMMAND);
         run.frame(vec![]);
@@ -9325,7 +9621,10 @@ mod tests {
         run.click_text("Go");
         run.frame(vec![]);
         assert_eq!(run.app.tab().code.selection(), Selection::caret(three));
-        assert_eq!(run.app.tab().live.selection(), Selection::caret(three));
+        assert_eq!(
+            run.app.tab().live().unwrap().selection(),
+            Selection::caret(three)
+        );
     }
 
     #[test]
@@ -9357,7 +9656,7 @@ mod tests {
         fs::write(&path, src).unwrap();
         let mut run = Run::new(dir.path(), Some(path));
         assert!(run.app.tab().code.measured_height(1) > 0.0);
-        assert!(run.app.tab().live.measured_height(1) > 0.0);
+        assert!(run.app.tab().live().unwrap().measured_height(1) > 0.0);
 
         run.click_code_mark("▾");
         let hidden = run.app.tab().code.hidden_ranges().to_vec();
@@ -9368,7 +9667,7 @@ mod tests {
         assert!(hidden[0].start <= body && inner < hidden[0].end);
         assert_eq!(hidden[0].end, gamma);
         assert_eq!(run.app.tab().code.measured_height(1), 0.0);
-        assert!(run.app.tab().live.measured_height(1) > 0.0);
+        assert!(run.app.tab().live().unwrap().measured_height(1) > 0.0);
         assert_eq!(text(&run.app), src);
 
         run.app.tab().code.request_focus(&run.ctx);
@@ -9389,7 +9688,10 @@ mod tests {
         run.key(egui::Key::Enter, egui::Modifiers::NONE);
         run.frame(vec![]);
         assert_eq!(run.app.tab().code.selection(), Selection::caret(inner));
-        assert_eq!(run.app.tab().live.selection(), Selection::caret(inner));
+        assert_eq!(
+            run.app.tab().live().unwrap().selection(),
+            Selection::caret(inner)
+        );
         assert!(
             run.app
                 .tab()
@@ -9402,7 +9704,7 @@ mod tests {
         );
         let shown = run.app.tab().doc.byte_to_line(inner);
         assert!(run.app.tab().code.measured_height(shown) > 0.0);
-        assert!(run.app.tab().live.measured_height(shown) > 0.0);
+        assert!(run.app.tab().live().unwrap().measured_height(shown) > 0.0);
 
         run.click_code_mark("▾");
         assert!(!run.app.tab().code.hidden_ranges().is_empty());
@@ -9508,7 +9810,7 @@ mod tests {
         run.key(egui::Key::D, egui::Modifiers::COMMAND);
         let word = run.app.tab().code.selection().range();
         assert_eq!(&text(&run.app)[word.clone()], "one");
-        assert_eq!(run.app.tab().live.selection().range(), word);
+        assert_eq!(run.app.tab().live().unwrap().selection().range(), word);
 
         run.key(
             egui::Key::P,
@@ -9516,7 +9818,7 @@ mod tests {
         );
         let para = run.app.tab().code.selection().range();
         assert_eq!(&text(&run.app)[para.clone()], "one two\n");
-        assert_eq!(run.app.tab().live.selection().range(), para);
+        assert_eq!(run.app.tab().live().unwrap().selection().range(), para);
 
         let open = text(&run.app).find('[').unwrap();
         let close = text(&run.app).find(']').unwrap();
@@ -9527,7 +9829,10 @@ mod tests {
             egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
         );
         assert_eq!(run.app.tab().code.selection(), Selection::caret(close));
-        assert_eq!(run.app.tab().live.selection(), Selection::caret(close));
+        assert_eq!(
+            run.app.tab().live().unwrap().selection(),
+            Selection::caret(close)
+        );
         run.key(
             egui::Key::Backslash,
             egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
@@ -9543,7 +9848,10 @@ mod tests {
             egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
         );
         assert_eq!(text(&run.app), src);
-        assert_eq!(run.app.tab().live.selection(), Selection::caret(open));
+        assert_eq!(
+            run.app.tab().live().unwrap().selection(),
+            Selection::caret(open)
+        );
         assert_eq!(run.app.tab().code.selection(), Selection::caret(open));
     }
 
@@ -9579,7 +9887,10 @@ mod tests {
         );
         run.frame(vec![]);
         assert_eq!(run.app.tab().code.selection(), Selection::caret(close));
-        assert_eq!(run.app.tab().live.selection(), Selection::caret(close));
+        assert_eq!(
+            run.app.tab().live().unwrap().selection(),
+            Selection::caret(close)
+        );
         assert!(
             run.app
                 .tab()
@@ -9646,9 +9957,9 @@ mod tests {
         app.tab_mut().code.font_size = 18.0;
         app.tab_mut().code.line_height = 30.0;
         app.tab_mut().code.show_minimap = false;
-        app.tab_mut().live.font_size = 19.0;
-        app.tab_mut().live.line_height = 31.0;
-        app.tab_mut().live.show_minimap = false;
+        app.tab_mut().live_mut().unwrap().font_size = 19.0;
+        app.tab_mut().live_mut().unwrap().line_height = 31.0;
+        app.tab_mut().live_mut().unwrap().show_minimap = false;
         app.keys.set(
             Action::Bold,
             vec![keys::Chord::parse("Ctrl+Shift+U").unwrap()],
@@ -9660,19 +9971,22 @@ mod tests {
         assert_eq!(new.code.font_size, 18.0);
         assert_eq!(new.code.line_height, 30.0);
         assert!(!new.code.show_minimap);
-        assert_eq!(new.live.font_size, 19.0);
-        assert_eq!(new.live.line_height, 31.0);
-        assert!(!new.live.show_minimap);
+        assert_eq!(new.live().unwrap().font_size, 19.0);
+        assert_eq!(new.live().unwrap().line_height, 31.0);
+        assert!(!new.live().unwrap().show_minimap);
         assert_eq!(new.code.keys(), &app.keys);
-        assert_eq!(new.live.keys(), &app.keys);
+        assert_eq!(new.live().unwrap().keys(), &app.keys);
         assert_eq!(new.code.keys().shortcut_text(Action::Bold), "Ctrl+Shift+U");
         assert_eq!(
             app.tabs[0].code.keys().shortcut_text(Action::Bold),
             "Ctrl+Shift+U"
         );
         assert_ne!(app.tabs[0].code.id(), app.tabs[1].code.id());
-        assert_ne!(app.tabs[0].live.id(), app.tabs[1].live.id());
-        assert_ne!(app.tabs[0].code.id(), app.tabs[0].live.id());
+        assert_ne!(
+            app.tabs[0].live().unwrap().id(),
+            app.tabs[1].live().unwrap().id()
+        );
+        assert_ne!(app.tabs[0].code.id(), app.tabs[0].live().unwrap().id());
         assert!(!new.preview);
     }
 
@@ -10097,10 +10411,9 @@ mod tests {
                 frac: 0.0,
             };
             tab.code.set_scroll_pos(pos);
-            let Tab {
-                doc, parse, live, ..
-            } = tab;
-            live.set_scroll_pos(doc, parse.output(), pos);
+            if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                live.set_scroll_pos(&tab.doc, parse.output(), pos);
+            }
         }
         r.app.request_open(b.clone());
         r.settle();
@@ -10112,13 +10425,14 @@ mod tests {
         r.click_tab("a.md");
         r.settle();
         assert_eq!(r.app.tab().code.selection().head, caret);
-        assert_eq!(r.app.tab().live.selection().head, caret);
+        assert_eq!(r.app.tab().live().unwrap().selection().head, caret);
         assert_eq!(r.app.tab().code.scroll_pos().line, 10);
         assert_eq!(
             r.app
                 .tab()
-                .live
-                .scroll_pos(&r.app.tab().doc, r.app.tab().parse.output())
+                .live()
+                .unwrap()
+                .scroll_pos(&r.app.tab().doc, r.app.tab().parse().unwrap().output())
                 .line,
             10
         );
@@ -10441,10 +10755,9 @@ mod tests {
         {
             let tab = app.tab_mut();
             tab.code.set_scroll_pos(scroll);
-            let Tab {
-                doc, parse, live, ..
-            } = tab;
-            live.set_scroll_pos(doc, parse.output(), scroll);
+            if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                live.set_scroll_pos(&tab.doc, parse.output(), scroll);
+            }
         }
         app.remember_session();
 
@@ -10461,13 +10774,14 @@ mod tests {
         assert!(!app.tabs[0].preview);
         assert!(app.tabs[1].preview);
         assert_eq!(app.tab().code.selection().head, caret);
-        assert_eq!(app.tab().live.selection().head, caret);
+        assert_eq!(app.tab().live().unwrap().selection().head, caret);
         assert_eq!(app.tab().code.scroll_pos().line, 1);
         assert!((app.tab().code.scroll_pos().frac - 0.5).abs() < 0.001);
         assert_eq!(
             app.tab()
-                .live
-                .scroll_pos(&app.tab().doc, app.tab().parse.output())
+                .live()
+                .unwrap()
+                .scroll_pos(&app.tab().doc, app.tab().parse().unwrap().output())
                 .line,
             1
         );
@@ -10680,10 +10994,9 @@ mod tests {
                 frac: 0.25,
             };
             tab.code.set_scroll_pos(pos);
-            let Tab {
-                doc, parse, live, ..
-            } = tab;
-            live.set_scroll_pos(doc, parse.output(), pos);
+            if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                live.set_scroll_pos(&tab.doc, parse.output(), pos);
+            }
         }
         run.key(egui::Key::W, egui::Modifiers::COMMAND);
         assert!(same_file(run.app.tab().doc.path().unwrap(), &b));
@@ -10825,7 +11138,7 @@ mod tests {
         assert!(run.app.tabs[1].code.cached_line_bytes() > 0);
         run.app.trim_background_line_caches_over(0);
         assert_eq!(run.app.tabs[0].code.cached_line_bytes(), 0);
-        assert_eq!(run.app.tabs[0].live.cached_line_bytes(), 0);
+        assert_eq!(run.app.tabs[0].live().unwrap().cached_line_bytes(), 0);
         assert!(run.app.tabs[1].code.cached_line_bytes() > 0);
         // Under the real budget the background cache stays, so a switch
         // paints lines that were already shaped.
@@ -10873,13 +11186,13 @@ mod tests {
         run.app.open_tab(long, true);
         run.settle();
         run.frame(vec![]);
-        let long_rev = run.app.tab().parse.revision();
+        let long_rev = run.app.tab().parse().unwrap().revision();
         assert_eq!(run.app.outline.rows().len(), 2);
 
         run.app.open_tab(short, true);
         run.settle();
         run.frame(vec![]);
-        assert_eq!(run.app.tab().parse.revision(), long_rev);
+        assert_eq!(run.app.tab().parse().unwrap().revision(), long_rev);
         assert_eq!(run.app.outline.rows().len(), 1);
         assert_eq!(run.app.outline.rows()[0].text, "Short");
 
@@ -10935,7 +11248,7 @@ mod tests {
         let mut app = app(dir.path(), None);
         type_into(&mut app, "first\n");
         let first_id = app.tab().id;
-        app.push_tab(Document::default());
+        app.push_tab(Document::default(), false);
         type_into(&mut app, "second\n");
         let second_id = app.tab().id;
         assert_ne!(first_id, second_id);
@@ -11386,5 +11699,186 @@ mod tests {
         assert!(!matches!(app.tabs[0].disk, Some(Banner::DiskMissing)));
         assert!(matches!(app.tabs[1].banner, Some(Banner::DiskMissing)));
         assert!(matches!(app.tabs[1].disk, Some(Banner::DiskMissing)));
+    }
+
+    #[test]
+    fn sidebar_show_all_opens_json_in_read_only_preview_and_double_click_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let cfg = dir.path().join("config.json");
+        fs::write(&note, "# Title\n\nhello\n").unwrap();
+        fs::write(&cfg, "{\n  \"name\": \"inkmark\"\n}\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(note.clone()));
+        run.app.sidebar.visible = true;
+        run.frame(vec![]);
+        run.frame(vec![]);
+
+        assert!(!run.app.browser.show_all());
+        assert!(run.text_rect("config.json").is_none());
+
+        run.click_text("All files");
+        assert!(run.app.browser.show_all());
+        let at_cfg = run.row_center(&cfg);
+        run.click_pos(at_cfg, egui::PointerButton::Primary);
+        assert_eq!(run.app.tabs.len(), 2);
+        assert_eq!(run.app.tab().doc.path(), Some(cfg.as_path()));
+        assert!(run.app.tab().preview);
+        assert!(run.app.tab().is_read_only());
+        assert!(run.app.tab().parse().is_none());
+        assert!(run.app.tab().live().is_none());
+        assert!(run.app.tab().code.read_only);
+
+        run.click_pos(at_cfg, egui::PointerButton::Primary);
+        run.click_pos(at_cfg, egui::PointerButton::Primary);
+        assert_eq!(run.app.tab().doc.path(), Some(cfg.as_path()));
+        assert!(!run.app.tab().preview);
+        assert!(run.app.tab().is_read_only());
+    }
+
+    #[test]
+    fn read_only_tab_renders_full_width_and_preserves_markdown_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let cfg = dir.path().join("config.json");
+        fs::write(&note, "# Heading\n\nbody\n").unwrap();
+        fs::write(&cfg, "{\"key\": \"value\"}\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(note.clone()));
+        run.app.sidebar.visible = false;
+        run.app.layout.outline_visible = false;
+        run.app.mode = Mode::Split;
+        run.settle();
+
+        run.app.open_tab(cfg.clone(), true);
+        run.frame(vec![]);
+        run.frame(vec![]);
+
+        assert!(run.app.tab().is_read_only());
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+        assert_eq!(run.app.mode, Mode::Split);
+        assert!(run.app.tab().code.has_focus(&run.ctx));
+
+        run.click_tab("note.md");
+        run.settle();
+        assert!(!run.app.tab().is_read_only());
+        assert_eq!(run.app.mode, Mode::Split);
+
+        run.app.mode = Mode::Live;
+        run.app.focus_pane(&run.ctx.clone(), Pane::Live);
+        run.frame(vec![]);
+        run.click_tab("config.json");
+        run.frame(vec![]);
+        assert!(run.app.tab().is_read_only());
+        assert_eq!(run.app.mode, Mode::Live);
+        run.click_tab("note.md");
+        run.settle();
+        assert!(!run.app.tab().is_read_only());
+        assert_eq!(run.app.mode, Mode::Live);
+    }
+
+    #[test]
+    fn read_only_tab_blocks_edits_save_replace_and_mode_keys_but_allows_find_copy_and_empty_outline()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let cfg = dir.path().join("config.json");
+        let original = "{\n  \"alpha\": \"beta\",\n  \"gamma\": \"alpha\"\n}\n";
+        fs::write(&note, "# Heading One\n\n## Heading Two\n").unwrap();
+        fs::write(&cfg, original).unwrap();
+
+        let mut run = Run::new(dir.path(), Some(note.clone()));
+        run.app.layout.outline_visible = true;
+        run.app.mode = Mode::Split;
+        run.settle();
+        assert_eq!(run.app.outline.rows().len(), 2);
+
+        let (hook, dialog_kinds) = mpsc::channel();
+        run.app.dialog_hook = Some(hook);
+
+        run.app.open_tab(cfg.clone(), true);
+        run.frame(vec![]);
+        run.frame(vec![]);
+
+        assert!(run.text_rect("read-only").is_some());
+        assert!(run.app.outline.rows().is_empty());
+        assert!(run.text_rect("No headings").is_some());
+
+        let cmd = egui::Modifiers::COMMAND;
+        let cmd_shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        run.key(egui::Key::S, cmd);
+        run.key(egui::Key::S, cmd_shift);
+        assert!(dialog_kinds.try_recv().is_err());
+
+        run.key(egui::Key::H, cmd);
+        assert!(!run.app.find_open);
+
+        run.key(egui::Key::E, cmd);
+        assert_eq!(run.app.mode, Mode::Split);
+        run.key(egui::Key::Num1, cmd);
+        assert_eq!(run.app.mode, Mode::Split);
+        run.key(egui::Key::Num2, cmd);
+        assert_eq!(run.app.mode, Mode::Split);
+
+        run.frame(vec![egui::Event::Text("mutated".into())]);
+        assert_eq!(text(&run.app), original);
+        assert!(!run.app.tab().doc.is_dirty());
+
+        let ctx = run.ctx.clone();
+        run.app.insert_snippet(&ctx, "**bold**");
+        assert_eq!(text(&run.app), original);
+        assert!(!run.app.tab().doc.is_dirty());
+
+        run.key(egui::Key::F, cmd);
+        run.frame(vec![]);
+        assert!(run.app.find_open);
+        assert!(run.text_rect("Replace").is_none());
+        run.frame(vec![egui::Event::Text("alpha".into())]);
+        run.frame(vec![]);
+        assert_eq!(run.app.tab().find.match_count(), 2);
+        let first_sel = run.app.selection().range();
+        assert_eq!(run.app.tab().doc.slice(first_sel.clone()), "alpha");
+
+        run.key(egui::Key::Escape, egui::Modifiers::NONE);
+        run.frame(vec![]);
+        assert!(!run.app.find_open);
+        run.frame(vec![egui::Event::Copy]);
+        let copied =
+            run.out.platform_output.commands.iter().any(
+                |cmd| matches!(cmd, egui::OutputCommand::CopyText(copied) if copied == "alpha"),
+            );
+        assert!(copied, "expected Ctrl+C / Copy to copy selected text");
+        assert_eq!(text(&run.app), original);
+        assert!(!run.app.tab().doc.is_dirty());
+    }
+
+    #[test]
+    fn opening_missing_or_invalid_utf8_preview_text_sets_error_without_creating_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        fs::write(&note, "hello\n").unwrap();
+
+        let missing = dir.path().join("missing.json");
+        let binary = dir.path().join("binary.json");
+        fs::write(&binary, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+
+        let mut app = app(dir.path(), Some(note.clone()));
+        assert_eq!(app.tabs.len(), 1);
+
+        app.open_tab(missing.clone(), true);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tab().doc.path(), Some(note.as_path()));
+        let err = app.error.as_deref().unwrap_or("");
+        assert!(err.contains("missing.json"), "unexpected error: {err:?}");
+
+        app.error = None;
+        app.open_tab(binary.clone(), true);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tab().doc.path(), Some(note.as_path()));
+        let err = app.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("UTF-8") || err.contains("binary.json"),
+            "unexpected error: {err:?}"
+        );
     }
 }
