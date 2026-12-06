@@ -1863,21 +1863,19 @@ impl App {
         ctx.request_repaint_after(DISK_CHECK_INTERVAL);
     }
 
-    /// Every open file, not only the one on screen. A clean background file
-    /// with no disk alert is re-read. One already marked missing or changed
-    /// keeps the buffer, so a path that comes back does not throw away the
-    /// only remaining copy. A dirty one keeps its text and is marked. The
-    /// banner appears when that tab is showing.
     fn poll_tabs_on_disk(&mut self) {
         let active = self.active;
         for index in 0..self.tabs.len() {
             let status = self.tabs[index].doc.disk_status();
             let dirty = self.tabs[index].doc.is_dirty();
+            let read_only = self.tabs[index].is_read_only();
             match status {
                 Ok(DiskStatus::Modified)
-                    if !dirty && index != active && self.tabs[index].disk.is_none() =>
+                    if !dirty
+                        && (index != active || read_only)
+                        && self.tabs[index].disk.is_none() =>
                 {
-                    self.reload_background(index);
+                    self.reload_silently(index);
                 }
                 Ok(DiskStatus::Modified) => {
                     self.tabs[index].disk = Some(Banner::DiskChanged);
@@ -1905,10 +1903,7 @@ impl App {
         }
     }
 
-    /// Re-reads a tab that is not showing. Its text matched the last save,
-    /// so the new bytes replace it. The caret and scroll line stay, clamped
-    /// to the new text. A failure leaves the buffer and a mark.
-    fn reload_background(&mut self, index: usize) {
+    fn reload_silently(&mut self, index: usize) {
         let Some(path) = self.tabs[index].doc.path().map(|path| path.to_path_buf()) else {
             return;
         };
@@ -1958,12 +1953,21 @@ impl App {
                     let pos = clamp_scroll(live_scroll, lines);
                     live.set_scroll_pos(&tab.doc, parse.output(), pos);
                 }
+                if index == self.active {
+                    self.remember_epoch();
+                }
             }
             Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.tabs[index].disk = Some(Banner::DiskMissing);
+                if index == self.active {
+                    self.tabs[index].banner = Some(Banner::DiskMissing);
+                }
             }
             Err(_) => {
                 self.tabs[index].disk = Some(Banner::DiskChanged);
+                if index == self.active {
+                    self.tabs[index].banner = Some(Banner::DiskChanged);
+                }
             }
         }
     }
@@ -2686,7 +2690,12 @@ impl App {
                 }
             }
             Banner::DiskMissing => {
-                ui.label("This file was deleted or moved. Saving will recreate it.");
+                let message = if self.tab().is_read_only() {
+                    "This file was deleted or moved."
+                } else {
+                    "This file was deleted or moved. Saving will recreate it."
+                };
+                ui.label(message);
                 if ui.button("Dismiss").clicked() {
                     action = Some("keep");
                 }
@@ -12037,7 +12046,7 @@ mod tests {
         app.tabs[bg_index].kind =
             app.make_markdown_kind(app.tabs[bg_index].id, &app.tabs[bg_index].doc);
         app.tabs[bg_index].code.read_only = false;
-        app.reload_background(bg_index);
+        app.reload_silently(bg_index);
         assert!(app.tabs[bg_index].is_read_only());
         assert!(app.tabs[bg_index].code.read_only);
         assert_eq!(
@@ -12046,5 +12055,207 @@ mod tests {
                 .slice(0..app.tabs[bg_index].doc.len()),
             "{\"saved\": 3}\n"
         );
+    }
+
+    #[test]
+    fn following_preview_text_link_opens_read_only_tab_and_supports_back_forward() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let settings = dir.path().join("settings.json");
+        let desktop = dir.path().join("app.desktop");
+        fs::write(&settings, "{\n  \"theme\": \"dark\"\n}\n").unwrap();
+        fs::write(&desktop, "[Desktop Entry]\n").unwrap();
+        symlink("/dev/zero", dir.path().join("zero.json")).unwrap();
+        symlink(&desktop, dir.path().join("sneaky.json")).unwrap();
+        fs::write(
+            &note,
+            "Intro.\n\nSee [settings](settings.json), [zero](zero.json), and [sneaky](sneaky.json).\n",
+        )
+        .unwrap();
+
+        let mut run = Run::new(dir.path(), Some(note.clone()));
+        let clicked_from = text(&run.app).find("Intro").unwrap() + 2;
+        run.app.jump_to(clicked_from);
+        run.frame(vec![]);
+
+        run.app.follow(text(&run.app).find("zero").unwrap());
+        run.frame(vec![]);
+        assert_eq!(run.app.tabs.len(), 1);
+        let zero_hint = run.app.hint.as_ref().map(|(h, _)| h.as_str()).unwrap_or("");
+        assert!(
+            zero_hint.contains("regular file"),
+            "unexpected hint: {zero_hint:?}"
+        );
+
+        run.app.hint = None;
+        run.app.follow(text(&run.app).find("sneaky").unwrap());
+        run.frame(vec![]);
+        assert_eq!(run.app.tabs.len(), 1);
+        let sneaky_hint = run.app.hint.as_ref().map(|(h, _)| h.as_str()).unwrap_or("");
+        assert!(
+            sneaky_hint.contains("sneaky.json") && sneaky_hint.contains("app.desktop"),
+            "unexpected hint: {sneaky_hint:?}"
+        );
+
+        run.app.follow(text(&run.app).find("settings").unwrap());
+        run.frame(vec![]);
+        run.frame(vec![]);
+        assert_eq!(run.app.tabs.len(), 2);
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &settings));
+
+        run.key(egui::Key::ArrowLeft, egui::Modifiers::ALT);
+        run.settle();
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &note));
+        assert_eq!(run.app.selection().head, clicked_from);
+
+        run.key(egui::Key::ArrowRight, egui::Modifiers::ALT);
+        run.frame(vec![]);
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &settings));
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+    }
+
+    #[test]
+    fn active_read_only_tab_reloads_silently_and_marks_missing_on_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        let initial = "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\n";
+        fs::write(&cfg, initial).unwrap();
+
+        let mut run = Run::new(dir.path(), Some(cfg.clone()));
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+
+        let caret = run.app.tab().doc.line_to_byte(3) + 2;
+        run.app.jump_to(caret);
+        let scroll = ScrollPos {
+            line: 2,
+            frac: 0.25,
+        };
+        run.app.tab_mut().code.set_scroll_pos(scroll);
+        run.frame(vec![]);
+
+        let updated = "line 0\nline 1\nline 2\nline 3 updated\nline 4\nline 5\n";
+        fs::write(&cfg, updated).unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), updated);
+        assert!(run.app.tab().banner.is_none());
+        assert!(run.app.tab().disk.is_none());
+        assert_eq!(run.app.selection().head, caret);
+        assert_eq!(run.app.tab().code.scroll_pos().line, 2);
+
+        let shorter = "short";
+        fs::write(&cfg, shorter).unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), shorter);
+        assert!(run.app.tab().banner.is_none());
+        assert!(run.app.tab().disk.is_none());
+        assert_eq!(run.app.selection().head, shorter.len());
+        assert_eq!(run.app.tab().code.scroll_pos().line, 0);
+
+        fs::remove_file(&cfg).unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), shorter);
+        assert!(matches!(run.app.tab().disk, Some(Banner::DiskMissing)));
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskMissing)));
+        assert!(run.text_rect("This file was deleted or moved.").is_some());
+        assert!(run.text_rect("Saving will recreate it.").is_none());
+    }
+
+    #[test]
+    fn read_only_tab_tracks_move_trash_close_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let cfg = dir.path().join("config.json");
+        let renamed = dir.path().join("settings.json");
+        let content = "row 0\nrow 1\nrow 2\nrow 3\n";
+        fs::write(&note, "# Note\n").unwrap();
+        fs::write(&cfg, content).unwrap();
+
+        let mut run = Run::new(dir.path(), Some(note.clone()));
+        run.app.trash = Box::new(FolderTrash(bin.path().to_path_buf()));
+        run.app.open_tab(cfg.clone(), true);
+        run.frame(vec![]);
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+
+        let snapshot = run.app.snapshot_move(&cfg);
+        fs::rename(&cfg, &renamed).unwrap();
+        run.app.moved(&cfg, &renamed, &snapshot);
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &renamed));
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+
+        let caret = run.app.tab().doc.line_to_byte(2) + 2;
+        run.app.jump_to(caret);
+        run.app
+            .tab_mut()
+            .code
+            .set_scroll_pos(ScrollPos { line: 1, frac: 0.5 });
+        run.frame(vec![]);
+
+        run.key(egui::Key::W, egui::Modifiers::COMMAND);
+        assert!(run.app.confirm.is_none());
+        assert_eq!(run.app.tabs.len(), 1);
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &note));
+
+        let shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        run.key(egui::Key::T, shift);
+        run.frame(vec![]);
+        assert_eq!(run.app.tabs.len(), 2);
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &renamed));
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+        assert_eq!(run.app.tab().code.selection().head, caret);
+        assert_eq!(run.app.tab().code.scroll_pos().line, 1);
+
+        run.app.apply_browser(&BrowserOutput {
+            trash: Some(renamed.clone()),
+            ..Default::default()
+        });
+        assert_eq!(run.app.trash_confirm, Some(renamed.clone()));
+        run.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!renamed.exists());
+        assert!(bin.path().join("settings.json").exists());
+        assert_eq!(text(&run.app), content);
+        assert!(matches!(run.app.tab().disk, Some(Banner::DiskMissing)));
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskMissing)));
+    }
+
+    #[test]
+    fn session_restore_reopens_read_only_tab_with_caret_and_scroll() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let cfg = dir.path().join("config.json");
+        fs::write(&note, "# Note\n").unwrap();
+        fs::write(&cfg, "line 0\nline 1\nline 2\nline 3\n").unwrap();
+
+        let mut first = Run::new(dir.path(), Some(note.clone()));
+        first.app.open_tab(cfg.clone(), true);
+        first.frame(vec![]);
+        assert!(matches!(first.app.tab().kind, TabKind::ReadOnlyText));
+
+        let caret = first.app.tab().doc.line_to_byte(2) + 3;
+        first.app.jump_to(caret);
+        first
+            .app
+            .tab_mut()
+            .code
+            .set_scroll_pos(ScrollPos { line: 1, frac: 0.5 });
+        first.app.remember_session();
+
+        let second = Run::new(dir.path(), None);
+        assert_eq!(second.app.tabs.len(), 2);
+        assert!(same_file(second.app.tabs[0].doc.path().unwrap(), &note));
+        assert!(same_file(second.app.tabs[1].doc.path().unwrap(), &cfg));
+        assert!(same_file(second.app.tab().doc.path().unwrap(), &cfg));
+        assert!(matches!(second.app.tab().kind, TabKind::ReadOnlyText));
+        assert!(second.app.tab().code.read_only);
+        assert_eq!(second.app.tab().code.selection().head, caret);
+        assert_eq!(second.app.tab().code.scroll_pos().line, 1);
+        assert!((second.app.tab().code.scroll_pos().frac - 0.5).abs() < 0.001);
+        assert!(second.app.error.is_none());
     }
 }
