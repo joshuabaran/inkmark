@@ -6,7 +6,7 @@ use egui::{
 };
 use inkmark_buffer::{Document, Edit, EditKind, Selection};
 use inkmark_minimap::Minimap;
-use inkmark_parse::{ParseState, PulldownParser};
+use inkmark_parse::{BlockKind, GfmParser, ParseState, PulldownParser};
 use inkmark_view::{CodeView, ScrollPos};
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(800.0, 600.0));
@@ -788,4 +788,291 @@ fn end_on_a_mid_word_wrap_stays_on_the_row() {
         "typed after the row's last x"
     );
     assert_eq!(h.text().len(), 400 + 1 + 4);
+}
+
+fn settle_parse(h: &mut Harness) {
+    h.parse = Some(ParseState::new(
+        std::sync::Arc::new(GfmParser),
+        &h.doc,
+        || {},
+    ));
+    for _ in 0..200 {
+        h.frame(vec![]);
+        if h.parse.as_ref().unwrap().is_settled() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(h.parse.as_ref().unwrap().is_settled(), "parse settled");
+    h.frame(vec![]);
+}
+
+fn press_action(h: &mut Harness, action: inkmark_view::keys::Action) -> FullOutput {
+    let chord = *h
+        .view
+        .keys()
+        .chords(action)
+        .first()
+        .unwrap_or_else(|| panic!("no chord bound for {action:?}"));
+    h.key(chord.key, chord.modifiers)
+}
+
+fn shapes_contain_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+    fn visit(shape: &egui::Shape, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.text() == needle,
+            egui::Shape::Vec(list) => list.iter().any(|s| visit(s, needle)),
+            _ => false,
+        }
+    }
+    shapes.iter().any(|cs| visit(&cs.shape, needle))
+}
+
+#[test]
+fn read_only_blocks_all_mutating_events() {
+    use inkmark_view::keys::Action;
+
+    let mut h =
+        Harness::new("# Title\nalpha beta\n- [ ] task\n\n| a | b |\n| - | - |\n| 1 | 2 |\n");
+    let len = h.doc.len();
+    h.doc
+        .apply(
+            vec![Edit::insert(len, "step1\n")],
+            Selection::caret(len),
+            Selection::caret(len + 6),
+            EditKind::Other,
+        )
+        .unwrap();
+    let len = h.doc.len();
+    h.doc
+        .apply(
+            vec![Edit::insert(len, "step2\n")],
+            Selection::caret(len),
+            Selection::caret(len + 6),
+            EditKind::Other,
+        )
+        .unwrap();
+    h.doc.undo().unwrap();
+    settle_parse(&mut h);
+    assert!(
+        h.parse
+            .as_ref()
+            .unwrap()
+            .output()
+            .blocks
+            .iter()
+            .any(|b| matches!(b.kind, BlockKind::Table { .. })),
+        "fixture must parse a GFM table so table commands are genuinely tested"
+    );
+
+    h.view.read_only = true;
+    h.frame(vec![]);
+
+    let initial_text = h.text();
+    let initial_epoch = h.doc.epoch();
+
+    let alpha = initial_text.find("alpha").unwrap();
+    h.view.set_selection(Selection {
+        anchor: alpha,
+        head: alpha + 5,
+    });
+    h.frame(vec![]);
+
+    h.frame(vec![Event::Text("xyz".into())]);
+    h.frame(vec![Event::Paste("pasted\r\ntext".into())]);
+    let cut_out = h.frame(vec![Event::Cut]);
+    assert!(
+        !cut_out
+            .platform_output
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, OutputCommand::CopyText(_))),
+        "Cut in read-only mode must not copy to clipboard"
+    );
+    h.frame(vec![Event::Ime(ImeEvent::Preedit {
+        text: "にほ".into(),
+        active_range_chars: None,
+    })]);
+    h.frame(vec![Event::Ime(ImeEvent::Commit("日本".into()))]);
+    h.frame(vec![Event::Ime(ImeEvent::DeleteSurrounding {
+        before_chars: 1,
+        after_chars: 1,
+    })]);
+
+    h.press(Key::Backspace);
+    h.press(Key::Delete);
+    h.press(Key::Enter);
+    h.press(Key::Tab);
+    h.key(Key::Tab, SHIFT);
+    h.view.set_selection(Selection::caret(alpha + 2));
+    h.frame(vec![]);
+    h.press(Key::Backspace);
+    h.press(Key::Delete);
+    h.press(Key::Enter);
+    h.press(Key::Tab);
+    h.key(Key::Tab, SHIFT);
+
+    h.view.set_selection(Selection {
+        anchor: alpha,
+        head: alpha + 15,
+    });
+    h.frame(vec![]);
+    h.press(Key::Tab);
+    h.key(Key::Tab, SHIFT);
+
+    h.view.set_selection(Selection {
+        anchor: alpha,
+        head: alpha + 5,
+    });
+    h.frame(vec![]);
+    for action in [
+        Action::Undo,
+        Action::Redo,
+        Action::DeleteWordLeft,
+        Action::DeleteWordRight,
+        Action::Bold,
+        Action::Italic,
+        Action::Code,
+        Action::Strikethrough,
+        Action::Link,
+        Action::ToggleTask,
+        Action::Heading0,
+        Action::Heading1,
+        Action::Heading2,
+        Action::Heading3,
+        Action::Heading4,
+        Action::Heading5,
+        Action::Heading6,
+    ] {
+        press_action(&mut h, action);
+    }
+
+    let cell = initial_text.find("| 1 |").unwrap() + 2;
+    h.view.set_selection(Selection::caret(cell));
+    h.frame(vec![]);
+    for action in [
+        Action::FormatTable,
+        Action::InsertTable,
+        Action::InsertRowAbove,
+        Action::InsertRowBelow,
+        Action::InsertColumnLeft,
+        Action::InsertColumnRight,
+        Action::DeleteRow,
+        Action::DeleteColumn,
+        Action::MoveRowUp,
+        Action::MoveRowDown,
+        Action::MoveColumnLeft,
+        Action::MoveColumnRight,
+    ] {
+        press_action(&mut h, action);
+    }
+
+    h.view.set_selection(Selection::caret(alpha));
+    h.frame(vec![]);
+    h.key(Key::ArrowRight, CMD.plus(Modifiers::ALT));
+    assert_eq!(
+        h.head(),
+        alpha + 5,
+        "Ctrl+Alt+Right falls through to word motion"
+    );
+
+    assert_eq!(h.doc.epoch(), initial_epoch, "doc epoch must not change");
+    assert_eq!(h.text(), initial_text, "doc text must not change");
+}
+
+#[test]
+fn read_only_allows_navigation_selection_copy_and_suppresses_ime() {
+    let mut h = Harness::new("alpha beta\ngamma delta");
+    h.frame(vec![Event::Ime(ImeEvent::Preedit {
+        text: "tmp".into(),
+        active_range_chars: None,
+    })]);
+    h.view.read_only = true;
+    let out = h.frame(vec![]);
+    assert!(
+        out.platform_output.ime.is_none(),
+        "focused read-only CodeView must not emit IME output"
+    );
+
+    let initial_epoch = h.doc.epoch();
+
+    h.press(Key::ArrowRight);
+    assert_eq!(h.head(), 1);
+    h.key(Key::ArrowRight, CMD);
+    assert_eq!(h.head(), 5);
+    h.press(Key::End);
+    assert_eq!(h.head(), 10);
+    h.press(Key::Home);
+    assert_eq!(h.head(), 0);
+    h.key(Key::End, CMD);
+    assert_eq!(h.head(), h.doc.len());
+    h.key(Key::Home, CMD);
+    assert_eq!(h.head(), 0);
+
+    let start = pos2(20.0, 8.0);
+    let end = pos2(700.0, 8.0);
+    h.frame(vec![
+        Event::PointerMoved(start),
+        Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    h.frame(vec![Event::PointerMoved(end)]);
+    h.frame(vec![Event::PointerButton {
+        pos: end,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(
+        !h.view.selection().range().is_empty(),
+        "drag selection should work in read-only mode"
+    );
+
+    h.view.set_selection(Selection::caret(2));
+    h.frame(vec![]);
+    press_action(&mut h, inkmark_view::keys::Action::SelectWord);
+    assert_eq!(h.view.selection().range(), 0..5);
+
+    h.key(Key::A, CMD);
+    assert_eq!(h.view.selection().range(), 0..h.doc.len());
+    let copy_out = h.frame(vec![Event::Copy]);
+    assert!(
+        copy_out
+            .platform_output
+            .commands
+            .contains(&OutputCommand::CopyText("alpha beta\ngamma delta".into())),
+        "Event::Copy must emit CopyText in read-only mode"
+    );
+    assert!(copy_out.platform_output.ime.is_none());
+    assert_eq!(h.doc.epoch(), initial_epoch);
+}
+
+#[test]
+fn read_only_hides_fold_markers_and_ignores_gutter_clicks() {
+    let mut h = Harness::new("# Heading\nbody line 1\nbody line 2\n");
+    settle_parse(&mut h);
+
+    let editable_out = h.frame(vec![]);
+    assert!(
+        shapes_contain_text(&editable_out.shapes, "▾"),
+        "editable mode should paint fold marker"
+    );
+
+    h.view.read_only = true;
+    let ro_out = h.frame(vec![]);
+    assert!(
+        !shapes_contain_text(&ro_out.shapes, "▾") && !shapes_contain_text(&ro_out.shapes, "▸"),
+        "read-only mode must not paint fold markers"
+    );
+
+    h.click(pos2(4.0, 10.0));
+    h.frame(vec![]);
+    assert!(
+        h.view.hidden_ranges().is_empty(),
+        "clicking gutter in read-only mode must not fold"
+    );
 }
