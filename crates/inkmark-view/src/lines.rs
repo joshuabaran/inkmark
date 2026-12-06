@@ -79,6 +79,11 @@ impl LineIndex {
         self.synced_epoch == Some(doc.epoch())
     }
 
+    /// Whether any document has been synced since creation or `reset`.
+    pub fn has_synced(&self) -> bool {
+        self.synced_epoch.is_some()
+    }
+
     /// Forget the document entirely.
     pub fn reset(&mut self) {
         self.synced_epoch = None;

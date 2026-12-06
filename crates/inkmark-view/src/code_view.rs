@@ -610,18 +610,27 @@ impl CodeView {
         let text = &self.text;
         // A selection set from outside is already in current offsets.
         let map_selection = map_selection && !std::mem::take(&mut self.selection_current);
+        let changed_epoch = self.lines.has_synced() && !self.lines.synced_to(doc);
         let synced = self.lines.sync(doc, |chars| text.estimate_height(chars));
         let mut exposed = Vec::new();
-        if let Synced::Changed(changes) = &synced {
-            exposed.extend(self.folds.rebase(doc, changes));
-            exposed.extend(self.folds.align_lines(doc));
-            self.rebase_regions(doc, changes);
-            if map_selection {
-                for c in changes {
-                    self.selection.anchor = c.map(self.selection.anchor, Bias::Left);
-                    self.selection.head = c.map(self.selection.head, Bias::Left);
+        match &synced {
+            Synced::Changed(changes) => {
+                exposed.extend(self.folds.rebase(doc, changes));
+                exposed.extend(self.folds.align_lines(doc));
+                self.rebase_regions(doc, changes);
+                if map_selection {
+                    for c in changes {
+                        self.selection.anchor = c.map(self.selection.anchor, Bias::Left);
+                        self.selection.head = c.map(self.selection.head, Bias::Left);
+                    }
                 }
             }
+            Synced::Rebuilt if changed_epoch => {
+                self.folds.clear();
+                self.regions.clear();
+                self.region_revision = None;
+            }
+            Synced::Rebuilt | Synced::Unchanged => {}
         }
         self.clamp_selection(doc);
         if !exposed.is_empty() {
@@ -1188,7 +1197,6 @@ impl CodeView {
                     for _ in 0..after_chars {
                         range.end = doc.next_char_boundary(range.end);
                     }
-                    self.selection = Selection::caret(self.selection.range().start);
                     self.delete(doc, range, EditKind::Other);
                 }
                 Event::Key {
@@ -2084,5 +2092,82 @@ mod tests {
             0.0,
             "folded line 2 height must remain 0.0"
         );
+    }
+
+    #[test]
+    fn sync_rebuilt_clears_stale_folds_on_epoch_change() {
+        let ctx = egui::Context::default();
+        let mut view = CodeView::new(&ctx, Id::unique("fold-rebuilt"));
+        let mut doc = Document::from_text("# One\nbody one\nbody two\n");
+        view.folds.toggle(6..doc.len(), None);
+        init_code_view(&mut view, &doc);
+        assert!(view.folds.hides_line(&doc, 1));
+        assert_eq!(view.lines.heights.height(1), 0.0);
+
+        // Invalidating on the same epoch (resize/zoom) must keep folds.
+        view.lines.invalidate();
+        view.sync(&doc, false);
+        assert!(view.folds.hides_line(&doc, 1));
+        assert_eq!(view.lines.heights.height(1), 0.0);
+
+        // Edits whose log entries were discarded trigger Synced::Rebuilt on an
+        // epoch change and must drop stale folds instead of zeroing wrong lines.
+        doc.apply(
+            vec![Edit::replace(0..doc.len(), "plain 0\nplain 1\nplain 2\n")],
+            Selection::caret(0),
+            Selection::caret(0),
+            EditKind::Other,
+        )
+        .unwrap();
+        let epoch = doc.epoch();
+        doc.log_mut().discard_through(epoch);
+        view.sync(&doc, false);
+        assert!(
+            view.folds.ranges().is_empty(),
+            "stale folds must clear on Synced::Rebuilt"
+        );
+        assert!(
+            view.lines.heights.height(1) > 0.0,
+            "line 1 must not be zeroed by stale folds"
+        );
+    }
+
+    #[test]
+    fn ime_delete_surrounding_preserves_undo_selection_before() {
+        let ctx = egui::Context::default();
+        let mut view = CodeView::new(&ctx, Id::unique("ime-del-surr"));
+        let mut doc = Document::from_text("hello world!");
+        let original = Selection {
+            anchor: 6,
+            head: 11,
+        };
+        view.set_selection(original);
+
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 300.0))),
+            ..Default::default()
+        };
+        // Focus the code view first.
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            view.request_focus(ui.ctx());
+            view.show(ui, &mut doc, None);
+        });
+        out.textures_delta.clear();
+
+        input.events = vec![Event::Ime(ImeEvent::DeleteSurrounding {
+            before_chars: 1,
+            after_chars: 1,
+        })];
+        let mut out = ctx.run_ui(input, |ui| {
+            view.show(ui, &mut doc, None);
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(doc.slice(0..doc.len()).as_ref(), "hello");
+        assert_eq!(view.selection(), Selection::caret(5));
+
+        view.undo(&mut doc);
+        assert_eq!(doc.slice(0..doc.len()).as_ref(), "hello world!");
+        assert_eq!(view.selection(), original);
     }
 }

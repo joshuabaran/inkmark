@@ -492,11 +492,22 @@ impl LiveView {
         self.table_visit = None;
         self.selection = Selection::default();
         self.preferred_x = None;
+        self.preedit.clear();
+        self.dragging = false;
+        self.scrolled = false;
+        self.seal_undo = false;
+        self.hint = None;
+        self.follow = None;
+        self.upstream_at = None;
+        self.hit_upstream = false;
+        self.selection_current = false;
+        self.pending_scroll = None;
         // A leftover reveal would scroll the new text to the caret and drop
         // a scroll position restored after this reset.
         self.reveal_caret = 0;
         self.frame_placed_guard = None;
         self.frame_placed.clear();
+        self.parse_revision = 0;
         self.clear_table_caches();
     }
 
@@ -2085,6 +2096,27 @@ impl LiveView {
 
     // ---- caret -----------------------------------------------------------------
 
+    /// Geometry of a non-blank, non-long-line raw line outside any leaf
+    /// (e.g. a link reference definition).
+    fn raw_line_geometry(
+        &mut self,
+        doc: &Document,
+        line: usize,
+    ) -> Option<(Range<usize>, LineGeometry)> {
+        let range = doc.line_range(line);
+        if range.len() > crate::long_line::LONG_LINE {
+            return None;
+        }
+        let text = doc.slice(range.clone());
+        if text
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '>')
+            .is_empty()
+        {
+            return None;
+        }
+        Some((range, self.text.geometry(&text)))
+    }
+
     /// The caret in document coordinates: (top y, left x from content left, height).
     fn caret_doc(&mut self, doc: &Document, parse: &ParseOutput, frame: Frame) -> (f64, f32, f32) {
         let head = self.selection.head;
@@ -2096,11 +2128,16 @@ impl LiveView {
                 let top = self.lines.heights.offset_of(p.first_line) + f64::from(r.top());
                 (top, p.indent + r.left(), r.height())
             }
-            None => (
-                self.lines.heights.offset_of(line),
-                0.0,
-                self.text.row_height(),
-            ),
+            None => {
+                let top = self.lines.heights.offset_of(line);
+                if let Some((range, geom)) = self.raw_line_geometry(doc, line) {
+                    let rel = head.saturating_sub(range.start).min(range.len());
+                    let r = geom.caret_rect_affine(rel, CARET_WIDTH, upstream);
+                    (top + f64::from(r.top()), r.left(), r.height())
+                } else {
+                    (top, 0.0, self.text.row_height())
+                }
+            }
         }
     }
 
@@ -2122,8 +2159,15 @@ impl LiveView {
                 at
             }
             None => {
-                self.hit_upstream = false;
-                doc.line_to_byte(at.line)
+                if let Some((range, geom)) = self.raw_line_geometry(doc, at.line) {
+                    let local = (y - self.lines.heights.offset_of(at.line)) as f32;
+                    let (d, upstream) = geom.hit_affine(vec2(x, local));
+                    self.hit_upstream = upstream;
+                    range.start + d
+                } else {
+                    self.hit_upstream = false;
+                    doc.line_to_byte(at.line)
+                }
             }
         }
     }
@@ -2135,23 +2179,57 @@ impl LiveView {
     }
 
     /// Whether `offset` is a place the caret can show at, with the reveal
-    /// state it would have there.
-    fn is_visible(&self, doc: &Document, parse: &ParseOutput, offset: usize) -> bool {
+    /// state it would have there. When `offset` sits inside invisible table
+    /// syntax or a hidden span, returns a jump target past that gap so `step`
+    /// crosses arbitrarily long delimiter rows or hidden spans without
+    /// scanning grapheme by grapheme.
+    fn visibility_step(
+        &self,
+        doc: &Document,
+        parse: &ParseOutput,
+        offset: usize,
+        forward: bool,
+    ) -> StepVisibility {
         let line = doc.byte_to_line(offset);
         let Some(mut leaf) = leaf_at_line(doc, parse, line) else {
-            return true;
+            return StepVisibility::Visible;
         };
         if matches!(leaf.block.kind, BlockKind::Table { .. }) {
             // In a table only places inside a cell's text are stops; pipes,
             // padding and the delimiter row aren't.
-            let cell = parse
-                .blocks
-                .table_rows(&leaf.block)
-                .into_iter()
-                .flat_map(|(_, cells)| cells)
-                .find(|c| !c.range.is_empty() && c.range.start <= offset && offset <= c.range.end);
-            let Some(cell) = cell else {
-                return false;
+            let mut next_cell: Option<usize> = None;
+            let mut prev_cell: Option<usize> = None;
+            let mut inside = None;
+            for (_, cells) in parse.blocks.table_rows(&leaf.block) {
+                for cell in cells {
+                    if cell.range.is_empty() {
+                        continue;
+                    }
+                    if cell.range.start <= offset && offset <= cell.range.end {
+                        inside = Some(cell);
+                        break;
+                    }
+                    if forward && cell.range.start > offset && next_cell.is_none() {
+                        next_cell = Some(cell.range.start);
+                    }
+                    if !forward && cell.range.end < offset {
+                        prev_cell = Some(cell.range.end);
+                    }
+                }
+                if inside.is_some() {
+                    break;
+                }
+            }
+            let Some(cell) = inside else {
+                let jump = if forward {
+                    next_cell
+                        .or_else(|| (leaf.block.range.end > offset).then_some(leaf.block.range.end))
+                } else {
+                    prev_cell.or_else(|| {
+                        (leaf.block.range.start < offset).then_some(leaf.block.range.start)
+                    })
+                };
+                return jump.map_or(StepVisibility::Hidden, StepVisibility::Jump);
             };
             leaf = Leaf {
                 block: cell,
@@ -2168,7 +2246,29 @@ impl LiveView {
             None,
         );
         let (seg, d) = layout.display_pos(offset);
-        layout.source_pos(seg, d) == offset
+        if layout.source_pos(seg, d) == offset {
+            return StepVisibility::Visible;
+        }
+        // Jump across a hidden span on the same line without skipping any
+        // span or line boundary that could change reveal state.
+        let line_range = doc.line_range(line);
+        let probe_end = offset.saturating_add(1).min(doc.len());
+        if let Some(span) = parse
+            .map
+            .spans_in(offset..probe_end)
+            .into_iter()
+            .find(|s| s.range.start <= offset && offset < s.range.end)
+        {
+            let target = if forward {
+                span.range.end.min(line_range.end)
+            } else {
+                span.range.start.max(line_range.start)
+            };
+            if (forward && target > offset) || (!forward && target < offset) {
+                return StepVisibility::Jump(target);
+            }
+        }
+        StepVisibility::Hidden
     }
 
     /// One step left or right (by grapheme or word), skipping hidden bytes.
@@ -2212,8 +2312,12 @@ impl LiveView {
             }
         }
         let mut at = head;
-        for _ in 0..256 {
-            let next = one(at);
+        let mut pending_jump: Option<usize> = None;
+        loop {
+            let next = match pending_jump.take() {
+                Some(target) => target,
+                None => one(at),
+            };
             if next == at {
                 break;
             }
@@ -2225,8 +2329,14 @@ impl LiveView {
                 at = if purpose == Step::Move { far } else { near };
                 break;
             }
-            if self.is_visible(doc, parse, at) {
-                break;
+            match self.visibility_step(doc, parse, at, forward) {
+                StepVisibility::Visible => break,
+                StepVisibility::Jump(target) => {
+                    if (forward && target > at) || (!forward && target < at) {
+                        pending_jump = Some(target);
+                    }
+                }
+                StepVisibility::Hidden => {}
             }
         }
         at
@@ -2373,7 +2483,18 @@ impl LiveView {
         let line = doc.byte_to_line(head);
         let upstream = self.upstream();
         let Some(p) = self.place_line(doc, parse, line, frame.width) else {
-            return (doc.line_to_byte(line), false);
+            if let Some((range, geom)) = self.raw_line_geometry(doc, line) {
+                let rel = head.saturating_sub(range.start).min(range.len());
+                let row = geom.row_of_affine(rel, upstream);
+                let (d, up) = if end {
+                    geom.hit_row_affine(row, f32::INFINITY)
+                } else {
+                    (geom.rows[row].start, false)
+                };
+                return (range.start + d, up);
+            }
+            let range = doc.line_range(line);
+            return (if end { range.end } else { range.start }, false);
         };
         self.placed_row_edge(doc, parse, &p, head, end, upstream)
     }
@@ -2426,6 +2547,19 @@ impl LiveView {
                     self.preedit.clear();
                     let text = self.fit_to_cell(doc, parse, text);
                     self.replace_selection(doc, &text, EditKind::Typing)
+                }
+                Event::Ime(ImeEvent::DeleteSurrounding {
+                    before_chars,
+                    after_chars,
+                }) => {
+                    let mut range = self.selection.range();
+                    for _ in 0..before_chars {
+                        range.start = doc.prev_char_boundary(range.start);
+                    }
+                    for _ in 0..after_chars {
+                        range.end = doc.next_char_boundary(range.end);
+                    }
+                    self.delete(doc, range, EditKind::Other)
                 }
                 Event::Key {
                     key,
@@ -2481,6 +2615,7 @@ impl LiveView {
             let at = self.offset_at(doc, state.output(), frame, pos);
             if !self.selection.range().contains(&at) {
                 self.move_to(at, false);
+                self.preedit.clear();
             }
         }
         let mut chosen = None;
@@ -3013,6 +3148,7 @@ impl LiveView {
             self.move_to(at, shift);
             self.upstream_at = self.hit_upstream.then_some(at);
             self.reveal_caret = 0;
+            self.preedit.clear();
             self.dragging = true;
         } else if self.dragging && down {
             let at = self.offset_at(doc, parse, frame, pos);
@@ -3097,21 +3233,57 @@ impl LiveView {
             let next_first = leaves.peek().map(|l| doc.byte_to_line(l.block.range.start));
             if next_first.is_none_or(|f| f > line) {
                 // A line outside any leaf: blank, or raw (e.g. a link definition).
+                let range = doc.line_range(line);
+                let is_long = range.len() > crate::long_line::LONG_LINE;
                 let text = Self::raw_line_text(doc, line);
                 let height = self.raw_line_height(&text);
                 let blank = text
                     .trim_start_matches(|c: char| c.is_whitespace() || c == '>')
                     .is_empty();
+                let raw_geom = (!blank && !is_long).then(|| self.text.geometry(&text));
+                if let Some(geom) = &raw_geom
+                    && !selection.is_empty()
+                {
+                    let sel_start = selection.start.max(range.start);
+                    let sel_end = selection.end.min(range.end);
+                    let through_newline = selection.end > range.end && selection.start <= range.end;
+                    if sel_start < sel_end || through_newline {
+                        let mut rects = Vec::new();
+                        geom.selection_rects(
+                            sel_start - range.start..sel_end - range.start,
+                            through_newline,
+                            NEWLINE_WIDTH,
+                            &mut rects,
+                        );
+                        for r in rects {
+                            painter.rect_filled(
+                                r.translate(vec2(frame.left, y)),
+                                0.0,
+                                self.theme.selection,
+                            );
+                        }
+                    }
+                }
                 if !blank {
                     self.text
                         .draw_line(&mut meshes, &text, pos2(frame.left, y), self.theme.markup);
                 }
                 self.lines.heights.set_measured(line, height);
                 if line == caret_line {
-                    caret = Some(Rect::from_min_size(
-                        pos2(frame.left, y),
-                        vec2(CARET_WIDTH, height.max(row * 0.8)),
-                    ));
+                    caret = Some(if let Some(geom) = &raw_geom {
+                        let rel = self
+                            .selection
+                            .head
+                            .saturating_sub(range.start)
+                            .min(range.len());
+                        geom.caret_rect_affine(rel, CARET_WIDTH, self.upstream())
+                            .translate(vec2(frame.left, y))
+                    } else {
+                        Rect::from_min_size(
+                            pos2(frame.left, y),
+                            vec2(CARET_WIDTH, height.max(row * 0.8)),
+                        )
+                    });
                 }
                 y += height;
                 line += 1;
@@ -3913,6 +4085,14 @@ enum Step {
     Move,
     Select,
     Delete,
+}
+
+/// Result of checking whether a candidate caret offset is visible during
+/// `LiveView::step`.
+enum StepVisibility {
+    Visible,
+    Jump(usize),
+    Hidden,
 }
 
 /// The source a long-line notice stands for (see
@@ -5766,6 +5946,204 @@ mod tests {
         assert!(
             w28 > w14 * 1.3,
             "expected stand-in width to grow substantially on 14->28 zoom: {w14} -> {w28}"
+        );
+    }
+
+    #[test]
+    fn reset_clears_per_document_transient_state() {
+        let ctx = egui::Context::default();
+        let mut view = LiveView::new(&ctx, Id::unique("live-reset-state"));
+        view.preedit = "nihao".to_owned();
+        view.dragging = true;
+        view.scrolled = true;
+        view.seal_undo = true;
+        view.hint = Some("hint");
+        view.follow = Some(crate::LinkClick { at: 4, pin: false });
+        view.table_visit = Some((0, "| a |".to_owned()));
+        view.upstream_at = Some(3);
+        view.hit_upstream = true;
+        view.selection_current = true;
+        view.pending_scroll = Some(ScrollPos { line: 2, frac: 0.5 });
+        view.checkboxes.push((
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(10.0, 10.0)),
+            2,
+            false,
+        ));
+
+        view.reset();
+
+        assert!(view.preedit.is_empty());
+        assert!(!view.dragging);
+        assert!(!view.scrolled);
+        assert!(!view.seal_undo);
+        assert!(view.hint.is_none());
+        assert!(view.follow.is_none());
+        assert!(view.table_visit.is_none());
+        assert!(view.upstream_at.is_none());
+        assert!(!view.hit_upstream);
+        assert!(!view.selection_current);
+        assert!(view.pending_scroll.is_none());
+        assert!(view.checkboxes.is_empty());
+    }
+
+    #[test]
+    fn step_crosses_long_table_delimiter_row_without_entering_syntax() {
+        use inkmark_parse::{GfmParser, MarkdownParser};
+
+        let ctx = egui::Context::default();
+        let mut view = LiveView::new(&ctx, Id::unique("live-long-delim"));
+        let dashes = "-".repeat(320);
+        let src = format!("| a | b |\n| {dashes} | --- |\n| c | d |\n");
+        let doc = Document::from_text(&src);
+        let parse = GfmParser.parse(&src);
+
+        let b_end = src.find('b').unwrap() + 1;
+        let c_start = src.find("| c").unwrap() + 2;
+        view.selection = Selection::caret(b_end);
+        let forward = view.step(&doc, &parse, true, false, Step::Move);
+        assert_eq!(
+            forward, c_start,
+            "stepping forward across >256-byte delimiter row must land at next cell"
+        );
+
+        view.selection = Selection::caret(c_start);
+        let backward = view.step(&doc, &parse, false, false, Step::Move);
+        assert_eq!(
+            backward, b_end,
+            "stepping backward across >256-byte delimiter row must land at previous cell"
+        );
+    }
+
+    #[test]
+    fn raw_non_leaf_line_supports_caret_hit_end_and_selection() {
+        use inkmark_parse::GfmParser;
+        use std::sync::Arc;
+
+        let ctx = egui::Context::default();
+        let mut view = LiveView::new(&ctx, Id::unique("live-raw-non-leaf"));
+        let mut doc = Document::from_text("[ref]: https://example.com\n");
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        settle_parse(&mut state, &doc);
+        let (avail, _) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(600.0, 200.0),
+        );
+        let frame = Frame {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0)),
+            left: 16.0,
+            width: avail,
+        };
+        assert!(leaf_at_line(&doc, state.output(), 0).is_none());
+
+        // Caret mid-line must sit at x > 0.
+        view.selection = Selection::caret(10);
+        let (top, x, _) = view.caret_doc(&doc, state.output(), frame);
+        assert!(
+            x > 0.0,
+            "caret on raw non-leaf line must not be stuck at x=0"
+        );
+
+        // Hit-testing at that x must return a non-zero offset near 10.
+        let hit = view.offset_at_doc(&doc, state.output(), frame, top + 2.0, x);
+        assert_eq!(hit, 10);
+
+        // End on a raw non-leaf line must reach the end of the line, not col 0.
+        let (end_off, _) = view.row_edge(&doc, state.output(), frame, true);
+        assert_eq!(end_off, doc.line_range(0).end);
+
+        // Painting with a selection on the raw line must emit a selection fill rect.
+        view.selection = Selection {
+            anchor: 0,
+            head: 10,
+        };
+        let (_, output) = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(600.0, 200.0),
+        );
+        let has_sel_fill = output.shapes.iter().any(|s| {
+            matches!(
+                &s.shape,
+                egui::Shape::Rect(r) if r.fill == view.theme.selection && r.rect.width() > 0.0
+            )
+        });
+        assert!(
+            has_sel_fill,
+            "selection on a raw non-leaf line must be painted"
+        );
+    }
+
+    #[test]
+    fn ime_delete_surrounding_and_click_clears_preedit() {
+        use inkmark_parse::GfmParser;
+        use std::sync::Arc;
+
+        let ctx = egui::Context::default();
+        let mut view = LiveView::new(&ctx, Id::unique("live-ime-del"));
+        let mut doc = Document::from_text("hello world!");
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        settle_parse(&mut state, &doc);
+        let original = Selection {
+            anchor: 6,
+            head: 11,
+        };
+        view.set_selection(original);
+        view.request_focus(&ctx);
+        let _ = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(600.0, 200.0),
+        );
+
+        let _ = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![Event::Ime(ImeEvent::DeleteSurrounding {
+                before_chars: 1,
+                after_chars: 1,
+            })],
+            vec2(600.0, 200.0),
+        );
+        assert_eq!(doc.slice(0..doc.len()).as_ref(), "hello");
+        assert_eq!(view.selection(), Selection::caret(5));
+
+        assert!(view.undo(&mut doc, false));
+        assert_eq!(doc.slice(0..doc.len()).as_ref(), "hello world!");
+        assert_eq!(view.selection(), original);
+
+        // Primary click inside the live pane must clear an active preedit.
+        view.preedit = "comp".to_owned();
+        let _ = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![
+                Event::PointerMoved(pos2(40.0, 30.0)),
+                Event::PointerButton {
+                    pos: pos2(40.0, 30.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec2(600.0, 200.0),
+        );
+        assert!(
+            view.preedit.is_empty(),
+            "clicking in LiveView must clear active preedit"
         );
     }
 }

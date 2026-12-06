@@ -255,12 +255,39 @@ fn structural_brackets(
         collect_brackets(&mut brackets, doc, close);
     }
     let dest = destination_parens(doc, close);
+    let pointy = dest.and_then(|(open_at, close_at)| pointy_destination(doc, open_at, close_at));
     brackets.retain(|(at, ch)| match ch {
         '(' => dest.is_some_and(|(open_at, _)| *at == open_at),
         ')' => dest.is_some_and(|(_, close_at)| *at == close_at),
+        '[' | ']' => !dest.is_some_and(|(open_at, close_at)| open_at < *at && *at < close_at),
+        '<' => {
+            !dest.is_some_and(|(open_at, close_at)| open_at < *at && *at < close_at)
+                || pointy.is_some_and(|(open_at, _)| *at == open_at)
+        }
+        '>' => {
+            !dest.is_some_and(|(open_at, close_at)| open_at < *at && *at < close_at)
+                || pointy.is_some_and(|(_, close_at)| *at == close_at)
+        }
         _ => true,
     });
     brackets
+}
+
+/// The `<` and `>` of a pointy destination `(<...>)` inside `(open_at..close_at)`.
+fn pointy_destination(doc: &Document, open_at: usize, close_at: usize) -> Option<(usize, usize)> {
+    let mut i = open_at + '('.len_utf8();
+    while i < close_at {
+        let ch = char_at(doc, i)?;
+        if !matches!(ch, ' ' | '\t' | '\n' | '\r') {
+            if ch != '<' || escaped(doc, i) {
+                return None;
+            }
+            let close = first_unescaped(doc, &(i + 1..close_at), '>')?;
+            return Some((i, close));
+        }
+        i += ch.len_utf8();
+    }
+    None
 }
 
 fn collect_brackets(out: &mut Vec<(usize, char)>, doc: &Document, range: &Range<usize>) {
@@ -631,5 +658,40 @@ mod tests {
             jump_at(src, src.rfind('[').unwrap()),
             Some(src.rfind(']').unwrap())
         );
+    }
+
+    #[test]
+    fn url_or_title_brackets_do_not_break_destination_paren_matching() {
+        let src = "[a](https://example.com/[foo])";
+        let open = src.find('(').unwrap();
+        let end = src.rfind(')').unwrap();
+        assert_eq!(jump_at(src, open), Some(end));
+        assert_eq!(jump_at(src, end), Some(open));
+        assert_eq!(jump_at(src, src.find("[foo]").unwrap()), None);
+
+        let src = "[a](https://example.com/a \"title [x\")";
+        let open = src.find('(').unwrap();
+        let end = src.rfind(')').unwrap();
+        assert_eq!(jump_at(src, open), Some(end));
+        assert_eq!(jump_at(src, end), Some(open));
+        assert_eq!(jump_at(src, src.find("[x").unwrap()), None);
+
+        let src = "[a](https://example.com/a \"title <x\")";
+        let open = src.find('(').unwrap();
+        let end = src.rfind(')').unwrap();
+        assert_eq!(jump_at(src, open), Some(end));
+        assert_eq!(jump_at(src, end), Some(open));
+        assert_eq!(jump_at(src, src.find("<x").unwrap()), None);
+
+        let src = "[a](<https://example.com/a> \"title <x\")";
+        let open = src.find('(').unwrap();
+        let end = src.rfind(')').unwrap();
+        let pointy_open = src.find('<').unwrap();
+        let pointy_close = src.find('>').unwrap();
+        assert_eq!(jump_at(src, open), Some(end));
+        assert_eq!(jump_at(src, end), Some(open));
+        assert_eq!(jump_at(src, pointy_open), Some(pointy_close));
+        assert_eq!(jump_at(src, pointy_close), Some(pointy_open));
+        assert_eq!(jump_at(src, src.rfind('<').unwrap()), None);
     }
 }
