@@ -186,10 +186,9 @@ fn classify(ent: &DirEntry, show_all: bool) -> Option<Entry> {
     }
 }
 
-/// `ErrorKind::FilesystemLoop` is still unstable. ELOOP is 40 on Linux and
-/// 62 on macOS; both mean the symlink chain closed on itself.
+/// `ErrorKind::FilesystemLoop` is still unstable; check the platform `ELOOP`.
 pub(crate) fn is_symlink_loop(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(40 | 62))
+    rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::LOOP)
 }
 
 fn file_entry(name: String, path: PathBuf, dotted: bool, show_all: bool) -> Option<Entry> {
@@ -213,4 +212,15 @@ fn other_entry(name: String, path: PathBuf, show_all: bool) -> Option<Entry> {
         path,
         kind: Kind::File { openable: false },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_symlink_loop_distinguishes_eloop_from_etime() {
+        assert!(is_symlink_loop(&io::Error::from(rustix::io::Errno::LOOP)));
+        assert!(!is_symlink_loop(&io::Error::from(rustix::io::Errno::TIME)));
+    }
 }

@@ -239,6 +239,7 @@ impl Tree {
             return;
         }
         self.nodes[index].loaded = false;
+        self.nodes[index].canon = None;
         self.nodes[index].generation += 1;
         self.mark_dirty();
         self.nudge_reveal();
@@ -334,11 +335,10 @@ impl Tree {
                 // one is not, so a path under it will not become a row.
                 return !self.nodes[index].expanded;
             }
-            let name = component.as_os_str().to_string_lossy();
-            let children = self.nodes[index].children.clone();
-            let found = children
-                .into_iter()
-                .find(|child| self.nodes[*child].alive && self.nodes[*child].name == name);
+            let name = component.as_os_str();
+            let found = self.nodes[index].children.iter().copied().find(|&child| {
+                self.nodes[child].alive && self.nodes[child].path.file_name() == Some(name)
+            });
             let Some(child) = found else {
                 return true;
             };
@@ -455,14 +455,12 @@ impl Tree {
                     unreadable: now_unreadable,
                 },
             ) => {
-                // The parent listing cannot see an ancestor cycle, so a loop
-                // found while expanding has to stay. A folder that is now a
-                // self-loop or unreadable loses the children it had.
+                self.nodes[index].canon = None;
                 if now_looped || now_unreadable {
                     self.nodes[index].kind = entry.kind;
                     self.drop_children(index);
                     self.nodes[index].loaded = true;
-                } else if unreadable && !looped {
+                } else if looped || unreadable {
                     self.nodes[index].kind = entry.kind;
                     self.nodes[index].loaded = false;
                     self.nodes[index].generation += 1;
@@ -538,6 +536,7 @@ impl Tree {
             return;
         };
         let Ok(relative) = target.strip_prefix(&self.root) else {
+            self.reveal = None;
             return;
         };
         let mut index = 0usize;
@@ -545,26 +544,28 @@ impl Tree {
             if !self.nodes[index].loaded {
                 return;
             }
-            let Some(name) = component.as_os_str().to_str() else {
-                return;
-            };
-            let children = self.nodes[index].children.clone();
-            let Some(child) = children
-                .into_iter()
-                .find(|&child| self.nodes[child].alive && self.nodes[child].name == name)
-            else {
+            let name = component.as_os_str();
+            let Some(&child) = self.nodes[index].children.iter().find(|&&child| {
+                self.nodes[child].alive && self.nodes[child].path.file_name() == Some(name)
+            }) else {
+                self.reveal = None;
                 return;
             };
             if self.nodes[child].path == target {
+                self.reveal = None;
                 return;
             }
             if !self.nodes[child].kind.is_dir() || self.nodes[child].looped() {
+                self.reveal = None;
                 return;
             }
-            self.nodes[child].expanded = true;
-            self.mark_dirty();
+            if !self.nodes[child].expanded {
+                self.nodes[child].expanded = true;
+                self.mark_dirty();
+            }
             index = child;
         }
+        self.reveal = None;
     }
 
     fn mark_dirty(&mut self) {

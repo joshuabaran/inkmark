@@ -548,7 +548,35 @@ Joshua approved these on 2026-10-10. They replace the "one document" lock. [CRO-
 
 The session log is `$XDG_STATE_HOME/inkmark/session.log` (or `INKMARK_LOG`). It records the start, the first frame, focus changes, an `alive` line while the UI draws, a close request and whether it was cancelled, and whether the event loop returned ok or with an error. `log` and `tracing` warnings go there too. A panic writes its backtrace. Past 1 MiB the file is renamed with a `.1` suffix and a new one starts. When stderr is `/dev/null` or closed, it is duplicated onto that file; a redirect or a pipe is left alone. `scripts/e2e.sh` can hold a window open or soak it. The next unexpected close should say which of those lines was last.
 
+### Read-only text preview (2026-12-06)
+
+Tracked in [CRO-289](https://linear.app/cronch/issue/CRO-289/read-only-preview-for-plain-text-data-files-json-yaml-xml-toml). Inkmark remains a Markdown editor. Plain-text data and config files (`.json`, `.jsonc`, `.yaml`, `.yml`, `.xml`, `.toml`, `.txt`, `.csv`, `.tsv`, `.ini`, `.conf`, `.cfg`, `.log`) open in a read-only code tab so you can inspect, search, and copy from them without leaving the editor.
+
+1. With **All files** off, the sidebar lists Markdown files only. With **All files** on, previewable text files appear as openable rows, while binaries, images, and scripts stay unopenable.
+2. Opening a previewable file from the sidebar, **Ctrl+O**, the command line, or a Ctrl+clicked Markdown link opens a read-only tab using the same preview and pinned tab rules as Markdown.
+3. While a read-only tab is active, inkmark draws `CodeView` full width without changing the persisted global `Mode` (`Split`, `Code`, or `Live`). Switching back to a Markdown tab restores the global `Mode`.
+4. The footer shows a `read-only` indicator. Mutating input (typing, paste, cut, IME, Backspace, Delete, Enter, Tab, Undo, Redo, Save, Save As, and Replace) does nothing. Selection, **Ctrl+C**, **Ctrl+A**, **Ctrl+F**, **Ctrl+G**, **Ctrl+D**, navigation, scroll, and the code minimap work as usual.
+5. A read-only tab uses `TabKind::ReadOnlyText`. It spawns no `ParseWorker`, allocates no `LiveView`, and shows no headings in the outline.
+6. External disk changes on a read-only tab reload silently while keeping caret and scroll line. A deleted file keeps its buffer and shows `✕`. Opening a missing previewable path reports an error instead of creating an empty file, and non-UTF-8 files fail with `OpenError::InvalidUtf8`.
+7. Read-only tabs participate in session restore and **Ctrl+Shift+T** reopen because `open_tab_now` classifies the path by extension.
+
+**Slices, in order (`R1 -> R2 -> R3`)**
+
+| # | Issue | Slice | Done when |
+|---|---|---|---|
+| **R1** | [CRO-290](https://linear.app/cronch/issue/CRO-290/read-only-preview-r1-add-read-only-mode-to-codeview) | Read-only `CodeView` | `CodeView::read_only` blocks every mutating event and action while keeping navigation, selection, **Ctrl+C**, **Ctrl+A**, **Ctrl+D**, find highlights, and minimap working. Headless tests cover all mutating event classes. |
+| **R2** | [CRO-291](https://linear.app/cronch/issue/CRO-291/read-only-preview-r2-filekind-classification-and-tabkindreadonlytext) | `FileKind` and `TabKind::ReadOnlyText` | `inkmark-files` classifies `Markdown`, `PreviewText`, and `Other`. `Tab` splits into `TabKind::Markdown` and `TabKind::ReadOnlyText`. Previewable files open full-width in `CodeView` with no `ParseWorker`, a footer `read-only` badge, and Save/Replace/mode-switch disabled. |
+| **R3** | [CRO-292](https://linear.app/cronch/issue/CRO-292/read-only-preview-r3-links-disk-reload-session-restore-and-docs) | Links, disk reload, session restore, and docs | Markdown links to previewable files open in a read-only tab with symlink and regular-file guards intact. Silent disk reload, missing-file `✕`, **Ctrl+Shift+T**, and session restore pass tests, and `README.md` is updated. |
+
 ### Later
+
+Next Markdown-focused candidates (2026-12-06):
+
+- **Syntax highlighting in fenced code blocks and a live-view copy button.** Local highlighting mapped onto the active Omarchy or built-in theme palette, plus a one-click copy button on fenced blocks in the live pane. The same highlighter also colors read-only preview tabs (`json`, `yaml`, `xml`, `toml`).
+- **YAML frontmatter support.** Enable `Options::ENABLE_YAML_STYLE_METADATA_BLOCKS` in `pulldown.rs`, render frontmatter as a compact key-value header or collapsible card in the live pane, and reveal the raw YAML bytes when the caret enters it.
+- **Smart paste for URLs and clipboard images.** Wrap selected text into `[selection](url)` when pasting a URL, and save pasted clipboard images into a configurable relative folder while inserting `![](path)` as a source patch.
+- **Quick switcher and command palette.** Dedicated `Ctrl+P` fuzzy switcher for files and `#headings`, plus a command palette driven directly from `keys.rs`.
+- **Standalone HTML export, print-ready PDF, and copy as rich text.** Single-file HTML export with print CSS and "Copy as HTML" for selections, reusing `pulldown-cmark` and `latex-rust` SVG output with zero network requests.
 
 Held until the [product review](#product-review-2026-10-03) says to pick them up:
 

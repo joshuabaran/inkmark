@@ -377,7 +377,7 @@ impl FindState {
         let before = if on_match { range.start } else { range.end };
         let mut found = self.locate_prev(doc, before);
         let mut wrapped = false;
-        if found.is_none() && self.count > 0 {
+        if found.is_none() && (self.count > 0 || self.scanning) {
             found = self.locate_last(doc);
             wrapped = found.is_some();
         }
@@ -440,7 +440,10 @@ impl FindState {
             finder.replace_one(doc, range, &template, selection)
         };
         let after = match replaced {
-            Ok(after) => after,
+            Ok(after) => {
+                self.error = None;
+                after
+            }
             Err(error) => {
                 self.error = Some(error);
                 return None;
@@ -460,7 +463,10 @@ impl FindState {
             finder.replace_all(doc, &template, selection)
         };
         let after = match replaced {
-            Ok(after) => after,
+            Ok(after) => {
+                self.error = None;
+                after
+            }
             Err(error) => {
                 self.error = Some(error);
                 return None;
@@ -872,6 +878,12 @@ impl FindState {
     }
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+    }
+}
+
 fn find_worker(jobs: Receiver<Job>, events: Sender<Event>, shared: Arc<ScanShared>) {
     while let Ok(mut job) = jobs.recv() {
         if shared.stop.load(Ordering::Acquire) {
@@ -1114,5 +1126,62 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(doc.slice(0..doc.len()), "baz bar foo\n");
         assert_eq!(selection.range(), 8..11);
+    }
+
+    #[test]
+    fn successful_replace_clears_a_prior_error() {
+        let mut doc = Document::from_text("foo bar foo\n");
+        let mut bar = FindState::default();
+        bar.open(0, Some("foo".into()), false, false);
+        let first = bar.research(&doc).unwrap();
+        bar.replacement = "baz".into();
+
+        bar.error = Some("prior replace error".into());
+        assert_eq!(bar.label(), "");
+        let after = bar.replace_one(&mut doc, first).unwrap();
+        assert_eq!(bar.error, None);
+        assert_eq!(bar.label(), "1 of 1");
+        assert_eq!(after.range(), 8..11);
+
+        bar.error = Some("prior replace_all error".into());
+        assert_eq!(bar.label(), "");
+        assert!(bar.replace_all(&mut doc, after).is_some());
+        assert_eq!(bar.error, None);
+        assert_eq!(bar.label(), "No matches");
+    }
+
+    #[test]
+    fn goto_prev_wraps_while_regex_scan_is_in_flight() {
+        let doc = Document::from_text(&"quickly ".repeat(40_000));
+        let mut bar = FindState {
+            regex: true,
+            ..FindState::default()
+        };
+        bar.open(0, Some(r"\w+ly".into()), false, false);
+        bar.research(&doc);
+        assert!(bar.scanning());
+        assert_eq!(bar.match_count(), 0);
+
+        let wrapped = bar.goto_prev(&doc, Selection::caret(0));
+        let expected_start = doc.len() - "quickly ".len();
+        assert_eq!(
+            wrapped.map(|s| s.range()),
+            Some(expected_start..expected_start + 7)
+        );
+    }
+
+    #[test]
+    fn dropping_find_state_stops_the_worker_scan() {
+        let doc = Document::from_text(&"quickly ".repeat(40_000));
+        let mut bar = FindState {
+            regex: true,
+            ..FindState::default()
+        };
+        bar.open(0, Some(r"\w+ly".into()), false, false);
+        bar.research(&doc);
+        let shared = Arc::clone(&bar.worker.as_ref().unwrap().shared);
+        assert!(!shared.stop.load(Ordering::Acquire));
+        drop(bar);
+        assert!(shared.stop.load(Ordering::Acquire));
     }
 }

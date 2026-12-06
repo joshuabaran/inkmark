@@ -127,3 +127,41 @@ fn moves_never_overwrite_or_nest_a_folder_in_itself() {
     );
     assert!(notes.join("deep/c.md").exists());
 }
+
+#[test]
+fn move_into_allows_moving_dir_symlink_into_its_target() {
+    let dir = tree();
+    let target = dir.path().join("archive");
+    let link = dir.path().join("archive-link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let moved = move_into(&link, &target).unwrap();
+    assert_eq!(moved, target.join("archive-link"));
+    assert!(
+        fs::symlink_metadata(&moved)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn move_into_handles_single_component_relative_path() {
+    let rel = std::path::Path::new("inkmark-single-component-test.md");
+    assert_eq!(
+        move_into(rel, std::path::Path::new(".")),
+        Ok(rel.to_path_buf())
+    );
+}
+
+#[test]
+fn rename_to_same_name_fails_when_source_is_missing() {
+    let dir = tree();
+    let missing = dir.path().join("notes/gone.md");
+    assert_eq!(rename(&missing, "gone.md"), Err(OpError::NotFound));
+
+    // A dangling symlink exists as a directory entry, so same-name rename is a no-op.
+    let dangling = dir.path().join("notes/dangling.md");
+    std::os::unix::fs::symlink(dir.path().join("nope.md"), &dangling).unwrap();
+    assert_eq!(rename(&dangling, "dangling.md"), Ok(dangling));
+}
