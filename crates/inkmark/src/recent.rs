@@ -54,10 +54,21 @@ impl Recent {
         if let Some(dir) = store.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut text = String::from(HEADER_V2);
-        text.push('\n');
-        for path in self.entries.iter().filter_map(|p| p.to_str()) {
-            text.push_str(&escape_path(path));
+        let paths: Vec<&str> = self.entries.iter().filter_map(|p| p.to_str()).collect();
+        let escaped = paths
+            .iter()
+            .any(|p| crate::session_tabs::needs_escape(p) || *p == HEADER_V2);
+        let mut text = String::new();
+        if escaped {
+            text.push_str(HEADER_V2);
+            text.push('\n');
+        }
+        for path in paths {
+            if escaped {
+                text.push_str(&crate::session_tabs::escape_path(path));
+            } else {
+                text.push_str(path);
+            }
             text.push('\n');
         }
         let _ = std::fs::write(store, text);
@@ -92,7 +103,7 @@ fn parse_entries(text: &str) -> Vec<PathBuf> {
     if first == HEADER_V2 {
         lines
             .filter(|l| !l.is_empty())
-            .filter_map(unescape_path)
+            .filter_map(crate::session_tabs::unescape_path)
             .map(PathBuf::from)
             .take(MAX_ENTRIES)
             .collect()
@@ -104,37 +115,6 @@ fn parse_entries(text: &str) -> Vec<PathBuf> {
             .take(MAX_ENTRIES)
             .collect()
     }
-}
-
-fn escape_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for ch in path.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn unescape_path(text: &str) -> Option<String> {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next()? {
-            '\\' => out.push('\\'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            _ => return None,
-        }
-    }
-    Some(out)
 }
 
 /// `path` in one spelling, so a file is listed once. A file that doesn't
@@ -214,8 +194,24 @@ mod tests {
         recent.add(&p_cr);
         recent.add(&p_bs);
 
-        let reloaded = Recent::from_store(Some(store));
+        let reloaded = Recent::from_store(Some(store.clone()));
         assert_eq!(reloaded.entries(), recent.entries());
+        assert!(
+            std::fs::read_to_string(&store)
+                .unwrap()
+                .starts_with(HEADER_V2)
+        );
+
+        let plain_store = dir.path().join("recent_plain");
+        let plain_file = dir.path().join("plain.md");
+        std::fs::write(&plain_file, "").unwrap();
+        let mut plain_recent = Recent::from_store(Some(plain_store.clone()));
+        plain_recent.add(&plain_file);
+        assert!(
+            !std::fs::read_to_string(&plain_store)
+                .unwrap()
+                .starts_with(HEADER_V2)
+        );
     }
 
     #[test]

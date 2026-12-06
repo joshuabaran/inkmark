@@ -3348,11 +3348,11 @@ impl App {
         if !submit {
             return;
         }
-        let followed = self.tabs_under(&prompt.path);
+        let snapshot = self.snapshot_move(&prompt.path);
         match rename(&prompt.path, &prompt.name) {
             Ok(new) => {
                 self.rename = None;
-                self.moved(&prompt.path, &new, &followed);
+                self.moved(&prompt.path, &new, &snapshot);
             }
             Err(e @ (inkmark_files::OpError::Exists(_) | inkmark_files::OpError::Invalid)) => {
                 if let Some(prompt) = &mut self.rename {
@@ -3371,38 +3371,81 @@ impl App {
     }
 
     fn move_entry(&mut self, path: PathBuf, dir: PathBuf) {
-        let followed = self.tabs_under(&path);
+        let snapshot = self.snapshot_move(&path);
         match move_into(&path, &dir) {
             Ok(new) if same_file(&new, &path) => {}
-            Ok(new) => self.moved(&path, &new, &followed),
+            Ok(new) => self.moved(&path, &new, &snapshot),
             Err(e) => {
                 self.error = Some(format!("Couldn't move {}: {e}", display_name(&path)));
             }
         }
     }
 
-    /// Every tab whose file is `path` or inside it, whether that tab matched
-    /// the disk just now, and its relative suffix beneath `path`. Asked before
-    /// a rename or move changes ctime or leaves symlinks dangling. The bool is
-    /// false when the disk copy already differs.
-    fn tabs_under(&self, path: &Path) -> Vec<(usize, bool, PathBuf)> {
-        self.tabs
+    /// Snapshot every open tab, history entry, pending jump/history, and closed
+    /// tab whose path is `path` or inside it, along with each matched relative
+    /// suffix beneath `path`. Asked before a rename or move changes ctime,
+    /// removes `path`, or leaves symlinks dangling.
+    fn snapshot_move(&self, path: &Path) -> MoveSnapshot {
+        let prefix = EntryPrefix::new(path);
+        let tabs = self
+            .tabs
             .iter()
             .enumerate()
             .filter_map(|(index, tab)| {
                 let open = tab.doc.path()?;
-                let rest = strip_normalized_prefix(open, path)?;
+                let rest = prefix.strip(open)?;
                 let unchanged = matches!(tab.doc.disk_status(), Ok(DiskStatus::Unchanged));
                 Some((index, unchanged, rest))
             })
-            .collect()
+            .collect();
+        let match_places = |places: &[Place]| -> Vec<(usize, PathBuf)> {
+            places
+                .iter()
+                .enumerate()
+                .filter_map(|(index, place)| {
+                    let rest = prefix.strip(place.path.as_deref()?)?;
+                    Some((index, rest))
+                })
+                .collect()
+        };
+        let back = match_places(&self.back);
+        let forward = match_places(&self.forward);
+        let pending_jump = self
+            .pending_jump
+            .as_ref()
+            .and_then(|pending| prefix.strip(&pending.path));
+        let pending_history_path = self
+            .pending_history
+            .as_ref()
+            .and_then(|pending| prefix.strip(&pending.path));
+        let pending_history_here = self
+            .pending_history
+            .as_ref()
+            .and_then(|pending| prefix.strip(pending.here.path.as_deref()?));
+        let closed = self
+            .closed
+            .iter()
+            .enumerate()
+            .filter_map(|(index, closed)| {
+                let rest = prefix.strip(&closed.path)?;
+                Some((index, rest))
+            })
+            .collect();
+        MoveSnapshot {
+            tabs,
+            back,
+            forward,
+            pending_jump,
+            pending_history_path,
+            pending_history_here,
+            closed,
+        }
     }
 
-    /// `old` became `new`: every tab on that path, the recent list, and
-    /// the sidebar follow. `followed` is the snapshot from before the
-    /// rename or move.
-    fn moved(&mut self, old: &Path, new: &Path, followed: &[(usize, bool, PathBuf)]) {
-        let old_norm = normalized_path(old);
+    /// `old` became `new`: every tab on that path, history, pending jumps,
+    /// closed tabs, the recent list, and the sidebar follow. `snapshot` is
+    /// captured before the rename or move.
+    fn moved(&mut self, old: &Path, new: &Path, snapshot: &MoveSnapshot) {
         let join_rest = |rest: &Path| -> PathBuf {
             if rest.as_os_str().is_empty() {
                 new.to_path_buf()
@@ -3410,13 +3453,8 @@ impl App {
                 new.join(rest)
             }
         };
-        let relocate = |path: &Path| -> Option<PathBuf> {
-            let norm = normalized_path(path);
-            let rest = norm.strip_prefix(&old_norm).ok()?;
-            Some(join_rest(rest))
-        };
         let mut session_moved = false;
-        for (index, was_unchanged, rest) in followed {
+        for (index, was_unchanged, rest) in &snapshot.tabs {
             if self.tabs[*index].doc.path().is_some() {
                 self.tabs[*index]
                     .doc
@@ -3425,32 +3463,31 @@ impl App {
             }
         }
         // Places to go back to, and a jump waiting on a file, follow too.
-        for place in self.back.iter_mut().chain(self.forward.iter_mut()) {
-            if let Some(path) = &mut place.path
-                && let Some(updated) = relocate(path)
-            {
-                *path = updated;
+        for (index, rest) in &snapshot.back {
+            if let Some(place) = self.back.get_mut(*index) {
+                place.path = Some(join_rest(rest));
             }
         }
-        if let Some(pending) = &mut self.pending_jump
-            && let Some(updated) = relocate(&pending.path)
-        {
-            pending.path = updated;
+        for (index, rest) in &snapshot.forward {
+            if let Some(place) = self.forward.get_mut(*index) {
+                place.path = Some(join_rest(rest));
+            }
+        }
+        if let (Some(pending), Some(rest)) = (&mut self.pending_jump, &snapshot.pending_jump) {
+            pending.path = join_rest(rest);
         }
         if let Some(pending) = &mut self.pending_history {
-            if let Some(updated) = relocate(&pending.path) {
-                pending.path = updated;
+            if let Some(rest) = &snapshot.pending_history_path {
+                pending.path = join_rest(rest);
             }
-            if let Some(path) = pending.here.path.as_mut()
-                && let Some(updated) = relocate(path)
-            {
-                *path = updated;
+            if let Some(rest) = &snapshot.pending_history_here {
+                pending.here.path = Some(join_rest(rest));
             }
         }
         self.recent.moved(old, new);
-        for closed in &mut self.closed {
-            if let Some(updated) = relocate(&closed.path) {
-                closed.path = updated;
+        for (index, rest) in &snapshot.closed {
+            if let Some(closed) = self.closed.get_mut(*index) {
+                closed.path = join_rest(rest);
                 session_moved = true;
             }
         }
@@ -3474,6 +3511,7 @@ impl App {
             )
         });
         let (mut confirm, mut cancel) = (confirm_key, cancel_key);
+        let prefix = EntryPrefix::new(&path);
         let affected_tabs: Vec<usize> = self
             .tabs
             .iter()
@@ -3481,7 +3519,7 @@ impl App {
             .filter_map(|(index, tab)| {
                 tab.doc
                     .path()
-                    .is_some_and(|open| path_under(open, &path))
+                    .is_some_and(|open| prefix.strip(open).is_some())
                     .then_some(index)
             })
             .collect();
@@ -4579,19 +4617,83 @@ fn same_file(a: &Path, b: &Path) -> bool {
     normalized_path(a) == normalized_path(b)
 }
 
-/// The portion of `path` beneath `base` after normalizing both paths, or
-/// `None` when `path` is neither `base` nor inside it.
-fn strip_normalized_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
-    let norm_path = normalized_path(path);
-    let norm_base = normalized_path(base);
-    norm_path
-        .strip_prefix(&norm_base)
-        .ok()
-        .map(Path::to_path_buf)
+struct MoveSnapshot {
+    tabs: Vec<(usize, bool, PathBuf)>,
+    back: Vec<(usize, PathBuf)>,
+    forward: Vec<(usize, PathBuf)>,
+    pending_jump: Option<PathBuf>,
+    pending_history_path: Option<PathBuf>,
+    pending_history_here: Option<PathBuf>,
+    closed: Vec<(usize, PathBuf)>,
 }
 
-fn path_under(path: &Path, base: &Path) -> bool {
-    strip_normalized_prefix(path, base).is_some()
+/// Matches paths that are `base` or inside it. When `base` is a symlink,
+/// matches only paths opened through that symlink entry itself, never paths
+/// opened directly on its target.
+enum EntryPrefix {
+    Symlink(PathBuf),
+    Target(PathBuf),
+}
+
+impl EntryPrefix {
+    fn new(base: &Path) -> Self {
+        if is_symlink(base) {
+            Self::Symlink(normalized_entry_path(base))
+        } else {
+            Self::Target(normalized_path(base))
+        }
+    }
+
+    fn strip(&self, path: &Path) -> Option<PathBuf> {
+        match self {
+            Self::Target(base_norm) => normalized_path(path)
+                .strip_prefix(base_norm)
+                .ok()
+                .map(Path::to_path_buf),
+            Self::Symlink(base_entry) => strip_symlink_entry_prefix(path, base_entry),
+        }
+    }
+}
+
+fn is_symlink(path: &Path) -> bool {
+    let trimmed = path.components().as_path();
+    std::fs::symlink_metadata(trimmed).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Canonicalize `path`'s parent directory while keeping its final component
+/// literal, so a symlink entry is identified by its own location rather than
+/// its target.
+fn normalized_entry_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let collapsed = collapse_dots(&absolute);
+    match (collapsed.parent(), collapsed.file_name()) {
+        (Some(parent), Some(name)) => normalized_path(parent).join(name),
+        _ => collapsed,
+    }
+}
+
+fn strip_symlink_entry_prefix(path: &Path, base_entry: &Path) -> Option<PathBuf> {
+    let base_name = base_entry.file_name()?;
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let collapsed = collapse_dots(&absolute);
+    let mut tail = Vec::new();
+    let mut cursor = collapsed.as_path();
+    loop {
+        if cursor.file_name() == Some(base_name) && normalized_entry_path(cursor) == base_entry {
+            let mut rest = PathBuf::new();
+            for part in tail.iter().rev() {
+                rest.push(part);
+            }
+            return Some(rest);
+        }
+        let name = cursor.file_name()?;
+        tail.push(name);
+        let parent = cursor.parent()?;
+        if parent == cursor {
+            return None;
+        }
+        cursor = parent;
+    }
 }
 
 /// `path` canonicalized when it exists, or with `.` and `..` collapsed and
@@ -11068,5 +11170,217 @@ mod tests {
         let moved_a = archive.join("real/renamed.md");
         assert!(moved_a.exists());
         assert_eq!(app.tabs[0].doc.path(), Some(moved_a.as_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moving_a_relative_symlink_does_not_retarget_the_real_file_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        fs::create_dir(&archive).unwrap();
+
+        let real = dir.path().join("real.md");
+        let link = dir.path().join("link.md");
+        fs::write(&real, "hello\n").unwrap();
+        std::os::unix::fs::symlink("real.md", &link).unwrap();
+
+        let mut app_real = app(dir.path(), Some(real.clone()));
+        app_real.move_entry(link.clone(), archive.clone());
+
+        let moved_link = archive.join("link.md");
+        assert!(real.exists());
+        assert!(fs::symlink_metadata(&moved_link).is_ok());
+        assert_eq!(
+            app_real.tabs[0].doc.path(),
+            Some(real.as_path()),
+            "moving a symlink must not retarget a tab opened on the real file"
+        );
+
+        // Moving a symlink must still retarget a tab opened through that symlink.
+        let link2 = dir.path().join("link2.md");
+        std::os::unix::fs::symlink("real.md", &link2).unwrap();
+        let mut app_link = app(dir.path(), Some(dir.path().to_path_buf()));
+        app_link.open_tab(link2.clone(), true);
+        app_link.move_entry(link2.clone(), archive.clone());
+        let moved_link2 = archive.join("link2.md");
+        assert_eq!(
+            app_link.tabs[0].doc.path(),
+            Some(moved_link2.as_path()),
+            "moving a symlink must retarget a tab opened through that symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn renaming_a_symlink_does_not_rename_the_real_file_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.md");
+        let link = dir.path().join("link.md");
+        fs::write(&real, "hello\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app_real = app(dir.path(), Some(real.clone()));
+
+        app_real.begin_rename(link.clone());
+        app_real.rename.as_mut().unwrap().name = "renamed_link.md".into();
+        let mut time = 0.0;
+        drive(
+            &ctx,
+            &mut app_real,
+            &mut time,
+            vec![shortcut(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+
+        let renamed_link = dir.path().join("renamed_link.md");
+        assert!(real.exists());
+        assert!(fs::symlink_metadata(&renamed_link).is_ok());
+        assert_eq!(
+            app_real.tabs[0].doc.path(),
+            Some(real.as_path()),
+            "renaming a symlink must not retarget a tab opened on the real file"
+        );
+
+        // Renaming a symlink must still retarget a tab opened through that symlink.
+        let mut app_link = app(dir.path(), Some(dir.path().to_path_buf()));
+        app_link.open_tab(renamed_link.clone(), true);
+        app_link.begin_rename(renamed_link.clone());
+        app_link.rename.as_mut().unwrap().name = "renamed_link2.md".into();
+        drive(
+            &ctx,
+            &mut app_link,
+            &mut time,
+            vec![shortcut(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        let renamed_link2 = dir.path().join("renamed_link2.md");
+        assert_eq!(
+            app_link.tabs[0].doc.path(),
+            Some(renamed_link2.as_path()),
+            "renaming a symlink must retarget a tab opened through that symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trashing_a_symlink_does_not_mark_the_real_file_tab_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.md");
+        let link = dir.path().join("link.md");
+        fs::write(&real, "hello\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app_real = app(dir.path(), Some(real.clone()));
+        app_real.trash = Box::new(FolderTrash(bin.path().to_path_buf()));
+
+        app_real.trash_confirm = Some(link.clone());
+        let mut time = 0.0;
+        drive(
+            &ctx,
+            &mut app_real,
+            &mut time,
+            vec![shortcut(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+
+        assert!(real.exists());
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(
+            !matches!(app_real.tabs[0].banner, Some(Banner::DiskMissing)),
+            "trashing a symlink must not mark a tab opened on the real file missing"
+        );
+        assert!(!matches!(app_real.tabs[0].disk, Some(Banner::DiskMissing)));
+
+        // Trashing a symlink must still mark a tab opened through that symlink missing.
+        let link2 = dir.path().join("link2.md");
+        std::os::unix::fs::symlink(&real, &link2).unwrap();
+        let mut app_link = app(dir.path(), Some(dir.path().to_path_buf()));
+        app_link.open_tab(link2.clone(), true);
+        app_link.trash = Box::new(FolderTrash(bin.path().to_path_buf()));
+        app_link.trash_confirm = Some(link2.clone());
+        drive(
+            &ctx,
+            &mut app_link,
+            &mut time,
+            vec![shortcut(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(
+            matches!(app_link.tabs[0].banner, Some(Banner::DiskMissing)),
+            "trashing a symlink must mark a tab opened through that symlink missing"
+        );
+        assert!(matches!(app_link.tabs[0].disk, Some(Banner::DiskMissing)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_symlink_move_and_trash_only_affect_tabs_opened_through_the_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real_dir");
+        let archive = dir.path().join("archive");
+        fs::create_dir(&real_dir).unwrap();
+        fs::create_dir(&archive).unwrap();
+
+        let real_a = real_dir.join("a.md");
+        let real_b = real_dir.join("b.md");
+        fs::write(&real_a, "alpha\n").unwrap();
+        fs::write(&real_b, "beta\n").unwrap();
+        let link_dir = dir.path().join("link_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let link_b = link_dir.join("b.md");
+
+        let ctx = egui::Context::default();
+        let mut app = app(dir.path(), Some(real_a.clone()));
+        app.open_tab(link_b.clone(), true);
+        app.trash = Box::new(FolderTrash(bin.path().to_path_buf()));
+
+        app.back.push(Place {
+            path: Some(real_a.clone()),
+            offset: 1,
+        });
+        app.back.push(Place {
+            path: Some(link_b.clone()),
+            offset: 2,
+        });
+
+        app.move_entry(link_dir.clone(), archive.clone());
+
+        let moved_link_dir = archive.join("link_dir");
+        let moved_link_b = moved_link_dir.join("b.md");
+        assert_eq!(
+            app.tabs[0].doc.path(),
+            Some(real_a.as_path()),
+            "moving a directory symlink must leave a tab on real_dir/a.md untouched"
+        );
+        assert_eq!(
+            app.tabs[1].doc.path(),
+            Some(moved_link_b.as_path()),
+            "moving a directory symlink must retarget a tab opened through link_dir/b.md"
+        );
+        assert_eq!(
+            app.back[0].path.as_deref(),
+            Some(real_a.as_path()),
+            "moving a directory symlink must leave history on real_dir/a.md untouched"
+        );
+        assert_eq!(
+            app.back[1].path.as_deref(),
+            Some(moved_link_b.as_path()),
+            "history back place must agree with the moved tab"
+        );
+
+        app.trash_confirm = Some(moved_link_dir.clone());
+        let mut time = 0.0;
+        drive(
+            &ctx,
+            &mut app,
+            &mut time,
+            vec![shortcut(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+
+        assert!(real_a.exists());
+        assert!(!matches!(app.tabs[0].banner, Some(Banner::DiskMissing)));
+        assert!(!matches!(app.tabs[0].disk, Some(Banner::DiskMissing)));
+        assert!(matches!(app.tabs[1].banner, Some(Banner::DiskMissing)));
+        assert!(matches!(app.tabs[1].disk, Some(Banner::DiskMissing)));
     }
 }

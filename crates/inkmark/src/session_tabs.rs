@@ -42,9 +42,19 @@ pub(crate) fn encode(session: &Session) -> String {
     } else {
         session.active.min(session.tabs.len() - 1)
     };
-    let mut out = format!("2\n{active}\n");
+    let escaped = session
+        .tabs
+        .iter()
+        .any(|tab| needs_escape(&tab.path.to_string_lossy()));
+    let version = if escaped { 2 } else { 1 };
+    let mut out = format!("{version}\n{active}\n");
     for tab in &session.tabs {
-        let path = escape_path(&tab.path.to_string_lossy());
+        let raw = tab.path.to_string_lossy();
+        let path = if escaped {
+            escape_path(&raw)
+        } else {
+            raw.into_owned()
+        };
         let kind = if tab.preview { "preview" } else { "pinned" };
         let millis = frac_millis(tab.scroll_frac);
         out.push_str(&format!(
@@ -104,7 +114,11 @@ fn parse_tab(line: &str, escaped: bool) -> Option<StoredTab> {
     })
 }
 
-fn escape_path(path: &str) -> String {
+pub(crate) fn needs_escape(path: &str) -> bool {
+    path.contains(['\\', '\n', '\r'])
+}
+
+pub(crate) fn escape_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for ch in path.chars() {
         match ch {
@@ -117,7 +131,7 @@ fn escape_path(path: &str) -> String {
     out
 }
 
-fn unescape_path(text: &str) -> Option<String> {
+pub(crate) fn unescape_path(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
@@ -210,8 +224,14 @@ mod tests {
     fn an_empty_session_round_trips_and_garbage_is_ignored() {
         let empty = parse("1\n0\n").unwrap();
         assert!(empty.tabs.is_empty());
-        assert_eq!(encode(&empty), "2\n0\n");
+        assert_eq!(encode(&empty), "1\n0\n");
         assert!(parse("2\n0\n").unwrap().tabs.is_empty());
+
+        let plain = Session {
+            active: 0,
+            tabs: vec![tab("/notes/plain.md", false, 0, 0, 0.0)],
+        };
+        assert!(encode(&plain).starts_with("1\n"));
 
         assert!(parse("").is_none());
         assert!(parse("nope\n").is_none());

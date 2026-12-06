@@ -66,14 +66,16 @@ fn apply_font(settings: &mut Settings, font: &toml::Value) -> Result<(), String>
     let size = |key: &str| -> Result<Option<f32>, String> {
         let value = match font.get(key) {
             None => return Ok(None),
-            Some(toml::Value::Integer(n)) => *n as f32,
-            Some(toml::Value::Float(f)) => *f as f32,
+            Some(toml::Value::Integer(n)) => *n as f64,
+            Some(toml::Value::Float(f)) => *f,
             Some(_) => return Err(format!("font.{key} must be a number")),
         };
         if !value.is_finite() {
             return Err(format!("font.{key} must be a finite number"));
         }
-        Ok(Some(value.clamp(*SIZES.start(), *SIZES.end())))
+        Ok(Some(
+            value.clamp(f64::from(*SIZES.start()), f64::from(*SIZES.end())) as f32,
+        ))
     };
     settings.code_font = name("code")?;
     settings.text_font = name("text")?;
@@ -233,6 +235,8 @@ mod tests {
             let err = parse(&format!("[font]\ntext_size = {bad}\n")).unwrap_err();
             assert!(err.contains("font.text_size"), "{bad}: {err}");
         }
+        let huge = parse("[font]\ncode_size = 1e39\n").unwrap();
+        assert_eq!(huge.code_size, Some(*SIZES.end()));
     }
 
     #[test]

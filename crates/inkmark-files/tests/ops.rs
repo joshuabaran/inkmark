@@ -147,8 +147,7 @@ fn move_into_allows_moving_dir_symlink_into_its_target() {
 
 #[test]
 fn move_into_handles_single_component_relative_path() {
-    let rel = std::path::Path::new("Cargo.toml");
-    assert!(rel.exists());
+    let rel = std::path::Path::new("inkmark-single-component-test.md");
     assert_eq!(
         move_into(rel, std::path::Path::new(".")),
         Ok(rel.to_path_buf())
