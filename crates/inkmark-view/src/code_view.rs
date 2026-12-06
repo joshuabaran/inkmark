@@ -67,6 +67,8 @@ pub struct CodeView {
     viewport: f32,
     /// Per-pane minimap toggle; survives mode switches with the view.
     pub show_minimap: bool,
+    /// Prevents editing, IME input, and heading fold toggles.
+    pub read_only: bool,
     /// The selection was set from outside in current offsets: don't map it
     /// through edits on the next sync.
     selection_current: bool,
@@ -267,6 +269,7 @@ impl CodeView {
             scrolled: false,
             viewport: 0.0,
             show_minimap: true,
+            read_only: false,
             selection_current: false,
             pending_scroll: None,
             follow: None,
@@ -519,6 +522,15 @@ impl CodeView {
             self.apply_scroll_pos(pos);
         }
 
+        if self.read_only {
+            self.preedit.clear();
+            self.pending_folds = None;
+            if !self.folds.ranges().is_empty() {
+                let cleared = self.folds.ranges().to_vec();
+                self.folds.clear();
+                self.restore_fold_heights(doc, &cleared);
+            }
+        }
         if focused {
             let current = parse
                 .as_deref()
@@ -584,7 +596,7 @@ impl CodeView {
         let parse = parse.map(|p| &*p);
         let caret = self.paint(ui, doc, parse.map(ParseState::output), frame, focused);
 
-        if focused {
+        if focused && !self.read_only {
             let to_global = ui
                 .ctx()
                 .layer_transform_to_global(ui.layer_id())
@@ -1151,23 +1163,27 @@ impl CodeView {
         let events = ui.input(|i| i.events.clone());
         for event in events {
             match event {
-                Event::Text(text) if self.preedit.is_empty() => {
+                Event::Text(text) if !self.read_only && self.preedit.is_empty() => {
                     self.insert(doc, &text, EditKind::Typing);
                 }
-                Event::Paste(text) => {
+                Event::Paste(text) if !self.read_only => {
                     let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     self.insert(doc, &text, EditKind::Other);
                 }
-                Event::Copy | Event::Cut => {
+                Event::Copy => {
+                    let range = self.selection.range();
+                    if !range.is_empty() {
+                        ui.ctx().copy_text(doc.slice(range).into_owned());
+                    }
+                }
+                Event::Cut if !self.read_only => {
                     let range = self.selection.range();
                     if !range.is_empty() {
                         ui.ctx().copy_text(doc.slice(range.clone()).into_owned());
-                        if matches!(event, Event::Cut) {
-                            self.delete(doc, range, EditKind::Other);
-                        }
+                        self.delete(doc, range, EditKind::Other);
                     }
                 }
-                Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                Event::Ime(ImeEvent::Preedit { text, .. }) if !self.read_only => {
                     // fcitx echoes the current preedit, including an empty
                     // one, on every frame once the cursor rectangle is set.
                     // Arming reveal for an unchanged echo scrolls the caret
@@ -1182,14 +1198,14 @@ impl CodeView {
                     self.preedit = text;
                     self.reveal_caret = REVEAL_FRAMES;
                 }
-                Event::Ime(ImeEvent::Commit(text)) => {
+                Event::Ime(ImeEvent::Commit(text)) if !self.read_only => {
                     self.preedit.clear();
                     self.insert(doc, &text, EditKind::Typing);
                 }
                 Event::Ime(ImeEvent::DeleteSurrounding {
                     before_chars,
                     after_chars,
-                }) => {
+                }) if !self.read_only => {
                     let mut range = self.selection.range();
                     for _ in 0..before_chars {
                         range.start = doc.prev_char_boundary(range.start);
@@ -1268,6 +1284,7 @@ impl CodeView {
                 self.move_to(doc, target, shift);
                 self.upstream_at = upstream.then_some(target);
             }
+            Key::Backspace | Key::Delete | Key::Enter | Key::Tab if self.read_only => {}
             Key::Backspace if !range.is_empty() => self.delete(doc, range, EditKind::Deleting),
             Key::Delete if !range.is_empty() => self.delete(doc, range, EditKind::Deleting),
             Key::Backspace => {
@@ -1305,6 +1322,91 @@ impl CodeView {
         extend: bool,
         from_table: &mut bool,
     ) -> bool {
+        if self.read_only {
+            match action {
+                Action::SelectAll
+                | Action::WordLeft
+                | Action::WordRight
+                | Action::DocumentStart
+                | Action::DocumentEnd
+                | Action::SelectWord
+                | Action::SelectParagraph
+                | Action::MatchBracket => {}
+                Action::InsertRowAbove
+                | Action::InsertRowBelow
+                | Action::InsertColumnLeft
+                | Action::InsertColumnRight
+                | Action::DeleteRow
+                | Action::DeleteColumn
+                | Action::MoveRowUp
+                | Action::MoveRowDown
+                | Action::MoveColumnLeft
+                | Action::MoveColumnRight
+                | Action::FormatTable
+                | Action::InsertTable => {
+                    *from_table = true;
+                    return false;
+                }
+                Action::Undo
+                | Action::Redo
+                | Action::Bold
+                | Action::Italic
+                | Action::Code
+                | Action::Strikethrough
+                | Action::Link
+                | Action::ToggleTask
+                | Action::Heading0
+                | Action::Heading1
+                | Action::Heading2
+                | Action::Heading3
+                | Action::Heading4
+                | Action::Heading5
+                | Action::Heading6
+                | Action::DeleteWordLeft
+                | Action::DeleteWordRight => return true,
+                Action::CycleMode
+                | Action::FocusCode
+                | Action::FocusLive
+                | Action::ToggleMinimap
+                | Action::OpenFile
+                | Action::Save
+                | Action::SaveAs
+                | Action::OpenFolder
+                | Action::ToggleSidebar
+                | Action::NewFile
+                | Action::RecentFiles
+                | Action::Back
+                | Action::Forward
+                | Action::Rename
+                | Action::MoveToTrash
+                | Action::Find
+                | Action::Replace
+                | Action::FindNext
+                | Action::FindPrevious
+                | Action::GoToLine
+                | Action::SearchFolder
+                | Action::PinSearchResult
+                | Action::ToggleOutline
+                | Action::NewFolder
+                | Action::ShowKeys
+                | Action::CloseTab
+                | Action::TabNext
+                | Action::TabPrevious
+                | Action::TabLeft
+                | Action::TabRight
+                | Action::Tab1
+                | Action::Tab2
+                | Action::Tab3
+                | Action::Tab4
+                | Action::Tab5
+                | Action::Tab6
+                | Action::Tab7
+                | Action::Tab8
+                | Action::Tab9
+                | Action::ReopenTab
+                | Action::ShowSyntax => return false,
+            }
+        }
         if let Some(command) = tables::command(action) {
             let Some(parse) = parse else {
                 *from_table = true;
@@ -1447,11 +1549,14 @@ impl CodeView {
             return self.end_drag_if_released(down);
         };
         if pressed && response.hovered() {
-            let hit = self
-                .marker_hits
-                .iter()
-                .find(|hit| hit.rect.contains(pos))
-                .map(|hit| (hit.body.clone(), hit.child));
+            let hit = (!self.read_only)
+                .then(|| {
+                    self.marker_hits
+                        .iter()
+                        .find(|hit| hit.rect.contains(pos))
+                        .map(|hit| (hit.body.clone(), hit.child))
+                })
+                .flatten();
             if let Some((body, child)) = hit {
                 self.folds.toggle(body, child);
                 self.lines.invalidate();
@@ -1625,7 +1730,9 @@ impl CodeView {
                 let last = ((rect.bottom() - y) / row_h).ceil().max(0.0) as usize + 1;
                 first.min(rows.count())..last.min(rows.count())
             });
-            if let Some((body, child)) = self.marker_for(line) {
+            if !self.read_only
+                && let Some((body, child)) = self.marker_for(line)
+            {
                 let mark = if self.folds.covers(&body, child) {
                     "▸"
                 } else {
