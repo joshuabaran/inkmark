@@ -9,7 +9,7 @@ use pulldown_cmark::{BrokenLink, CowStr, Event, Parser, Tag};
 
 use crate::map::{Span, SpanKind, Style};
 use crate::pulldown::GFM_OPTIONS;
-use crate::tree::BlockKind;
+use crate::tree::{BlockKind, Leaf};
 use crate::{ParseOutput, normalize_label};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,19 +41,16 @@ pub fn link_at(doc: &Document, out: &ParseOutput, offset: usize) -> Option<Link>
     if !span.style.contains(Style::LINK) {
         return None;
     }
-    // Re-parse the outermost container around the leaf so multi-line links
-    // inside blockquotes keep their `> ` prefixes on line 1 as well as
-    // continuation lines. Reference links resolve through `out.link_defs`.
+    // Re-parse a bounded scope around the leaf so multi-line links inside
+    // blockquotes keep their `> ` prefixes without scanning a huge container.
+    // Reference links resolve through `out.link_defs`.
     let leaf = out
         .blocks
         .leaves_from(offset)
         .next()
         .filter(|l| l.block.range.start <= offset && offset < l.block.range.end)?;
-    let scope = leaf
-        .containers
-        .first()
-        .map_or(leaf.block.range.clone(), |c| c.range.clone());
-    if !valid_range(doc, &scope) || offset < scope.start || offset >= scope.end {
+    let scope = leaf_reparse_scope(doc, &leaf)?;
+    if offset < scope.start || offset >= scope.end {
         return None;
     }
     let text = doc.slice(scope.clone()).into_owned();
@@ -314,8 +311,46 @@ pub fn definition_label(line: &str) -> Option<&str> {
     None
 }
 
-fn valid_range(doc: &Document, range: &Range<usize>) -> bool {
+const MAX_CONTAINER_REPARSE_BYTES: usize = 16 * 1024;
+
+pub(crate) fn valid_range(doc: &Document, range: &Range<usize>) -> bool {
     range.start <= range.end && doc.is_char_boundary(range.start) && doc.is_char_boundary(range.end)
+}
+
+/// Byte range to re-parse for inline links or images inside `leaf`.
+///
+/// Outside blockquotes, `leaf.block.range` is self-contained. Inside a
+/// blockquote, line 1 starts after the `> ` prefix while continuation lines
+/// keep it, so extending back to `line_start` preserves the prefix in O(leaf)
+/// without re-parsing the whole container. If the prefix after the last `>`
+/// could trigger an indented code block, fall back to the outermost container
+/// up to `MAX_CONTAINER_REPARSE_BYTES`.
+pub(crate) fn leaf_reparse_scope(doc: &Document, leaf: &Leaf) -> Option<Range<usize>> {
+    if !valid_range(doc, &leaf.block.range) {
+        return None;
+    }
+    if !leaf
+        .containers
+        .iter()
+        .any(|c| c.kind == BlockKind::BlockQuote)
+    {
+        return Some(leaf.block.range.clone());
+    }
+    let line_start = doc.line_to_byte(doc.byte_to_line(leaf.block.range.start));
+    let prefix = doc.slice(line_start..leaf.block.range.start);
+    let after_quote = prefix
+        .rsplit_once('>')
+        .map_or(prefix.as_ref(), |(_, rest)| rest);
+    let indented_code_risk = after_quote.contains('\t')
+        || (after_quote.bytes().all(|b| b == b' ') && after_quote.len() >= 4);
+    if indented_code_risk
+        && let Some(outer) = leaf.containers.first()
+        && outer.range.len() <= MAX_CONTAINER_REPARSE_BYTES
+        && valid_range(doc, &outer.range)
+    {
+        return Some(outer.range.clone());
+    }
+    Some(line_start..leaf.block.range.end)
 }
 
 fn span_at(out: &ParseOutput, offset: usize) -> Option<Span> {
@@ -542,6 +577,38 @@ mod tests {
         assert_eq!(at(src, "deep"), dest("https://deep.example"));
         assert_eq!(at(src, "link"), dest("https://deep.example"));
         assert_eq!(at(src, "dest"), dest("https://split.example"));
+
+        // Indented nested list without a blockquote and a deeply nested list
+        // inside a blockquote.
+        let nested = "   - outer\n     - [indented\n       item](https://list.example)\n\n\
+                      > - outer\n>   - inner\n>\n>     [deep\n>     list](https://quoted-list.example)\n";
+        assert_eq!(at(nested, "indented"), dest("https://list.example"));
+        assert_eq!(at(nested, "deep"), dest("https://quoted-list.example"));
+    }
+
+    #[test]
+    fn large_blockquote_reparse_scope_stays_bounded_to_leaf() {
+        let mut src = String::new();
+        for i in 0..2000 {
+            src.push_str(&format!("> filler paragraph {i} with some words\n>\n"));
+        }
+        src.push_str("> [tail\n> link](https://tail.example)\n");
+        let doc = Document::from_text(&src);
+        let out = GfmParser.parse(&src);
+        let pos = src.rfind("tail").unwrap();
+        let leaf = out
+            .blocks
+            .leaves_from(pos)
+            .next()
+            .filter(|l| l.block.range.contains(&pos))
+            .unwrap();
+        let scope = leaf_reparse_scope(&doc, &leaf).unwrap();
+        assert!(
+            scope.len() < 128,
+            "expected O(leaf) scope, got {} bytes",
+            scope.len()
+        );
+        assert_eq!(link_at(&doc, &out, pos), dest("https://tail.example"));
     }
 
     #[test]

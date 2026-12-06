@@ -4,6 +4,7 @@ use std::ops::Range;
 use inkmark_buffer::Document;
 use pulldown_cmark::{BrokenLink, CowStr, Event, Parser, Tag};
 
+use crate::links::leaf_reparse_scope;
 use crate::normalize_label;
 use crate::pulldown::GFM_OPTIONS;
 use crate::tree::Leaf;
@@ -58,24 +59,17 @@ pub fn inline_images(src: &str, link_defs: &HashMap<String, String>) -> Vec<Inli
     images
 }
 
-/// Images in `leaf`, with `range` in document byte offsets. Re-parses the
-/// leaf's outermost container so multi-line images inside blockquotes keep
-/// their `> ` prefixes intact.
+/// Images in `leaf`, with `range` in document byte offsets. Re-parses a
+/// bounded scope around `leaf` so multi-line images inside blockquotes keep
+/// their `> ` prefixes without re-parsing a huge container.
 pub fn leaf_images(
     doc: &Document,
     leaf: &Leaf,
     link_defs: &HashMap<String, String>,
 ) -> Vec<InlineImage> {
-    let scope = leaf
-        .containers
-        .first()
-        .map_or(leaf.block.range.clone(), |c| c.range.clone());
-    if scope.start > scope.end
-        || !doc.is_char_boundary(scope.start)
-        || !doc.is_char_boundary(scope.end)
-    {
+    let Some(scope) = leaf_reparse_scope(doc, leaf) else {
         return Vec::new();
-    }
+    };
     let text = doc.slice(scope.clone());
     inline_images(&text, link_defs)
         .into_iter()
@@ -159,5 +153,33 @@ mod tests {
         assert_eq!(imgs[0].dest, "img.png");
         assert_eq!(imgs[0].alt, "alt text");
         assert_eq!(&src[imgs[0].range.clone()], "![alt\n> text](img.png)");
+    }
+
+    #[test]
+    fn leaf_images_in_large_blockquote_stay_bounded_and_resolve() {
+        let mut src = String::new();
+        for i in 0..2000 {
+            src.push_str(&format!("> filler paragraph {i} with some words\n>\n"));
+        }
+        src.push_str("> ![tail\n> alt](tail.png)\n");
+        let doc = Document::from_text(&src);
+        let out = crate::GfmParser.parse(&src);
+        let pos = src.rfind("tail.png").unwrap();
+        let leaf = out
+            .blocks
+            .leaves_from(pos)
+            .next()
+            .filter(|l| l.block.range.contains(&pos))
+            .unwrap();
+        let scope = leaf_reparse_scope(&doc, &leaf).unwrap();
+        assert!(
+            scope.len() < 128,
+            "expected O(leaf) scope, got {} bytes",
+            scope.len()
+        );
+        let imgs = leaf_images(&doc, &leaf, &out.link_defs);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].dest, "tail.png");
+        assert_eq!(imgs[0].alt, "tail alt");
     }
 }
