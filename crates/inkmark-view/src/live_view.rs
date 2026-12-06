@@ -2271,13 +2271,75 @@ impl LiveView {
         StepVisibility::Hidden
     }
 
-    /// One step left or right (by grapheme or word), skipping hidden bytes.
+    /// Steps `from` one unit left or right (using `one`), skipping hidden bytes.
     ///
     /// A long-line notice (see `live_layout::long_notice`) is crossed whole
     /// by a move, without reading the source it stands for. A selection
     /// stops at its edge rather than taking the whole block, and a delete at
-    /// its edge takes one grapheme (or word) of the source, as the code pane
-    /// would.
+    /// its edge takes one unit of the source, as the code pane would.
+    fn step_from(
+        &self,
+        doc: &Document,
+        parse: &ParseOutput,
+        from: usize,
+        forward: bool,
+        one: impl Fn(usize) -> usize,
+        purpose: Step,
+    ) -> usize {
+        // The edge facing the step, and the one across.
+        let edges = |block: Range<usize>| {
+            if forward {
+                (block.start, block.end)
+            } else {
+                (block.end, block.start)
+            }
+        };
+        if let Some(block) = notice_at(doc, parse, from) {
+            let (near, far) = edges(block);
+            if from == near {
+                return match purpose {
+                    Step::Move => far,
+                    Step::Select => from,
+                    Step::Delete => one(from),
+                };
+            }
+        }
+        const MAX_STEP_ITERS: usize = 4096;
+        let mut at = from;
+        let mut pending_jump: Option<usize> = None;
+        for _ in 0..MAX_STEP_ITERS {
+            let next = match pending_jump.take() {
+                Some(target) => target,
+                None => one(at),
+            };
+            if next == at {
+                return at;
+            }
+            at = next;
+            // Into a notice from outside it (a word step can): to the edge
+            // across for a move, to the edge crossed otherwise.
+            if let Some(block) = notice_at(doc, parse, at).filter(|b| b.start < at && at < b.end) {
+                let (near, far) = edges(block);
+                return if purpose == Step::Move { far } else { near };
+            }
+            match self.visibility_step(doc, parse, at, forward) {
+                StepVisibility::Visible => return at,
+                StepVisibility::Jump(target) => {
+                    if (forward && target > at) || (!forward && target < at) {
+                        pending_jump = Some(target);
+                    }
+                }
+                StepVisibility::Hidden => {}
+            }
+        }
+        debug_assert!(
+            false,
+            "LiveView::step_from exceeded {MAX_STEP_ITERS} iterations"
+        );
+        at
+    }
+
+    /// One step left or right (by grapheme or word), skipping hidden bytes.
     fn step(
         &self,
         doc: &Document,
@@ -2292,54 +2354,7 @@ impl LiveView {
             (false, false) => motion::prev_grapheme(doc, at),
             (false, true) => motion::prev_word(doc, at),
         };
-        let head = self.selection.head;
-        // The edge facing the step, and the one across.
-        let edges = |block: Range<usize>| {
-            if forward {
-                (block.start, block.end)
-            } else {
-                (block.end, block.start)
-            }
-        };
-        if let Some(block) = notice_at(doc, parse, head) {
-            let (near, far) = edges(block);
-            if head == near {
-                return match purpose {
-                    Step::Move => far,
-                    Step::Select => head,
-                    Step::Delete => one(head),
-                };
-            }
-        }
-        let mut at = head;
-        let mut pending_jump: Option<usize> = None;
-        loop {
-            let next = match pending_jump.take() {
-                Some(target) => target,
-                None => one(at),
-            };
-            if next == at {
-                break;
-            }
-            at = next;
-            // Into a notice from outside it (a word step can): to the edge
-            // across for a move, to the edge crossed otherwise.
-            if let Some(block) = notice_at(doc, parse, at).filter(|b| b.start < at && at < b.end) {
-                let (near, far) = edges(block);
-                at = if purpose == Step::Move { far } else { near };
-                break;
-            }
-            match self.visibility_step(doc, parse, at, forward) {
-                StepVisibility::Visible => break,
-                StepVisibility::Jump(target) => {
-                    if (forward && target > at) || (!forward && target < at) {
-                        pending_jump = Some(target);
-                    }
-                }
-                StepVisibility::Hidden => {}
-            }
-        }
-        at
+        self.step_from(doc, parse, self.selection.head, forward, one, purpose)
     }
 
     /// Moves an end of the selection that lies inside a long-line notice
@@ -2552,12 +2567,35 @@ impl LiveView {
                     before_chars,
                     after_chars,
                 }) => {
-                    let mut range = self.selection.range();
+                    // Widens any active selection on both sides (matching the
+                    // IME contract where DeleteSurrounding precedes a Commit),
+                    // stepping over hidden live-view syntax and clamping to
+                    // the current table cell so pipes are never deleted.
+                    let orig = self.selection.range();
+                    let mut range = orig.clone();
                     for _ in 0..before_chars {
-                        range.start = doc.prev_char_boundary(range.start);
+                        range.start = self.step_from(
+                            doc,
+                            parse,
+                            range.start,
+                            false,
+                            |at| doc.prev_char_boundary(at),
+                            Step::Delete,
+                        );
                     }
                     for _ in 0..after_chars {
-                        range.end = doc.next_char_boundary(range.end);
+                        range.end = self.step_from(
+                            doc,
+                            parse,
+                            range.end,
+                            true,
+                            |at| doc.next_char_boundary(at),
+                            Step::Delete,
+                        );
+                    }
+                    if let Some(cell) = self.cell_text_range(doc, parse) {
+                        range.start = range.start.max(cell.start).min(orig.start);
+                        range.end = range.end.min(cell.end).max(orig.end);
                     }
                     self.delete(doc, range, EditKind::Other)
                 }
@@ -3240,7 +3278,11 @@ impl LiveView {
                 let blank = text
                     .trim_start_matches(|c: char| c.is_whitespace() || c == '>')
                     .is_empty();
-                let raw_geom = (!blank && !is_long).then(|| self.text.geometry(&text));
+                let sel_overlaps = !selection.is_empty()
+                    && (selection.start.max(range.start) < selection.end.min(range.end)
+                        || (selection.end > range.end && selection.start <= range.end));
+                let raw_geom = (!blank && !is_long && (sel_overlaps || line == caret_line))
+                    .then(|| self.text.geometry(&text));
                 if let Some(geom) = &raw_geom
                     && !selection.is_empty()
                 {
@@ -5964,6 +6006,9 @@ mod tests {
         view.hit_upstream = true;
         view.selection_current = true;
         view.pending_scroll = Some(ScrollPos { line: 2, frac: 0.5 });
+        view.parse_revision = 7;
+        view.reveal_caret = 3;
+        view.remeasure.push(1);
         view.checkboxes.push((
             Rect::from_min_size(pos2(0.0, 0.0), vec2(10.0, 10.0)),
             2,
@@ -5983,6 +6028,9 @@ mod tests {
         assert!(!view.hit_upstream);
         assert!(!view.selection_current);
         assert!(view.pending_scroll.is_none());
+        assert_eq!(view.parse_revision, 0);
+        assert_eq!(view.reveal_caret, 0);
+        assert!(view.remeasure.is_empty());
         assert!(view.checkboxes.is_empty());
     }
 
@@ -6005,6 +6053,8 @@ mod tests {
             forward, c_start,
             "stepping forward across >256-byte delimiter row must land at next cell"
         );
+        let forward_del = view.step(&doc, &parse, true, false, Step::Delete);
+        assert_eq!(forward_del, c_start);
 
         view.selection = Selection::caret(c_start);
         let backward = view.step(&doc, &parse, false, false, Step::Move);
@@ -6012,6 +6062,12 @@ mod tests {
             backward, b_end,
             "stepping backward across >256-byte delimiter row must land at previous cell"
         );
+
+        // Stepping forward past the last cell leaves the table cleanly.
+        let d_end = src.rfind('d').unwrap() + 1;
+        view.selection = Selection::caret(d_end);
+        let after_table = view.step(&doc, &parse, true, false, Step::Move);
+        assert_eq!(after_table, src.len());
     }
 
     #[test]
@@ -6081,7 +6137,7 @@ mod tests {
     }
 
     #[test]
-    fn ime_delete_surrounding_and_click_clears_preedit() {
+    fn ime_delete_surrounding_updates_document_and_clamps_to_table_cell() {
         use inkmark_parse::GfmParser;
         use std::sync::Arc;
 
@@ -6123,7 +6179,57 @@ mod tests {
         assert_eq!(doc.slice(0..doc.len()).as_ref(), "hello world!");
         assert_eq!(view.selection(), original);
 
-        // Primary click inside the live pane must clear an active preedit.
+        // Inside a table cell, DeleteSurrounding must not delete pipes or cross cells.
+        let src = "| a | b |\n| - | - |\n";
+        let mut doc = Document::from_text(src);
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        settle_parse(&mut state, &doc);
+        let mut view = LiveView::new(&ctx, Id::unique("live-ime-table"));
+        let b_end = src.find('b').unwrap() + 1;
+        view.set_selection(Selection::caret(b_end));
+        view.request_focus(&ctx);
+        let _ = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(600.0, 200.0),
+        );
+        let _ = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![Event::Ime(ImeEvent::DeleteSurrounding {
+                before_chars: 5,
+                after_chars: 5,
+            })],
+            vec2(600.0, 200.0),
+        );
+        assert_eq!(doc.slice(0..doc.len()).as_ref(), "| a |  |\n| - | - |\n");
+    }
+
+    #[test]
+    fn primary_click_clears_live_preedit() {
+        use inkmark_parse::GfmParser;
+        use std::sync::Arc;
+
+        let ctx = egui::Context::default();
+        let mut view = LiveView::new(&ctx, Id::unique("live-click-preedit"));
+        let mut doc = Document::from_text("hello world!");
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        settle_parse(&mut state, &doc);
+        view.request_focus(&ctx);
+        let _ = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(600.0, 200.0),
+        );
+
         view.preedit = "comp".to_owned();
         let _ = run_live_frame(
             &ctx,

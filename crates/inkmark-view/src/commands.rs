@@ -203,12 +203,10 @@ pub(crate) fn smart_enter(doc: &Document, sel: Selection, ctx: EnterContext) -> 
 /// that's blank (or the end of the file), else a new one. Without the blank
 /// line, text typed next would lazily continue the item or quote.
 fn leave_to_blank_line(doc: &Document, replace: Range<usize>) -> EditPlan {
-    let next_is_blank =
-        replace.end < doc.len() && doc.slice(replace.end..replace.end + 1) == "\n" && {
-            let end_line = doc.byte_to_line(replace.end);
-            end_line + 1 < doc.line_count()
-                && doc.slice(doc.line_range(end_line + 1)).trim().is_empty()
-        };
+    let next_is_blank = is_at(doc, replace.end, "\n") && {
+        let end_line = doc.byte_to_line(replace.end);
+        end_line + 1 < doc.line_count() && doc.slice(doc.line_range(end_line + 1)).trim().is_empty()
+    };
     let replacement = if next_is_blank { "" } else { "\n" };
     let caret = replace.start + 1;
     caret_plan(
@@ -823,7 +821,8 @@ mod tests {
             )),
             "\n|\nbar"
         );
-        // Selection ending mid-line removes the selected prefix too.
+        // Selection ending mid-line removes the selected prefix too, including
+        // right before a multi-byte character.
         let (text, sel) = at("- [\nhello ]world");
         assert_eq!(
             apply(&text, sel, |d, s| smart_enter(
@@ -832,6 +831,15 @@ mod tests {
                 EnterContext::default()
             )),
             "\n|world"
+        );
+        let (text, sel) = at("- [\nhello ]écho");
+        assert_eq!(
+            apply(&text, sel, |d, s| smart_enter(
+                d,
+                s,
+                EnterContext::default()
+            )),
+            "\n|écho"
         );
     }
 
