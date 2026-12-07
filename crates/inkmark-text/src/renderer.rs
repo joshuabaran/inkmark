@@ -21,6 +21,8 @@ use crate::geometry::{ClusterSpan, LineGeometry, Row};
 const TAB_WIDTH: u16 = 4;
 /// Laid-out lines kept between frames before unused ones are dropped.
 const LINE_CACHE_CAPACITY: usize = 4096;
+/// Estimated bytes kept in the line cache before oldest entries are evicted.
+const LINE_CACHE_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 /// Bounds on monospace wide-character font scaling so a degenerate fallback
 /// glyph advance cannot request an enormous swash rasterization.
 const WIDE_SCALE_MIN: f32 = 0.1;
@@ -1024,18 +1026,33 @@ impl TextRenderer {
                 .filter(|m| !m.is_empty())
                 .map(Shape::mesh),
         );
-        if self.lines.len() > LINE_CACHE_CAPACITY {
-            let frame = self.frame;
-            let mut kept = 0;
-            self.lines.retain(|_, line| {
-                if line.last_used == frame {
-                    kept += line.bytes;
-                    true
-                } else {
-                    false
-                }
-            });
-            self.cached_bytes = kept;
+        if self.lines.len() > LINE_CACHE_CAPACITY || self.cached_bytes > LINE_CACHE_BYTE_LIMIT {
+            self.trim_line_cache();
+        }
+    }
+
+    fn trim_line_cache(&mut self) {
+        let frame = self.frame;
+        let target_lines = LINE_CACHE_CAPACITY * 3 / 4;
+        let target_bytes = LINE_CACHE_BYTE_LIMIT * 3 / 4;
+
+        let mut candidates: Vec<(u64, u64)> = self
+            .lines
+            .iter()
+            .filter(|(_, line)| line.last_used < frame)
+            .map(|(&hash, line)| (line.last_used, hash))
+            .collect();
+        candidates.sort_unstable_by_key(|&(last_used, _)| last_used);
+
+        for (_, hash) in candidates {
+            if self.lines.len() <= target_lines && self.cached_bytes <= target_bytes {
+                break;
+            }
+            if let Some(removed) = self.lines.remove(&hash) {
+                self.cached_bytes = self.cached_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        if self.lines.capacity() > LINE_CACHE_CAPACITY * 2 {
             self.lines.shrink_to_fit();
         }
     }
@@ -1926,5 +1943,79 @@ mod tests {
                 "monospace={monospace}: click at {right_half_x} in {c:?}"
             );
         }
+    }
+
+    fn test_painter(ctx: &egui::Context) -> Painter {
+        Painter::new(
+            ctx.clone(),
+            egui::LayerId::new(egui::Order::Background, egui::Id::unique("test")),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0)),
+        )
+    }
+
+    #[test]
+    fn end_frame_evicts_oldest_lines_when_byte_limit_exceeded() {
+        let ctx = egui::Context::default();
+        let mut r = TextRenderer::new(&ctx);
+        let cfg = config();
+        let painter = test_painter(&ctx);
+        let pad = "word ".repeat(2000);
+        let mut lines = Vec::new();
+
+        for i in 0..25usize {
+            r.begin_frame(cfg, 1.0);
+            let text = format!("{i:04} {pad}");
+            let _ = r.geometry(&text);
+            r.end_frame(GlyphMeshes::default(), &painter);
+            lines.push(text);
+        }
+
+        assert!(r.cached_lines() < LINE_CACHE_CAPACITY);
+        assert!(
+            r.cached_line_bytes() <= LINE_CACHE_BYTE_LIMIT,
+            "cached_bytes={} exceeded limit={LINE_CACHE_BYTE_LIMIT}",
+            r.cached_line_bytes()
+        );
+        let oldest_hash = RichLine::plain(&lines[0]).key_hash();
+        let newest_hash = RichLine::plain(lines.last().unwrap()).key_hash();
+        assert!(!r.lines.contains_key(&oldest_hash));
+        assert!(r.lines.contains_key(&newest_hash));
+        assert!(r.cached_lines() > 1, "recent lines should remain cached");
+    }
+
+    #[test]
+    fn end_frame_lru_keeps_recent_lines_past_count_capacity() {
+        let ctx = egui::Context::default();
+        let mut r = TextRenderer::new(&ctx);
+        let cfg = config();
+        let painter = test_painter(&ctx);
+
+        r.begin_frame(cfg, 1.0);
+        let oldest = "oldest-frame-1";
+        let _ = r.geometry(oldest);
+        r.end_frame(GlyphMeshes::default(), &painter);
+
+        r.begin_frame(cfg, 1.0);
+        for i in 1..LINE_CACHE_CAPACITY {
+            let text = format!("a{i}");
+            let _ = r.geometry(&text);
+        }
+        r.end_frame(GlyphMeshes::default(), &painter);
+        assert_eq!(r.cached_lines(), LINE_CACHE_CAPACITY);
+
+        r.begin_frame(cfg, 1.0);
+        let recent = "recent-frame-3";
+        let _ = r.geometry(recent);
+        r.end_frame(GlyphMeshes::default(), &painter);
+
+        r.begin_frame(cfg, 1.0);
+        let newest = "newest-frame-4";
+        let _ = r.geometry(newest);
+        r.end_frame(GlyphMeshes::default(), &painter);
+
+        assert!(r.cached_lines() <= LINE_CACHE_CAPACITY);
+        assert!(!r.lines.contains_key(&RichLine::plain(oldest).key_hash()));
+        assert!(r.lines.contains_key(&RichLine::plain(recent).key_hash()));
+        assert!(r.lines.contains_key(&RichLine::plain(newest).key_hash()));
     }
 }

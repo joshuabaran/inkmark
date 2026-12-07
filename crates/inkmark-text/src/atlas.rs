@@ -11,6 +11,9 @@ const PAGE_SIZE: u32 = 1024;
 const PADDING: u32 = 1;
 /// Pages allowed before the atlas clears itself at the next frame boundary.
 const MAX_PAGES: usize = 4;
+/// Cached glyph entries allowed (including zero-width and oversized `None`
+/// entries that consume no page space) before clearing at the next frame.
+const MAX_GLYPH_ENTRIES: usize = 32_768;
 /// Quads are pixel-snapped, so texels map 1:1 to screen pixels.
 const TEXTURE_OPTIONS: TextureOptions = TextureOptions::NEAREST;
 
@@ -113,7 +116,7 @@ impl GlyphAtlas {
         }
         self.reset_pending = false;
         self.stats.resets += 1;
-        self.glyphs.clear();
+        self.glyphs = HashMap::new();
         self.pages.truncate(MAX_PAGES);
         for page in &mut self.pages {
             page.packer.clear();
@@ -127,6 +130,10 @@ impl GlyphAtlas {
             return *glyph;
         }
         let glyph = self.rasterize(font_system, key);
+        if self.glyphs.len() >= MAX_GLYPH_ENTRIES {
+            self.reset_pending = true;
+            glyph?;
+        }
         self.glyphs.insert(key, glyph);
         glyph
     }
@@ -271,6 +278,45 @@ mod tests {
         let after = atlas.stats();
         assert_eq!(after.glyphs, 0);
         assert_eq!(after.pages, MAX_PAGES);
+        assert_eq!(after.resets, 1);
+    }
+
+    #[test]
+    fn none_glyph_entries_cap_and_reset_at_next_frame() {
+        let ctx = Context::default();
+        let mut font_system = FontSystem::new();
+        let font_id = face_that_can_overflow(font_system.db());
+        let mut atlas = GlyphAtlas::new(&ctx);
+        atlas.begin_frame();
+
+        let key_at = |i: usize| {
+            CacheKey::new(
+                font_id,
+                u16::MAX,
+                10.0 + i as f32 * 0.25,
+                (0.0, 0.0),
+                fontdb::Weight::NORMAL,
+                CacheKeyFlags::empty(),
+            )
+            .0
+        };
+        let prefill = MAX_GLYPH_ENTRIES - 5;
+        for i in 0..prefill {
+            atlas.glyphs.insert(key_at(i), None);
+        }
+        for i in prefill..(MAX_GLYPH_ENTRIES + 20) {
+            assert!(atlas.get(&mut font_system, key_at(i)).is_none());
+        }
+
+        let before = atlas.stats();
+        assert_eq!(before.glyphs, MAX_GLYPH_ENTRIES);
+        assert_eq!(before.pages, 0);
+        assert_eq!(before.resets, 0);
+
+        atlas.begin_frame();
+        let after = atlas.stats();
+        assert_eq!(after.glyphs, 0);
+        assert_eq!(after.pages, 0);
         assert_eq!(after.resets, 1);
     }
 
