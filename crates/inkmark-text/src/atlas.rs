@@ -132,7 +132,11 @@ impl GlyphAtlas {
         let glyph = self.rasterize(font_system, key);
         if self.glyphs.len() >= MAX_GLYPH_ENTRIES {
             self.reset_pending = true;
-            glyph?;
+            // Skip caching further None misses past the cap; still cache Some
+            // glyphs so their atlas handles remain valid for this frame.
+            let placed = glyph?;
+            self.glyphs.insert(key, Some(placed));
+            return Some(placed);
         }
         self.glyphs.insert(key, glyph);
         glyph
@@ -313,10 +317,41 @@ mod tests {
         assert_eq!(before.pages, 0);
         assert_eq!(before.resets, 0);
 
+        // At the cap, a real Some glyph is still inserted so its handle stays valid
+        // for the current frame, and subsequent lookups hit the cache.
+        let mut rendered = None;
+        for glyph_id in 1..200u16 {
+            let (key, _, _) = CacheKey::new(
+                font_id,
+                glyph_id,
+                24.0,
+                (0.0, 0.0),
+                fontdb::Weight::NORMAL,
+                CacheKeyFlags::empty(),
+            );
+            if let Some(g) = atlas.get(&mut font_system, key) {
+                rendered = Some((key, g));
+                break;
+            }
+        }
+        let (rendered_key, first) = rendered.expect("face should have a rasterizable glyph");
+        let after_some = atlas.stats();
+        assert_eq!(after_some.glyphs, MAX_GLYPH_ENTRIES + 1);
+        let second = atlas
+            .get(&mut font_system, rendered_key)
+            .expect("cached Some glyph should hit");
+        assert_eq!(second.page, first.page);
+        assert_eq!(second.uv, first.uv);
+        assert_eq!(second.size, first.size);
+        assert_eq!(
+            atlas.stats().rasterized_last_frame,
+            after_some.rasterized_last_frame
+        );
+
         atlas.begin_frame();
         let after = atlas.stats();
         assert_eq!(after.glyphs, 0);
-        assert_eq!(after.pages, 0);
+        assert_eq!(after.pages, 1);
         assert_eq!(after.resets, 1);
     }
 

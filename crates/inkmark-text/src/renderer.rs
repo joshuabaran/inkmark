@@ -920,6 +920,7 @@ impl TextRenderer {
             };
             let bytes = account(&key, &buffer_line, self.line_height_px);
             if let Some(old) = self.lines.remove(&hash) {
+                debug_assert!(self.cached_bytes >= old.bytes);
                 self.cached_bytes = self.cached_bytes.saturating_sub(old.bytes);
             }
             self.cached_bytes += bytes;
@@ -1049,6 +1050,7 @@ impl TextRenderer {
                 break;
             }
             if let Some(removed) = self.lines.remove(&hash) {
+                debug_assert!(self.cached_bytes >= removed.bytes);
                 self.cached_bytes = self.cached_bytes.saturating_sub(removed.bytes);
             }
         }
@@ -1953,6 +1955,11 @@ mod tests {
         )
     }
 
+    fn assert_cached_bytes_exact(r: &TextRenderer) {
+        let sum: usize = r.lines.values().map(|line| line.bytes).sum();
+        assert_eq!(r.cached_line_bytes(), sum);
+    }
+
     #[test]
     fn end_frame_evicts_oldest_lines_when_byte_limit_exceeded() {
         let ctx = egui::Context::default();
@@ -1960,27 +1967,65 @@ mod tests {
         let cfg = config();
         let painter = test_painter(&ctx);
         let pad = "word ".repeat(2000);
+        let target_bytes = LINE_CACHE_BYTE_LIMIT * 3 / 4;
         let mut lines = Vec::new();
 
-        for i in 0..25usize {
+        // Fill 8 lines on frames 1..=8 (still below the 16 MiB byte limit).
+        for i in 0..8usize {
             r.begin_frame(cfg, 1.0);
             let text = format!("{i:04} {pad}");
             let _ = r.geometry(&text);
             r.end_frame(GlyphMeshes::default(), &painter);
             lines.push(text);
         }
+        assert_eq!(r.cached_lines(), 8);
+        assert!(r.cached_line_bytes() <= LINE_CACHE_BYTE_LIMIT);
 
+        // Re-touch lines[0] on frame 9 so its last_used is newer than lines[1..8]
+        // (separates true LRU from FIFO insertion order).
+        r.begin_frame(cfg, 1.0);
+        let _ = r.geometry(&lines[0]);
+        r.end_frame(GlyphMeshes::default(), &painter);
+        assert_eq!(r.cached_lines(), 8);
+
+        // Keep adding one large line per frame until the first byte-limit trim fires.
+        let mut trimmed = false;
+        for i in 8..30usize {
+            let before = r.cached_lines();
+            r.begin_frame(cfg, 1.0);
+            let text = format!("{i:04} {pad}");
+            let _ = r.geometry(&text);
+            r.end_frame(GlyphMeshes::default(), &painter);
+            lines.push(text);
+            assert_cached_bytes_exact(&r);
+            if r.cached_lines() <= before {
+                trimmed = true;
+                break;
+            }
+        }
+        assert!(trimmed, "byte-limit trim should have fired");
         assert!(r.cached_lines() < LINE_CACHE_CAPACITY);
         assert!(
-            r.cached_line_bytes() <= LINE_CACHE_BYTE_LIMIT,
-            "cached_bytes={} exceeded limit={LINE_CACHE_BYTE_LIMIT}",
+            r.cached_line_bytes() <= target_bytes,
+            "cached_bytes={} exceeded hysteresis target={target_bytes}",
             r.cached_line_bytes()
         );
-        let oldest_hash = RichLine::plain(&lines[0]).key_hash();
-        let newest_hash = RichLine::plain(lines.last().unwrap()).key_hash();
-        assert!(!r.lines.contains_key(&oldest_hash));
-        assert!(r.lines.contains_key(&newest_hash));
-        assert!(r.cached_lines() > 1, "recent lines should remain cached");
+        // Re-touched lines[0] must survive while newer-inserted but untouched lines[1] is evicted.
+        assert!(r.lines.contains_key(&RichLine::plain(&lines[0]).key_hash()));
+        assert!(!r.lines.contains_key(&RichLine::plain(&lines[1]).key_hash()));
+        assert!(
+            r.lines
+                .contains_key(&RichLine::plain(lines.last().unwrap()).key_hash())
+        );
+
+        // Hysteresis: the very next frame adds a line without triggering another trim.
+        let after_trim_lines = r.cached_lines();
+        r.begin_frame(cfg, 1.0);
+        let next = format!("9999 {pad}");
+        let _ = r.geometry(&next);
+        r.end_frame(GlyphMeshes::default(), &painter);
+        assert_eq!(r.cached_lines(), after_trim_lines + 1);
+        assert_cached_bytes_exact(&r);
     }
 
     #[test]
@@ -1989,6 +2034,7 @@ mod tests {
         let mut r = TextRenderer::new(&ctx);
         let cfg = config();
         let painter = test_painter(&ctx);
+        let target_lines = LINE_CACHE_CAPACITY * 3 / 4;
 
         r.begin_frame(cfg, 1.0);
         let oldest = "oldest-frame-1";
@@ -2003,19 +2049,137 @@ mod tests {
         r.end_frame(GlyphMeshes::default(), &painter);
         assert_eq!(r.cached_lines(), LINE_CACHE_CAPACITY);
 
+        // Frame 3: re-touch a1..=a10 and add one new line to cross LINE_CACHE_CAPACITY.
         r.begin_frame(cfg, 1.0);
+        for i in 1..=10 {
+            let text = format!("a{i}");
+            let _ = r.geometry(&text);
+        }
         let recent = "recent-frame-3";
         let _ = r.geometry(recent);
         r.end_frame(GlyphMeshes::default(), &painter);
 
+        // Trim drops to target_lines: oldest is gone, all frame-3 lines survive, and
+        // most frame-2 lines survive (proving LRU + 75% retention, not full flush).
+        assert_eq!(r.cached_lines(), target_lines);
+        assert!(!r.lines.contains_key(&RichLine::plain(oldest).key_hash()));
+        assert!(r.lines.contains_key(&RichLine::plain(recent).key_hash()));
+        for i in 1..=10 {
+            let text = format!("a{i}");
+            assert!(r.lines.contains_key(&RichLine::plain(&text).key_hash()));
+        }
+        let surviving_frame2 = (11..LINE_CACHE_CAPACITY)
+            .filter(|i| {
+                r.lines
+                    .contains_key(&RichLine::plain(&format!("a{i}")).key_hash())
+            })
+            .count();
+        assert_eq!(surviving_frame2, target_lines - 11);
+        assert_cached_bytes_exact(&r);
+
+        // Hysteresis: frame 4 adds one line without triggering another trim.
         r.begin_frame(cfg, 1.0);
         let newest = "newest-frame-4";
         let _ = r.geometry(newest);
         r.end_frame(GlyphMeshes::default(), &painter);
-
-        assert!(r.cached_lines() <= LINE_CACHE_CAPACITY);
-        assert!(!r.lines.contains_key(&RichLine::plain(oldest).key_hash()));
-        assert!(r.lines.contains_key(&RichLine::plain(recent).key_hash()));
+        assert_eq!(r.cached_lines(), target_lines + 1);
         assert!(r.lines.contains_key(&RichLine::plain(newest).key_hash()));
+        assert_cached_bytes_exact(&r);
+    }
+
+    #[test]
+    fn end_frame_preserves_current_frame_when_frame_exceeds_byte_limit() {
+        let ctx = egui::Context::default();
+        let mut r = TextRenderer::new(&ctx);
+        let cfg = config();
+        let painter = test_painter(&ctx);
+        let pad = "word ".repeat(2000);
+
+        r.begin_frame(cfg, 1.0);
+        let older = "older-frame-1";
+        let _ = r.geometry(older);
+        r.end_frame(GlyphMeshes::default(), &painter);
+
+        // Single frame whose own lines exceed LINE_CACHE_BYTE_LIMIT.
+        r.begin_frame(cfg, 1.0);
+        let mut current = Vec::new();
+        while r.cached_line_bytes() <= LINE_CACHE_BYTE_LIMIT {
+            let text = format!("big-{:03} {pad}", current.len());
+            let _ = r.geometry(&text);
+            current.push(text);
+        }
+        r.end_frame(GlyphMeshes::default(), &painter);
+
+        assert!(!r.lines.contains_key(&RichLine::plain(older).key_hash()));
+        assert_eq!(r.cached_lines(), current.len());
+        for text in &current {
+            assert!(r.lines.contains_key(&RichLine::plain(text).key_hash()));
+        }
+        assert_cached_bytes_exact(&r);
+
+        // Repeating the same oversized frame stays bounded to the same set of lines.
+        let steady_bytes = r.cached_line_bytes();
+        r.begin_frame(cfg, 1.0);
+        for text in &current {
+            let _ = r.geometry(text);
+        }
+        r.end_frame(GlyphMeshes::default(), &painter);
+        assert_eq!(r.cached_lines(), current.len());
+        assert_eq!(r.cached_line_bytes(), steady_bytes);
+        assert_cached_bytes_exact(&r);
+    }
+
+    #[test]
+    fn cached_bytes_matches_sum_across_inserts_replacements_trims_and_reset() {
+        let ctx = egui::Context::default();
+        let mut r = TextRenderer::new(&ctx);
+        let cfg = config();
+        let painter = test_painter(&ctx);
+
+        r.begin_frame(cfg, 1.0);
+        let _ = r.geometry("first line");
+        let _ = r.geometry("second line");
+        assert_cached_bytes_exact(&r);
+
+        // Exercise the hash-collision replacement branch in cached_line.
+        let target_text = "replacement line with more text";
+        let target_hash = RichLine::plain(target_text).key_hash();
+        let dummy = r.lines.values().next().unwrap();
+        let dummy_bytes = dummy.bytes;
+        let colliding = CachedLine {
+            key: LineKey {
+                text: "colliding key".to_owned(),
+                runs: Vec::new(),
+                wrap_width: None,
+            },
+            line: dummy.line.clone(),
+            last_used: r.frame,
+            bytes: dummy_bytes,
+        };
+        r.lines.insert(target_hash, colliding);
+        r.cached_bytes += dummy_bytes;
+        assert_cached_bytes_exact(&r);
+
+        let _ = r.geometry(target_text);
+        assert_eq!(r.lines[&target_hash].key.text, target_text);
+        assert_cached_bytes_exact(&r);
+        r.end_frame(GlyphMeshes::default(), &painter);
+
+        // Config change in begin_frame resets map and byte counter together.
+        let bigger = TextConfig {
+            font_size: cfg.font_size + 4.0,
+            ..cfg
+        };
+        r.begin_frame(bigger, 1.0);
+        assert_eq!(r.cached_lines(), 0);
+        assert_eq!(r.cached_line_bytes(), 0);
+        assert_cached_bytes_exact(&r);
+
+        let _ = r.geometry("after reset");
+        assert_cached_bytes_exact(&r);
+        r.release_line_cache();
+        assert_eq!(r.cached_lines(), 0);
+        assert_eq!(r.cached_line_bytes(), 0);
+        assert_cached_bytes_exact(&r);
     }
 }
