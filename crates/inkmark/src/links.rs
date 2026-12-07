@@ -13,7 +13,8 @@ pub enum Target {
     /// A file of a safe type that isn't Markdown (an image, a PDF…), opened
     /// in the default app.
     Document(PathBuf),
-    /// A Markdown file, opened in inkmark, maybe at a heading.
+    /// A Markdown or previewable plain-text file, opened in inkmark
+    /// (Markdown may also include a heading anchor).
     File {
         path: PathBuf,
         anchor: Option<String>,
@@ -86,55 +87,104 @@ fn local(dest: &str, base: &Path) -> Target {
         .file_name()
         .map(|n| n.to_string_lossy())
         .unwrap_or_default();
-    if path
+    let kind = path
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(inkmark_files::is_markdown_name)
-    {
-        return Target::File { path, anchor };
-    }
-    // Opened by whatever app the desktop has for it: only types that are
-    // documents, never anything that could run.
-    if !is_safe_document(&path) {
-        return Target::Refused(format!("{name} isn't a type inkmark opens"));
-    }
-    // Canonicalize so symlinks cannot disguise disallowed types (e.g.
-    // `diagram.png -> payload.svg`) and so `xdg-open` receives an absolute path.
-    // This guards static untrusted repos; a concurrent local writer swapping a
-    // path before `xdg-open` re-resolves it is outside the path-based launch model.
-    let canon = match std::fs::canonicalize(&path) {
-        Ok(canon) => canon,
-        Err(_) => return Target::Refused(format!("{name} doesn't exist")),
-    };
-    if !is_safe_document(&canon) {
-        let target_label = canon
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_else(|| canon.to_string_lossy());
-        return Target::Refused(if target_label == name {
-            format!("{name} isn't a type inkmark opens")
-        } else {
-            format!("{name} points to {target_label}, which isn't a type inkmark opens")
-        });
-    }
-    match std::fs::metadata(&canon) {
-        Err(_) => Target::Refused(format!("{name} doesn't exist")),
-        Ok(meta) if meta.is_dir() => Target::Refused(format!("{} is a folder", canon.display())),
-        Ok(meta) if !meta.is_file() => Target::Refused(format!("{name} isn't a regular file")),
-        Ok(meta) if is_executable(&meta) => {
-            Target::Refused(format!("{name} is executable, so it isn't opened"))
+        .map(inkmark_files::file_kind)
+        .unwrap_or(inkmark_files::FileKind::Other);
+    match kind {
+        inkmark_files::FileKind::Markdown => Target::File { path, anchor },
+        inkmark_files::FileKind::PreviewText => {
+            let canon = match std::fs::canonicalize(&path) {
+                Ok(canon) => canon,
+                Err(_) => return Target::Refused(format!("{name} doesn't exist")),
+            };
+            let canon_kind = canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(inkmark_files::file_kind)
+                .unwrap_or(inkmark_files::FileKind::Other);
+            if canon_kind != inkmark_files::FileKind::PreviewText {
+                return refused_target_type(&name, &canon);
+            }
+            match std::fs::metadata(&canon) {
+                Err(_) => Target::Refused(format!("{name} doesn't exist")),
+                Ok(meta) if meta.is_dir() => {
+                    Target::Refused(format!("{} is a folder", canon.display()))
+                }
+                Ok(meta) if !meta.is_file() => {
+                    Target::Refused(format!("{name} isn't a regular file"))
+                }
+                Ok(_) => Target::File {
+                    path: canon,
+                    anchor: None,
+                },
+            }
         }
-        Ok(_) => Target::Document(canon),
+        inkmark_files::FileKind::Other => {
+            if !is_safe_document(&path) {
+                return Target::Refused(format!("{name} isn't a type inkmark opens"));
+            }
+            // Canonicalize so symlinks cannot disguise disallowed types (e.g.
+            // `diagram.png -> payload.svg`) and so `xdg-open` receives an absolute path.
+            // This guards static untrusted repos; a concurrent local writer swapping a
+            // path before `xdg-open` re-resolves it is outside the path-based launch model.
+            let canon = match std::fs::canonicalize(&path) {
+                Ok(canon) => canon,
+                Err(_) => return Target::Refused(format!("{name} doesn't exist")),
+            };
+            if !is_safe_document(&canon) {
+                return refused_target_type(&name, &canon);
+            }
+            match std::fs::metadata(&canon) {
+                Err(_) => Target::Refused(format!("{name} doesn't exist")),
+                Ok(meta) if meta.is_dir() => {
+                    Target::Refused(format!("{} is a folder", canon.display()))
+                }
+                Ok(meta) if !meta.is_file() => {
+                    Target::Refused(format!("{name} isn't a regular file"))
+                }
+                Ok(meta) if is_executable(&meta) => {
+                    Target::Refused(format!("{name} is executable, so it isn't opened"))
+                }
+                Ok(_) => Target::Document(canon),
+            }
+        }
     }
 }
 
-/// File types that are documents, opened with `xdg-open`: images, PDF,
-/// plain text, audio, video, office documents.
+fn refused_target_type(name: &str, canon: &Path) -> Target {
+    let target_label = canon
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| canon.to_string_lossy());
+    Target::Refused(if target_label == name {
+        format!("{name} isn't a type inkmark opens")
+    } else {
+        format!("{name} points to {target_label}, which isn't a type inkmark opens")
+    })
+}
+
+/// Returns the canonical path when a previewable text file that couldn't be
+/// opened in inkmark (non-UTF-8 or over the size limit) is safe to open in the
+/// default app.
+pub fn external_fallback(path: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !is_safe_document(&canon) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon).ok()?;
+    if !meta.is_file() || is_executable(&meta) {
+        return None;
+    }
+    Some(canon)
+}
+
 const SAFE_DOCUMENTS: &[&str] = &[
     // No SVG: its default app is often a browser, which runs SVG script.
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "avif", "heic", "ico", "pdf", "txt",
-    "log", "csv", "tsv", "mp3", "ogg", "oga", "flac", "wav", "m4a", "opus", "mp4", "mkv", "webm",
-    "mov", "avi", "odt", "ods", "odp", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "epub",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "avif", "heic", "ico", "pdf", "mp3",
+    "ogg", "oga", "flac", "wav", "m4a", "opus", "mp4", "mkv", "webm", "mov", "avi", "odt", "ods",
+    "odp", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "epub", "txt", "log", "csv", "tsv",
 ];
 
 fn is_safe_document(path: &Path) -> bool {
@@ -361,5 +411,148 @@ mod tests {
             }
             other => panic!("expected canonical Target::Document, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn preview_text_links_resolve_to_file_and_enforce_guards() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        for name in [
+            "settings.json",
+            "config.yaml",
+            "Cargo.toml",
+            "notes.txt",
+            "app.log",
+        ] {
+            let file = base.join(name);
+            std::fs::write(&file, "content\n").unwrap();
+            let canon = file.canonicalize().unwrap();
+            assert_eq!(
+                resolve(name, base),
+                Target::File {
+                    path: canon.clone(),
+                    anchor: None,
+                }
+            );
+            assert_eq!(
+                resolve(&format!("{name}#section"), base),
+                Target::File {
+                    path: canon,
+                    anchor: None,
+                }
+            );
+        }
+
+        assert!(matches!(
+            resolve("missing.json", base),
+            Target::Refused(r) if r.contains("doesn't exist")
+        ));
+        symlink(base.join("absent.json"), base.join("dangling.json")).unwrap();
+        assert!(matches!(
+            resolve("dangling.json", base),
+            Target::Refused(r) if r.contains("dangling.json") && r.contains("doesn't exist")
+        ));
+
+        let desktop = base.join("app.desktop");
+        let svg = base.join("payload.svg");
+        std::fs::write(&desktop, "[Desktop Entry]\n").unwrap();
+        std::fs::write(&svg, "<svg/>").unwrap();
+        symlink(&desktop, base.join("sneaky.json")).unwrap();
+        symlink(&svg, base.join("vector.json")).unwrap();
+        assert!(matches!(
+            resolve("sneaky.json", base),
+            Target::Refused(r) if r.contains("sneaky.json") && r.contains("app.desktop") && r.contains("isn't a type")
+        ));
+        assert!(matches!(
+            resolve("vector.json", base),
+            Target::Refused(r) if r.contains("vector.json") && r.contains("payload.svg") && r.contains("isn't a type")
+        ));
+
+        symlink("/dev/zero", base.join("zero.json")).unwrap();
+        assert!(matches!(
+            resolve("zero.json", base),
+            Target::Refused(r) if r.contains("regular file")
+        ));
+
+        let target_json = base.join("real.json");
+        std::fs::write(&target_json, "{}\n").unwrap();
+        symlink(&target_json, base.join("alias.json")).unwrap();
+        assert_eq!(
+            resolve("alias.json#ignored", base),
+            Target::File {
+                path: target_json.canonicalize().unwrap(),
+                anchor: None,
+            }
+        );
+
+        let upper = base.join("UPPER.JSON");
+        std::fs::write(&upper, "{}\n").unwrap();
+        assert_eq!(
+            resolve("UPPER.JSON", base),
+            Target::File {
+                path: upper.canonicalize().unwrap(),
+                anchor: None,
+            }
+        );
+
+        let spaced = base.join("my notes.txt");
+        std::fs::write(&spaced, "hi\n").unwrap();
+        assert_eq!(
+            resolve("my%20notes.txt", base),
+            Target::File {
+                path: spaced.canonicalize().unwrap(),
+                anchor: None,
+            }
+        );
+
+        let file_url = format!("file://{}", target_json.display());
+        assert_eq!(
+            resolve(&file_url, base),
+            Target::File {
+                path: target_json.canonicalize().unwrap(),
+                anchor: None,
+            }
+        );
+
+        let dir_json = base.join("dir.json");
+        std::fs::create_dir(&dir_json).unwrap();
+        assert!(matches!(
+            resolve("dir.json", base),
+            Target::Refused(r) if r.contains("is a folder")
+        ));
+
+        let md = base.join("note.md");
+        std::fs::write(&md, "# Note\n").unwrap();
+        symlink(&md, base.join("to_md.json")).unwrap();
+        assert!(matches!(
+            resolve("to_md.json", base),
+            Target::Refused(r) if r.contains("to_md.json") && r.contains("note.md")
+        ));
+    }
+
+    #[test]
+    fn external_fallback_allows_only_non_executable_safe_text_documents() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        for name in ["legacy.csv", "table.tsv", "notes.txt", "app.log"] {
+            let file = base.join(name);
+            std::fs::write(&file, b"\xff\xfe").unwrap();
+            assert_eq!(external_fallback(&file), Some(file.canonicalize().unwrap()));
+        }
+
+        let json = base.join("corrupt.json");
+        std::fs::write(&json, b"\xff\xfe").unwrap();
+        assert_eq!(external_fallback(&json), None);
+
+        let exec_txt = base.join("script.txt");
+        std::fs::write(&exec_txt, b"\xff\xfe").unwrap();
+        std::fs::set_permissions(&exec_txt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(external_fallback(&exec_txt), None);
     }
 }

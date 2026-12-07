@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{
     self, Key, Modifiers, Rect, RichText, Stroke, UiBuilder, ViewportCommand, pos2,
 };
-use inkmark_buffer::{DiskStatus, Document, LineEnding, OpenError, Selection};
+use inkmark_buffer::{DiskStamp, DiskStatus, Document, LineEnding, OpenError, Selection};
 use inkmark_files::{
     Launch, NewFileError, NewFolderError, SystemTrash, Trash, choose_root, create_new_file,
     create_new_folder, move_into, rename,
@@ -29,6 +29,8 @@ const HINT_TIME: Duration = Duration::from_secs(4);
 
 /// How often we look for changes made to the file by other programs.
 const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Files larger than this prompt to reload instead of re-reading on the UI thread.
+const SILENT_RELOAD_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// Ctrl+Shift+T remembers this many closed tabs. Older ones are dropped.
 const CLOSED_TABS: usize = 10;
 
@@ -318,6 +320,11 @@ fn is_read_only_doc(doc: &Document) -> bool {
     doc.path().is_some_and(is_preview_text_path)
 }
 
+fn is_preview_fallback_error(err: &OpenError) -> bool {
+    matches!(err, OpenError::InvalidUtf8 { .. })
+        || matches!(err, OpenError::Io(e) if e.kind() == std::io::ErrorKind::FileTooLarge)
+}
+
 /// One open document: its text, its undo stack, and the view state that
 /// belongs to it. The window holds a list of these.
 ///
@@ -340,6 +347,7 @@ struct Tab {
     /// An external change or deletion not yet answered. Shown on the tab
     /// and the sidebar immediately. The banner waits until the tab is showing.
     disk: Option<Banner>,
+    failed_reload_stamp: Option<DiskStamp>,
     /// Query and matches for this document. The bar's open flag is on `App`.
     find: FindState,
     /// Replaced by the next preview open. A double click or an edit clears
@@ -675,6 +683,7 @@ impl App {
                 },
                 banner: None,
                 disk: None,
+                failed_reload_stamp: None,
                 find: FindState::default(),
                 preview: false,
             }],
@@ -826,25 +835,35 @@ impl App {
     /// (italic title), which the next preview open replaces. A file that is
     /// already open is focused, and a pin request pins that tab.
     fn open_tab(&mut self, path: PathBuf, pin: bool) {
+        let _ = self.open_tab_checked(path, pin);
+    }
+
+    fn open_tab_checked(&mut self, path: PathBuf, pin: bool) -> Result<(), OpenError> {
         self.pin_edited_preview();
         let was_quiet = self.session_quiet;
         self.session_quiet = true;
-        let changed = self.open_tab_now(&path, pin);
+        let result = self.open_tab_now(&path, pin);
         self.session_quiet = was_quiet;
-        if changed {
-            self.touch_session();
+        match result {
+            Ok(changed) => {
+                if changed {
+                    self.touch_session();
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
         }
     }
 
-    /// Opens `path`. `true` when a tab was added, replaced, focused, or pinned.
-    fn open_tab_now(&mut self, path: &Path, pin: bool) -> bool {
+    /// Opens `path`. `Ok(true)` when a tab was added, replaced, focused, or pinned.
+    fn open_tab_now(&mut self, path: &Path, pin: bool) -> Result<bool, OpenError> {
         if let Some(index) = self.tab_index(path) {
             self.recent.add(path);
             if pin {
                 self.tabs[index].preview = false;
             }
             self.activate(index);
-            return true;
+            return Ok(true);
         }
         let read_only = is_preview_text_path(path);
         let doc = match Document::open(path) {
@@ -856,7 +875,7 @@ impl App {
             }
             Err(e) => {
                 self.error = Some(format!("Couldn't open {}: {e}", path.display()));
-                return false;
+                return Err(e);
             }
         };
         // Only files that opened (or are deliberately new) are remembered.
@@ -871,7 +890,7 @@ impl App {
                 self.replace_document(doc);
                 self.tabs[self.active].preview = true;
                 self.focus_active();
-                return true;
+                return Ok(true);
             }
         }
         if self.sole_blank_tab() {
@@ -885,7 +904,7 @@ impl App {
                 self.tabs[self.active].preview = true;
             }
         }
-        true
+        Ok(true)
     }
 
     /// The window's starting document: nothing saved, nothing typed.
@@ -1473,6 +1492,7 @@ impl App {
             focus,
             banner: None,
             disk: None,
+            failed_reload_stamp: None,
             find: FindState::default(),
             preview: false,
         });
@@ -1531,6 +1551,7 @@ impl App {
         }
         tab.banner = None;
         tab.disk = None;
+        tab.failed_reload_stamp = None;
         tab.find.reset_matches();
         self.error = None;
         self.remember_epoch();
@@ -1863,21 +1884,42 @@ impl App {
         ctx.request_repaint_after(DISK_CHECK_INTERVAL);
     }
 
-    /// Every open file, not only the one on screen. A clean background file
-    /// with no disk alert is re-read. One already marked missing or changed
-    /// keeps the buffer, so a path that comes back does not throw away the
-    /// only remaining copy. A dirty one keeps its text and is marked. The
-    /// banner appears when that tab is showing.
+    fn can_reload_silently(&self, index: usize) -> bool {
+        let tab = &self.tabs[index];
+        if tab.doc.is_dirty() {
+            return false;
+        }
+        let read_only = tab.is_read_only();
+        if index == self.active && !read_only {
+            return false;
+        }
+        if !read_only && tab.disk.is_some() {
+            return false;
+        }
+        let Some(path) = tab.doc.path() else {
+            return false;
+        };
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if meta.len() > SILENT_RELOAD_MAX_BYTES {
+            return false;
+        }
+        if let Some(failed) = tab.failed_reload_stamp
+            && DiskStamp::of(path).ok() == Some(failed)
+        {
+            return false;
+        }
+        true
+    }
+
     fn poll_tabs_on_disk(&mut self) {
         let active = self.active;
         for index in 0..self.tabs.len() {
             let status = self.tabs[index].doc.disk_status();
-            let dirty = self.tabs[index].doc.is_dirty();
             match status {
-                Ok(DiskStatus::Modified)
-                    if !dirty && index != active && self.tabs[index].disk.is_none() =>
-                {
-                    self.reload_background(index);
+                Ok(DiskStatus::Modified) if self.can_reload_silently(index) => {
+                    self.reload_silently(index);
                 }
                 Ok(DiskStatus::Modified) => {
                     self.tabs[index].disk = Some(Banner::DiskChanged);
@@ -1887,12 +1929,14 @@ impl App {
                 }
                 Ok(DiskStatus::Missing) => {
                     self.tabs[index].disk = Some(Banner::DiskMissing);
+                    self.tabs[index].failed_reload_stamp = None;
                     if index == active {
                         self.tabs[index].banner = Some(Banner::DiskMissing);
                     }
                 }
                 Ok(DiskStatus::Unchanged) => {
                     self.tabs[index].disk = None;
+                    self.tabs[index].failed_reload_stamp = None;
                     if matches!(
                         self.tabs[index].banner,
                         Some(Banner::DiskChanged | Banner::DiskMissing)
@@ -1905,10 +1949,7 @@ impl App {
         }
     }
 
-    /// Re-reads a tab that is not showing. Its text matched the last save,
-    /// so the new bytes replace it. The caret and scroll line stay, clamped
-    /// to the new text. A failure leaves the buffer and a mark.
-    fn reload_background(&mut self, index: usize) {
+    fn reload_silently(&mut self, index: usize) {
         let Some(path) = self.tabs[index].doc.path().map(|path| path.to_path_buf()) else {
             return;
         };
@@ -1941,6 +1982,7 @@ impl App {
                 }
                 tab.banner = None;
                 tab.disk = None;
+                tab.failed_reload_stamp = None;
                 tab.find.reset_matches();
                 let lines = tab.doc.line_count();
                 // mirror, not set_selection: set_selection scrolls to the caret
@@ -1958,12 +2000,23 @@ impl App {
                     let pos = clamp_scroll(live_scroll, lines);
                     live.set_scroll_pos(&tab.doc, parse.output(), pos);
                 }
+                if index == self.active {
+                    self.remember_epoch();
+                }
             }
             Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.tabs[index].disk = Some(Banner::DiskMissing);
+                self.tabs[index].failed_reload_stamp = None;
+                if index == self.active {
+                    self.tabs[index].banner = Some(Banner::DiskMissing);
+                }
             }
             Err(_) => {
                 self.tabs[index].disk = Some(Banner::DiskChanged);
+                self.tabs[index].failed_reload_stamp = DiskStamp::of(&path).ok();
+                if index == self.active {
+                    self.tabs[index].banner = Some(Banner::DiskChanged);
+                }
             }
         }
     }
@@ -2681,12 +2734,22 @@ impl App {
                 if ui.button("Reload").clicked() {
                     action = Some("reload");
                 }
-                if ui.button("Keep mine").clicked() {
+                let keep_label = if self.tab().is_read_only() {
+                    "Keep this view"
+                } else {
+                    "Keep mine"
+                };
+                if ui.button(keep_label).clicked() {
                     action = Some("keep");
                 }
             }
             Banner::DiskMissing => {
-                ui.label("This file was deleted or moved. Saving will recreate it.");
+                let message = if self.tab().is_read_only() {
+                    "This file was deleted or moved."
+                } else {
+                    "This file was deleted or moved. Saving will recreate it."
+                };
+                ui.label(message);
                 if ui.button("Dismiss").clicked() {
                     action = Some("keep");
                 }
@@ -2698,6 +2761,7 @@ impl App {
             Some("keep") => {
                 self.tab_mut().banner = None;
                 self.tab_mut().disk = None;
+                self.tab_mut().failed_reload_stamp = None;
                 if let Err(e) = self.tab_mut().doc.acknowledge_disk_state() {
                     self.error = Some(format!("Couldn't check the file: {e}"));
                 }
@@ -4204,9 +4268,15 @@ impl App {
             links::Target::File { path, anchor } => match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
                     let jump = anchor.map(Jump::Anchor);
-                    self.open_tab(path.clone(), pin);
+                    let open_result = self.open_tab_checked(path.clone(), pin);
                     if self.open_landed(&path).is_some() {
                         self.remember_open(path, jump, Some((here, Travel::Follow)));
+                    } else if let Err(err) = open_result
+                        && is_preview_fallback_error(&err)
+                        && let Some(external) = links::external_fallback(&path)
+                    {
+                        self.error = None;
+                        self.open_external(external);
                     }
                 }
                 Ok(_) => self.show_hint(format!("{} isn't a regular file", display_name(&path))),
@@ -12037,7 +12107,7 @@ mod tests {
         app.tabs[bg_index].kind =
             app.make_markdown_kind(app.tabs[bg_index].id, &app.tabs[bg_index].doc);
         app.tabs[bg_index].code.read_only = false;
-        app.reload_background(bg_index);
+        app.reload_silently(bg_index);
         assert!(app.tabs[bg_index].is_read_only());
         assert!(app.tabs[bg_index].code.read_only);
         assert_eq!(
@@ -12046,5 +12116,313 @@ mod tests {
                 .slice(0..app.tabs[bg_index].doc.len()),
             "{\"saved\": 3}\n"
         );
+    }
+
+    #[test]
+    fn following_preview_text_link_opens_read_only_tab_and_supports_back_forward() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let settings = dir.path().join("settings.json");
+        let desktop = dir.path().join("app.desktop");
+        fs::write(&settings, "{\n  \"theme\": \"dark\"\n}\n").unwrap();
+        fs::write(&desktop, "[Desktop Entry]\n").unwrap();
+        symlink("/dev/zero", dir.path().join("zero.json")).unwrap();
+        symlink(&desktop, dir.path().join("sneaky.json")).unwrap();
+        fs::write(
+            &note,
+            "Intro.\n\nSee [settings](settings.json), [zero](zero.json), and [sneaky](sneaky.json).\n",
+        )
+        .unwrap();
+
+        let mut run = Run::new(dir.path(), Some(note.clone()));
+        let clicked_from = text(&run.app).find("Intro").unwrap() + 2;
+        run.app.jump_to(clicked_from);
+        run.frame(vec![]);
+
+        run.app.follow(text(&run.app).find("zero").unwrap());
+        run.frame(vec![]);
+        assert_eq!(run.app.tabs.len(), 1);
+        let zero_hint = run.app.hint.as_ref().map(|(h, _)| h.as_str()).unwrap_or("");
+        assert!(
+            zero_hint.contains("regular file"),
+            "unexpected hint: {zero_hint:?}"
+        );
+
+        run.app.hint = None;
+        run.app.follow(text(&run.app).find("sneaky").unwrap());
+        run.frame(vec![]);
+        assert_eq!(run.app.tabs.len(), 1);
+        let sneaky_hint = run.app.hint.as_ref().map(|(h, _)| h.as_str()).unwrap_or("");
+        assert!(
+            sneaky_hint.contains("sneaky.json") && sneaky_hint.contains("app.desktop"),
+            "unexpected hint: {sneaky_hint:?}"
+        );
+
+        run.app.follow(text(&run.app).find("settings").unwrap());
+        run.frame(vec![]);
+        run.frame(vec![]);
+        assert_eq!(run.app.tabs.len(), 2);
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &settings));
+
+        run.key(egui::Key::ArrowLeft, egui::Modifiers::ALT);
+        run.settle();
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &note));
+        assert_eq!(run.app.selection().head, clicked_from);
+
+        run.key(egui::Key::ArrowRight, egui::Modifiers::ALT);
+        run.frame(vec![]);
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &settings));
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+    }
+
+    #[test]
+    fn active_read_only_tab_reloads_silently_and_marks_missing_on_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        let initial = "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\n";
+        fs::write(&cfg, initial).unwrap();
+
+        let mut run = Run::new(dir.path(), Some(cfg.clone()));
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+
+        let caret = run.app.tab().doc.line_to_byte(3) + 2;
+        run.app.jump_to(caret);
+        let scroll = ScrollPos {
+            line: 2,
+            frac: 0.25,
+        };
+        run.app.tab_mut().code.set_scroll_pos(scroll);
+        run.frame(vec![]);
+
+        let updated = "line 0\nline 1\nline 2\nline 3 updated\nline 4\nline 5\n";
+        fs::write(&cfg, updated).unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), updated);
+        assert!(run.app.tab().banner.is_none());
+        assert!(run.app.tab().disk.is_none());
+        assert_eq!(run.app.selection().head, caret);
+        assert_eq!(run.app.tab().code.scroll_pos().line, 2);
+
+        let shorter = "short";
+        fs::write(&cfg, shorter).unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), shorter);
+        assert!(run.app.tab().banner.is_none());
+        assert!(run.app.tab().disk.is_none());
+        assert_eq!(run.app.selection().head, shorter.len());
+        assert_eq!(run.app.tab().code.scroll_pos().line, 0);
+
+        fs::remove_file(&cfg).unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), shorter);
+        assert!(matches!(run.app.tab().disk, Some(Banner::DiskMissing)));
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskMissing)));
+        assert!(run.text_rect("This file was deleted or moved.").is_some());
+        assert!(run.text_rect("Saving will recreate it.").is_none());
+    }
+
+    #[test]
+    fn read_only_tab_tracks_move_trash_close_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let cfg = dir.path().join("config.json");
+        let renamed = dir.path().join("settings.json");
+        let content = "row 0\nrow 1\nrow 2\nrow 3\n";
+        fs::write(&note, "# Note\n").unwrap();
+        fs::write(&cfg, content).unwrap();
+
+        let mut run = Run::new(dir.path(), Some(note.clone()));
+        run.app.trash = Box::new(FolderTrash(bin.path().to_path_buf()));
+        run.app.open_tab(cfg.clone(), true);
+        run.frame(vec![]);
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+
+        let snapshot = run.app.snapshot_move(&cfg);
+        fs::rename(&cfg, &renamed).unwrap();
+        run.app.moved(&cfg, &renamed, &snapshot);
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &renamed));
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+
+        let caret = run.app.tab().doc.line_to_byte(2) + 2;
+        run.app.jump_to(caret);
+        run.app
+            .tab_mut()
+            .code
+            .set_scroll_pos(ScrollPos { line: 1, frac: 0.5 });
+        run.frame(vec![]);
+
+        run.key(egui::Key::W, egui::Modifiers::COMMAND);
+        assert!(run.app.confirm.is_none());
+        assert_eq!(run.app.tabs.len(), 1);
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &note));
+
+        let shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        run.key(egui::Key::T, shift);
+        run.frame(vec![]);
+        assert_eq!(run.app.tabs.len(), 2);
+        assert!(same_file(run.app.tab().doc.path().unwrap(), &renamed));
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+        assert_eq!(run.app.tab().code.selection().head, caret);
+        assert_eq!(run.app.tab().code.scroll_pos().line, 1);
+
+        run.app.apply_browser(&BrowserOutput {
+            trash: Some(renamed.clone()),
+            ..Default::default()
+        });
+        assert_eq!(run.app.trash_confirm, Some(renamed.clone()));
+        run.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!renamed.exists());
+        assert!(bin.path().join("settings.json").exists());
+        assert_eq!(text(&run.app), content);
+        assert!(matches!(run.app.tab().disk, Some(Banner::DiskMissing)));
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskMissing)));
+    }
+
+    #[test]
+    fn session_restore_reopens_read_only_tab_with_caret_and_scroll() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let cfg = dir.path().join("config.json");
+        fs::write(&note, "# Note\n").unwrap();
+        fs::write(&cfg, "line 0\nline 1\nline 2\nline 3\n").unwrap();
+
+        let mut first = Run::new(dir.path(), Some(note.clone()));
+        first.app.open_tab(cfg.clone(), true);
+        first.frame(vec![]);
+        assert!(matches!(first.app.tab().kind, TabKind::ReadOnlyText));
+
+        let caret = first.app.tab().doc.line_to_byte(2) + 3;
+        first.app.jump_to(caret);
+        first
+            .app
+            .tab_mut()
+            .code
+            .set_scroll_pos(ScrollPos { line: 1, frac: 0.5 });
+        first.app.remember_session();
+
+        let second = Run::new(dir.path(), None);
+        assert_eq!(second.app.tabs.len(), 2);
+        assert!(same_file(second.app.tabs[0].doc.path().unwrap(), &note));
+        assert!(same_file(second.app.tabs[1].doc.path().unwrap(), &cfg));
+        assert!(same_file(second.app.tab().doc.path().unwrap(), &cfg));
+        assert!(matches!(second.app.tab().kind, TabKind::ReadOnlyText));
+        assert!(second.app.tab().code.read_only);
+        assert_eq!(second.app.tab().code.selection().head, caret);
+        assert_eq!(second.app.tab().code.scroll_pos().line, 1);
+        assert!((second.app.tab().code.scroll_pos().frac - 0.5).abs() < 0.001);
+        assert!(second.app.error.is_none());
+    }
+
+    #[test]
+    fn active_read_only_tab_recovers_after_delete_invalid_utf8_and_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("app.log");
+        fs::write(&log, "initial\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(log.clone()));
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+
+        fs::remove_file(&log).unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskMissing)));
+
+        fs::write(&log, "rotated\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), "rotated\n");
+        assert!(run.app.tab().banner.is_none());
+        assert!(run.app.tab().disk.is_none());
+
+        fs::write(&log, b"\xff\xfe invalid").unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), "rotated\n");
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskChanged)));
+        assert!(run.text_rect("Keep this view").is_some());
+        assert!(run.text_rect("Keep mine").is_none());
+        let failed_stamp = run.app.tab().failed_reload_stamp;
+        assert!(failed_stamp.is_some());
+
+        run.app.poll_tabs_on_disk();
+        assert_eq!(run.app.tab().failed_reload_stamp, failed_stamp);
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskChanged)));
+
+        fs::write(&log, "recovered\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), "recovered\n");
+        assert!(run.app.tab().banner.is_none());
+        assert!(run.app.tab().disk.is_none());
+        assert!(run.app.tab().failed_reload_stamp.is_none());
+
+        let big = "a".repeat(SILENT_RELOAD_MAX_BYTES as usize + 16);
+        fs::write(&log, &big).unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), "recovered\n");
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskChanged)));
+        assert!(run.text_rect("Keep this view").is_some());
+
+        run.app.reload();
+        run.frame(vec![]);
+        assert_eq!(run.app.tab().doc.len(), big.len());
+        assert!(run.app.tab().banner.is_none());
+
+        fs::write(&log, "small again\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), "small again\n");
+        assert!(run.app.tab().banner.is_none());
+    }
+
+    #[test]
+    fn preview_text_link_falls_back_to_external_app_only_for_safe_document_types() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let csv = dir.path().join("legacy.csv");
+        let exec_txt = dir.path().join("run.txt");
+        let json = dir.path().join("corrupt.json");
+        fs::write(&csv, b"a,b\n\xff\xfe\n").unwrap();
+        fs::write(&exec_txt, b"\xff\xfe\n").unwrap();
+        fs::set_permissions(&exec_txt, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&json, b"\xff\xfe\n").unwrap();
+        fs::write(
+            &note,
+            "See [csv](legacy.csv), [exec](run.txt), and [json](corrupt.json).\n",
+        )
+        .unwrap();
+
+        let mut run = Run::new(dir.path(), Some(note.clone()));
+        run.frame(vec![]);
+
+        run.app.follow(text(&run.app).find("csv").unwrap());
+        run.frame(vec![]);
+        assert_eq!(run.app.tabs.len(), 1);
+        assert!(run.app.error.is_none());
+        assert_eq!(
+            run.app.opened_urls,
+            vec![csv.canonicalize().unwrap().to_string_lossy().into_owned()]
+        );
+
+        run.app.follow(text(&run.app).find("exec").unwrap());
+        run.frame(vec![]);
+        assert_eq!(run.app.opened_urls.len(), 1);
+        assert!(run.app.error.is_some());
+
+        run.app.error = None;
+        run.app.follow(text(&run.app).find("json").unwrap());
+        run.frame(vec![]);
+        assert_eq!(run.app.opened_urls.len(), 1);
+        assert!(run.app.error.is_some());
     }
 }

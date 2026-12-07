@@ -237,13 +237,17 @@ fold.
 The sidebar sits to the left of the panes. Its buttons are ↑ up to the
 parent folder, ↗ to open a folder, ↻ to re-read the folders that are
 expanded, + for a new note, ⊞ for a new folder, and ∗ to search. Each one
-has a tooltip. All files stays words: checking it lists names that start
-with a dot, and files that are not Markdown. A file that is not Markdown
-is shown and not opened. While a file open in a tab has unsaved edits, its row
-shows ●, the same mark as the status bar. A file changed on disk shows ↻,
-and a missing file shows ✕. Arrow keys move through the
-tree, Left and Right collapse and expand a folder, and Enter opens a
-Markdown file. Ctrl+Shift+F searches this folder, and so does ∗. A file
+has a tooltip. **All files** stays words. Checking it lists names that start
+with a dot and files that are not Markdown. Plain-text data and config files
+(`.json`, `.jsonc`, `.yaml`, `.yml`, `.xml`, `.toml`, `.txt`, `.csv`, `.tsv`,
+`.ini`, `.conf`, `.cfg`, `.log`) open in a read-only code tab. Editing, Save,
+Save As, and Replace are disabled in a read-only tab, and opening a missing
+previewable path reports an error instead of creating a new file. Binaries,
+images, and scripts are shown and not opened. While a file open in a tab has
+unsaved edits, its row shows ●, the same mark as the status bar. A file
+changed on disk shows ↻, and a missing file shows ✕. Arrow keys move through
+the tree, Left and Right collapse and expand a folder, and Enter opens a
+Markdown or previewable text file. Ctrl+Shift+F searches this folder, and so does ∗. A file
 name is listed first, and a match inside a file follows; opening either
 one opens that note. Ctrl+Enter opens the selected result in a pinned
 tab, and a middle click on the row does the same. A name without a
@@ -292,12 +296,15 @@ otherwise inkmark's own dark or light theme. `INKMARK_THEME=path/to/colors.toml`
 uses an Omarchy-style palette file instead.
 
 Ctrl+click follows a link in either pane. Links to other Markdown files
-(relative to the open file) open them in a tab beside this one;
-`#heading` jumps by GitHub's anchor rules; a footnote reference
-jumps to its note; `http`, `https` and `mailto` links open in your
-default app, and so do links to images, PDFs, plain text, audio, video
-and office documents. Anything else (scripts, `.desktop` files, any file
-marked executable) isn't opened; the status bar says why.
+open in a tab beside this one, resolved relative to the open file. Links to
+previewable plain-text files (UTF-8, up to 64 MiB) open in a read-only tab
+inside inkmark; `.txt`, `.log`, `.csv`, and `.tsv` links that are not UTF-8 or
+exceed 64 MiB fall back to your default app if not executable.
+`#heading` jumps by GitHub's anchor rules, and a footnote reference jumps
+to its note. `http`, `https`, and `mailto` links open in your default app,
+and so do links to images, PDFs, audio, video, and office documents.
+Anything else (scripts, `.desktop` files, or any file marked executable)
+isn't opened, and the status bar says why.
 
 inkmark keeps your line endings (LF/CRLF) and byte-order mark, saves
 atomically, and never overwrites changes made by other programs without
@@ -311,12 +318,13 @@ the window open, with recent files in the empty pane. Starting with no
 file reopens those tabs, which one was active, and each caret and scroll
 position. Text that was not saved is not restored. A file named on the
 command line opens beside them. Ctrl+Shift+T reopens the tab closed most
-recently. A clean file another
-program changes in a background tab is reloaded, and that tab keeps its
-caret and scroll line. A dirty one is marked ↻, and the banner appears
-when that tab is selected. A missing file keeps its text
-and is marked ✕. Saving a tab as a path another tab already has open is
-refused.
+recently. A clean file that another program changes in a background tab
+reloads silently, and that tab keeps its caret and scroll line. An open
+read-only tab also reloads silently on external changes up to 4 MiB (including
+after the file is deleted and recreated) and keeps its caret and scroll line;
+larger changes prompt to reload. A dirty tab is marked ↻, and the banner appears when that
+tab is selected. A missing file keeps its text and is marked ✕. Saving a
+tab as a path another tab already has open is refused.
 
 ## Develop
 

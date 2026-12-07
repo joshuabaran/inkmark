@@ -569,6 +569,8 @@ Tracked in [CRO-289](https://linear.app/cronch/issue/CRO-289/read-only-preview-f
 | **R2** | [CRO-291](https://linear.app/cronch/issue/CRO-291/read-only-preview-r2-filekind-classification-and-tabkindreadonlytext) | `FileKind` and `TabKind::ReadOnlyText` | `inkmark-files` classifies `Markdown`, `PreviewText`, and `Other`. `Tab` splits into `TabKind::Markdown` and `TabKind::ReadOnlyText`. Previewable files open full-width in `CodeView` with no `ParseWorker`, a footer `read-only` badge, and Save/Replace/mode-switch disabled. |
 | **R3** | [CRO-292](https://linear.app/cronch/issue/CRO-292/read-only-preview-r3-links-disk-reload-session-restore-and-docs) | Links, disk reload, session restore, and docs | Markdown links to previewable files open in a read-only tab with symlink and regular-file guards intact. Silent disk reload, missing-file `✕`, **Ctrl+Shift+T**, and session restore pass tests, and `README.md` is updated. |
 
+**As built.** R1, R2, and R3 are complete. Previewable plain-text files, including `.txt`, open in a read-only tab inside inkmark instead of launching the desktop default app.
+
 ### Later
 
 Next Markdown-focused candidates (2026-12-06):
