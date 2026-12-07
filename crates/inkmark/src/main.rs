@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{
     self, Key, Modifiers, Rect, RichText, Stroke, UiBuilder, ViewportCommand, pos2,
 };
-use inkmark_buffer::{DiskStatus, Document, LineEnding, OpenError, Selection};
+use inkmark_buffer::{DiskStamp, DiskStatus, Document, LineEnding, OpenError, Selection};
 use inkmark_files::{
     Launch, NewFileError, NewFolderError, SystemTrash, Trash, choose_root, create_new_file,
     create_new_folder, move_into, rename,
@@ -29,6 +29,8 @@ const HINT_TIME: Duration = Duration::from_secs(4);
 
 /// How often we look for changes made to the file by other programs.
 const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Files larger than this prompt to reload instead of re-reading on the UI thread.
+const SILENT_RELOAD_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// Ctrl+Shift+T remembers this many closed tabs. Older ones are dropped.
 const CLOSED_TABS: usize = 10;
 
@@ -318,6 +320,11 @@ fn is_read_only_doc(doc: &Document) -> bool {
     doc.path().is_some_and(is_preview_text_path)
 }
 
+fn is_preview_fallback_error(err: &OpenError) -> bool {
+    matches!(err, OpenError::InvalidUtf8 { .. })
+        || matches!(err, OpenError::Io(e) if e.kind() == std::io::ErrorKind::FileTooLarge)
+}
+
 /// One open document: its text, its undo stack, and the view state that
 /// belongs to it. The window holds a list of these.
 ///
@@ -340,6 +347,7 @@ struct Tab {
     /// An external change or deletion not yet answered. Shown on the tab
     /// and the sidebar immediately. The banner waits until the tab is showing.
     disk: Option<Banner>,
+    failed_reload_stamp: Option<DiskStamp>,
     /// Query and matches for this document. The bar's open flag is on `App`.
     find: FindState,
     /// Replaced by the next preview open. A double click or an edit clears
@@ -675,6 +683,7 @@ impl App {
                 },
                 banner: None,
                 disk: None,
+                failed_reload_stamp: None,
                 find: FindState::default(),
                 preview: false,
             }],
@@ -826,25 +835,35 @@ impl App {
     /// (italic title), which the next preview open replaces. A file that is
     /// already open is focused, and a pin request pins that tab.
     fn open_tab(&mut self, path: PathBuf, pin: bool) {
+        let _ = self.open_tab_checked(path, pin);
+    }
+
+    fn open_tab_checked(&mut self, path: PathBuf, pin: bool) -> Result<(), OpenError> {
         self.pin_edited_preview();
         let was_quiet = self.session_quiet;
         self.session_quiet = true;
-        let changed = self.open_tab_now(&path, pin);
+        let result = self.open_tab_now(&path, pin);
         self.session_quiet = was_quiet;
-        if changed {
-            self.touch_session();
+        match result {
+            Ok(changed) => {
+                if changed {
+                    self.touch_session();
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
         }
     }
 
-    /// Opens `path`. `true` when a tab was added, replaced, focused, or pinned.
-    fn open_tab_now(&mut self, path: &Path, pin: bool) -> bool {
+    /// Opens `path`. `Ok(true)` when a tab was added, replaced, focused, or pinned.
+    fn open_tab_now(&mut self, path: &Path, pin: bool) -> Result<bool, OpenError> {
         if let Some(index) = self.tab_index(path) {
             self.recent.add(path);
             if pin {
                 self.tabs[index].preview = false;
             }
             self.activate(index);
-            return true;
+            return Ok(true);
         }
         let read_only = is_preview_text_path(path);
         let doc = match Document::open(path) {
@@ -856,7 +875,7 @@ impl App {
             }
             Err(e) => {
                 self.error = Some(format!("Couldn't open {}: {e}", path.display()));
-                return false;
+                return Err(e);
             }
         };
         // Only files that opened (or are deliberately new) are remembered.
@@ -871,7 +890,7 @@ impl App {
                 self.replace_document(doc);
                 self.tabs[self.active].preview = true;
                 self.focus_active();
-                return true;
+                return Ok(true);
             }
         }
         if self.sole_blank_tab() {
@@ -885,7 +904,7 @@ impl App {
                 self.tabs[self.active].preview = true;
             }
         }
-        true
+        Ok(true)
     }
 
     /// The window's starting document: nothing saved, nothing typed.
@@ -1473,6 +1492,7 @@ impl App {
             focus,
             banner: None,
             disk: None,
+            failed_reload_stamp: None,
             find: FindState::default(),
             preview: false,
         });
@@ -1531,6 +1551,7 @@ impl App {
         }
         tab.banner = None;
         tab.disk = None;
+        tab.failed_reload_stamp = None;
         tab.find.reset_matches();
         self.error = None;
         self.remember_epoch();
@@ -1863,18 +1884,41 @@ impl App {
         ctx.request_repaint_after(DISK_CHECK_INTERVAL);
     }
 
+    fn can_reload_silently(&self, index: usize) -> bool {
+        let tab = &self.tabs[index];
+        if tab.doc.is_dirty() {
+            return false;
+        }
+        let read_only = tab.is_read_only();
+        if index == self.active && !read_only {
+            return false;
+        }
+        if !read_only && tab.disk.is_some() {
+            return false;
+        }
+        let Some(path) = tab.doc.path() else {
+            return false;
+        };
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if meta.len() > SILENT_RELOAD_MAX_BYTES {
+            return false;
+        }
+        if let Some(failed) = tab.failed_reload_stamp
+            && DiskStamp::of(path).ok() == Some(failed)
+        {
+            return false;
+        }
+        true
+    }
+
     fn poll_tabs_on_disk(&mut self) {
         let active = self.active;
         for index in 0..self.tabs.len() {
             let status = self.tabs[index].doc.disk_status();
-            let dirty = self.tabs[index].doc.is_dirty();
-            let read_only = self.tabs[index].is_read_only();
             match status {
-                Ok(DiskStatus::Modified)
-                    if !dirty
-                        && (index != active || read_only)
-                        && self.tabs[index].disk.is_none() =>
-                {
+                Ok(DiskStatus::Modified) if self.can_reload_silently(index) => {
                     self.reload_silently(index);
                 }
                 Ok(DiskStatus::Modified) => {
@@ -1885,12 +1929,14 @@ impl App {
                 }
                 Ok(DiskStatus::Missing) => {
                     self.tabs[index].disk = Some(Banner::DiskMissing);
+                    self.tabs[index].failed_reload_stamp = None;
                     if index == active {
                         self.tabs[index].banner = Some(Banner::DiskMissing);
                     }
                 }
                 Ok(DiskStatus::Unchanged) => {
                     self.tabs[index].disk = None;
+                    self.tabs[index].failed_reload_stamp = None;
                     if matches!(
                         self.tabs[index].banner,
                         Some(Banner::DiskChanged | Banner::DiskMissing)
@@ -1936,6 +1982,7 @@ impl App {
                 }
                 tab.banner = None;
                 tab.disk = None;
+                tab.failed_reload_stamp = None;
                 tab.find.reset_matches();
                 let lines = tab.doc.line_count();
                 // mirror, not set_selection: set_selection scrolls to the caret
@@ -1959,12 +2006,14 @@ impl App {
             }
             Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.tabs[index].disk = Some(Banner::DiskMissing);
+                self.tabs[index].failed_reload_stamp = None;
                 if index == self.active {
                     self.tabs[index].banner = Some(Banner::DiskMissing);
                 }
             }
             Err(_) => {
                 self.tabs[index].disk = Some(Banner::DiskChanged);
+                self.tabs[index].failed_reload_stamp = DiskStamp::of(&path).ok();
                 if index == self.active {
                     self.tabs[index].banner = Some(Banner::DiskChanged);
                 }
@@ -2685,7 +2734,12 @@ impl App {
                 if ui.button("Reload").clicked() {
                     action = Some("reload");
                 }
-                if ui.button("Keep mine").clicked() {
+                let keep_label = if self.tab().is_read_only() {
+                    "Keep this view"
+                } else {
+                    "Keep mine"
+                };
+                if ui.button(keep_label).clicked() {
                     action = Some("keep");
                 }
             }
@@ -2707,6 +2761,7 @@ impl App {
             Some("keep") => {
                 self.tab_mut().banner = None;
                 self.tab_mut().disk = None;
+                self.tab_mut().failed_reload_stamp = None;
                 if let Err(e) = self.tab_mut().doc.acknowledge_disk_state() {
                     self.error = Some(format!("Couldn't check the file: {e}"));
                 }
@@ -4213,9 +4268,15 @@ impl App {
             links::Target::File { path, anchor } => match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
                     let jump = anchor.map(Jump::Anchor);
-                    self.open_tab(path.clone(), pin);
+                    let open_result = self.open_tab_checked(path.clone(), pin);
                     if self.open_landed(&path).is_some() {
                         self.remember_open(path, jump, Some((here, Travel::Follow)));
+                    } else if let Err(err) = open_result
+                        && is_preview_fallback_error(&err)
+                        && let Some(external) = links::external_fallback(&path)
+                    {
+                        self.error = None;
+                        self.open_external(external);
                     }
                 }
                 Ok(_) => self.show_hint(format!("{} isn't a regular file", display_name(&path))),
@@ -12257,5 +12318,111 @@ mod tests {
         assert_eq!(second.app.tab().code.scroll_pos().line, 1);
         assert!((second.app.tab().code.scroll_pos().frac - 0.5).abs() < 0.001);
         assert!(second.app.error.is_none());
+    }
+
+    #[test]
+    fn active_read_only_tab_recovers_after_delete_invalid_utf8_and_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("app.log");
+        fs::write(&log, "initial\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(log.clone()));
+        assert!(matches!(run.app.tab().kind, TabKind::ReadOnlyText));
+
+        fs::remove_file(&log).unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskMissing)));
+
+        fs::write(&log, "rotated\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), "rotated\n");
+        assert!(run.app.tab().banner.is_none());
+        assert!(run.app.tab().disk.is_none());
+
+        fs::write(&log, b"\xff\xfe invalid").unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), "rotated\n");
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskChanged)));
+        assert!(run.text_rect("Keep this view").is_some());
+        assert!(run.text_rect("Keep mine").is_none());
+        let failed_stamp = run.app.tab().failed_reload_stamp;
+        assert!(failed_stamp.is_some());
+
+        run.app.poll_tabs_on_disk();
+        assert_eq!(run.app.tab().failed_reload_stamp, failed_stamp);
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskChanged)));
+
+        fs::write(&log, "recovered\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), "recovered\n");
+        assert!(run.app.tab().banner.is_none());
+        assert!(run.app.tab().disk.is_none());
+        assert!(run.app.tab().failed_reload_stamp.is_none());
+
+        let big = "a".repeat(SILENT_RELOAD_MAX_BYTES as usize + 16);
+        fs::write(&log, &big).unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), "recovered\n");
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskChanged)));
+        assert!(run.text_rect("Keep this view").is_some());
+
+        run.app.reload();
+        run.frame(vec![]);
+        assert_eq!(run.app.tab().doc.len(), big.len());
+        assert!(run.app.tab().banner.is_none());
+
+        fs::write(&log, "small again\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), "small again\n");
+        assert!(run.app.tab().banner.is_none());
+    }
+
+    #[test]
+    fn preview_text_link_falls_back_to_external_app_only_for_safe_document_types() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let csv = dir.path().join("legacy.csv");
+        let exec_txt = dir.path().join("run.txt");
+        let json = dir.path().join("corrupt.json");
+        fs::write(&csv, b"a,b\n\xff\xfe\n").unwrap();
+        fs::write(&exec_txt, b"\xff\xfe\n").unwrap();
+        fs::set_permissions(&exec_txt, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&json, b"\xff\xfe\n").unwrap();
+        fs::write(
+            &note,
+            "See [csv](legacy.csv), [exec](run.txt), and [json](corrupt.json).\n",
+        )
+        .unwrap();
+
+        let mut run = Run::new(dir.path(), Some(note.clone()));
+        run.frame(vec![]);
+
+        run.app.follow(text(&run.app).find("csv").unwrap());
+        run.frame(vec![]);
+        assert_eq!(run.app.tabs.len(), 1);
+        assert!(run.app.error.is_none());
+        assert_eq!(
+            run.app.opened_urls,
+            vec![csv.canonicalize().unwrap().to_string_lossy().into_owned()]
+        );
+
+        run.app.follow(text(&run.app).find("exec").unwrap());
+        run.frame(vec![]);
+        assert_eq!(run.app.opened_urls.len(), 1);
+        assert!(run.app.error.is_some());
+
+        run.app.error = None;
+        run.app.follow(text(&run.app).find("json").unwrap());
+        run.frame(vec![]);
+        assert_eq!(run.app.opened_urls.len(), 1);
+        assert!(run.app.error.is_some());
     }
 }

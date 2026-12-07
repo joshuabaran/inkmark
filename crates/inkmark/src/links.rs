@@ -165,11 +165,26 @@ fn refused_target_type(name: &str, canon: &Path) -> Target {
     })
 }
 
+/// Returns the canonical path when a previewable text file that couldn't be
+/// opened in inkmark (non-UTF-8 or over the size limit) is safe to open in the
+/// default app.
+pub fn external_fallback(path: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !is_safe_document(&canon) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon).ok()?;
+    if !meta.is_file() || is_executable(&meta) {
+        return None;
+    }
+    Some(canon)
+}
+
 const SAFE_DOCUMENTS: &[&str] = &[
     // No SVG: its default app is often a browser, which runs SVG script.
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "avif", "heic", "ico", "pdf", "mp3",
     "ogg", "oga", "flac", "wav", "m4a", "opus", "mp4", "mkv", "webm", "mov", "avi", "odt", "ods",
-    "odp", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "epub",
+    "odp", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "epub", "txt", "log", "csv", "tsv",
 ];
 
 fn is_safe_document(path: &Path) -> bool {
@@ -472,5 +487,72 @@ mod tests {
                 anchor: None,
             }
         );
+
+        let upper = base.join("UPPER.JSON");
+        std::fs::write(&upper, "{}\n").unwrap();
+        assert_eq!(
+            resolve("UPPER.JSON", base),
+            Target::File {
+                path: upper.canonicalize().unwrap(),
+                anchor: None,
+            }
+        );
+
+        let spaced = base.join("my notes.txt");
+        std::fs::write(&spaced, "hi\n").unwrap();
+        assert_eq!(
+            resolve("my%20notes.txt", base),
+            Target::File {
+                path: spaced.canonicalize().unwrap(),
+                anchor: None,
+            }
+        );
+
+        let file_url = format!("file://{}", target_json.display());
+        assert_eq!(
+            resolve(&file_url, base),
+            Target::File {
+                path: target_json.canonicalize().unwrap(),
+                anchor: None,
+            }
+        );
+
+        let dir_json = base.join("dir.json");
+        std::fs::create_dir(&dir_json).unwrap();
+        assert!(matches!(
+            resolve("dir.json", base),
+            Target::Refused(r) if r.contains("is a folder")
+        ));
+
+        let md = base.join("note.md");
+        std::fs::write(&md, "# Note\n").unwrap();
+        symlink(&md, base.join("to_md.json")).unwrap();
+        assert!(matches!(
+            resolve("to_md.json", base),
+            Target::Refused(r) if r.contains("to_md.json") && r.contains("note.md")
+        ));
+    }
+
+    #[test]
+    fn external_fallback_allows_only_non_executable_safe_text_documents() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        for name in ["legacy.csv", "table.tsv", "notes.txt", "app.log"] {
+            let file = base.join(name);
+            std::fs::write(&file, b"\xff\xfe").unwrap();
+            assert_eq!(external_fallback(&file), Some(file.canonicalize().unwrap()));
+        }
+
+        let json = base.join("corrupt.json");
+        std::fs::write(&json, b"\xff\xfe").unwrap();
+        assert_eq!(external_fallback(&json), None);
+
+        let exec_txt = base.join("script.txt");
+        std::fs::write(&exec_txt, b"\xff\xfe").unwrap();
+        std::fs::set_permissions(&exec_txt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(external_fallback(&exec_txt), None);
     }
 }

@@ -297,7 +297,9 @@ uses an Omarchy-style palette file instead.
 
 Ctrl+click follows a link in either pane. Links to other Markdown files
 open in a tab beside this one, resolved relative to the open file. Links to
-previewable plain-text files open in a read-only tab inside inkmark.
+previewable plain-text files (UTF-8, up to 64 MiB) open in a read-only tab
+inside inkmark; `.txt`, `.log`, `.csv`, and `.tsv` links that are not UTF-8 or
+exceed 64 MiB fall back to your default app if not executable.
 `#heading` jumps by GitHub's anchor rules, and a footnote reference jumps
 to its note. `http`, `https`, and `mailto` links open in your default app,
 and so do links to images, PDFs, audio, video, and office documents.
@@ -318,8 +320,9 @@ position. Text that was not saved is not restored. A file named on the
 command line opens beside them. Ctrl+Shift+T reopens the tab closed most
 recently. A clean file that another program changes in a background tab
 reloads silently, and that tab keeps its caret and scroll line. An open
-read-only tab also reloads silently on external changes and keeps its caret
-and scroll line. A dirty tab is marked ↻, and the banner appears when that
+read-only tab also reloads silently on external changes up to 4 MiB (including
+after the file is deleted and recreated) and keeps its caret and scroll line;
+larger changes prompt to reload. A dirty tab is marked ↻, and the banner appears when that
 tab is selected. A missing file keeps its text and is marked ✕. Saving a
 tab as a path another tab already has open is refused.
 
