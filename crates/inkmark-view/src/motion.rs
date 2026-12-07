@@ -101,16 +101,18 @@ pub fn next_word(doc: &Document, offset: usize) -> usize {
 }
 
 /// The word (or whitespace / punctuation run) under `offset`, for double-click.
+/// Reads at most `±REACH` bytes around `offset` on its line.
 pub fn word_at(doc: &Document, offset: usize) -> Range<usize> {
-    let line = doc.line_range(doc.byte_to_line(offset));
-    let text = doc.slice(line.clone());
-    let local = offset - line.start;
+    let from = reach_back(doc, offset);
+    let to = reach_ahead(doc, offset);
+    let text = doc.slice(from..to);
+    let local = offset - from;
     let mut prev = None;
     for (i, w) in text.split_word_bound_indices() {
         if local < i + w.len() {
-            return line.start + i..line.start + i + w.len();
+            return from + i..from + i + w.len();
         }
-        prev = Some(line.start + i..line.start + i + w.len());
+        prev = Some(from + i..from + i + w.len());
     }
     // At the line end: the last word, if any.
     prev.unwrap_or(offset..offset)
@@ -165,5 +167,72 @@ mod tests {
         assert_eq!(line_at(&doc, 10), 8..13);
         let empty = Document::from_text("");
         assert_eq!(word_at(&empty, 0), 0..0);
+    }
+
+    #[test]
+    fn word_at_long_line_positions() {
+        let mut text = String::from("alpha ");
+        text.push_str(&"x ".repeat(REACH));
+        let mid = text.len();
+        text.push_str("middle ");
+        text.push_str(&"y ".repeat(REACH));
+        let end = text.len();
+        text.push_str("omega");
+        assert!(text.len() > 4 * REACH);
+
+        let doc = Document::from_text(&text);
+        assert_eq!(word_at(&doc, 2), 0..5);
+        assert_eq!(word_at(&doc, mid + 3), mid..mid + 6);
+        assert_eq!(word_at(&doc, end + 2), end..doc.len());
+        assert_eq!(word_at(&doc, doc.len()), end..doc.len());
+    }
+
+    #[test]
+    fn word_at_multibyte_straddling_reach_boundaries() {
+        let mut text = "a".repeat(10);
+        text.push('€');
+        text.push_str(&" ".repeat(REACH - 4));
+        let word_start = text.len();
+        text.push_str("target");
+        text.push_str(&" ".repeat(REACH - 5));
+        text.push('😀');
+        text.push_str(" tail");
+
+        let doc = Document::from_text(&text);
+        let offset = word_start + 2;
+        assert!(!doc.is_char_boundary(offset - REACH));
+        assert!(!doc.is_char_boundary(offset + REACH));
+        assert_eq!(word_at(&doc, offset), word_start..word_start + 6);
+    }
+
+    #[test]
+    fn word_at_unbroken_word_longer_than_window() {
+        let text = "a".repeat(3 * REACH);
+        let doc = Document::from_text(&text);
+        let offset = text.len() / 2;
+        let range = word_at(&doc, offset);
+        assert!(doc.is_char_boundary(range.start));
+        assert!(doc.is_char_boundary(range.end));
+        assert!(range.contains(&offset));
+        assert!(range.len() <= 2 * REACH);
+    }
+
+    #[test]
+    fn word_at_mid_codepoint_offset_on_long_line() {
+        let mut text = "x ".repeat(REACH + 10);
+        let word_start = text.len();
+        let word = "한글";
+        text.push_str(word);
+        text.push(' ');
+        text.push_str(&"y ".repeat(REACH + 10));
+        assert!(text.len() > 4 * REACH);
+
+        let doc = Document::from_text(&text);
+        let offset = word_start + 1;
+        assert!(!doc.is_char_boundary(offset));
+        let range = word_at(&doc, offset);
+        assert!(doc.is_char_boundary(range.start));
+        assert!(doc.is_char_boundary(range.end));
+        assert_eq!(range, word_start..word_start + word.len());
     }
 }
