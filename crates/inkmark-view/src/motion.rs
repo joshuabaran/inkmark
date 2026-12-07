@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use inkmark_buffer::Document;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 
 fn line_start(doc: &Document, offset: usize) -> usize {
     doc.line_to_byte(doc.byte_to_line(offset))
@@ -19,10 +19,99 @@ fn line_end(doc: &Document, offset: usize) -> usize {
 /// a very long line reads this much, not the rest of the line.
 const REACH: usize = 4096;
 
+/// Maximum bytes `word_at` extends a truncated window edge to avoid splitting
+/// a grapheme cluster.
+const GRAPHEME_SNAP_LIMIT: usize = 256;
+
 /// The char boundary at or before `offset`.
 fn floor_boundary(doc: &Document, offset: usize) -> usize {
     let rope = doc.rope();
     rope.char_to_byte(rope.byte_to_char(offset))
+}
+
+fn is_grapheme_boundary(doc: &Document, pos: usize) -> bool {
+    let rope = doc.rope();
+    let mut cursor = GraphemeCursor::new(pos, rope.len_bytes(), true);
+    let (mut chunk, mut chunk_start, _, _) = rope.chunk_at_byte(pos);
+    loop {
+        match cursor.is_boundary(chunk, chunk_start) {
+            Ok(is_bound) => return is_bound,
+            Err(GraphemeIncomplete::PreContext(n)) => {
+                let (pre_chunk, pre_start, _, _) = rope.chunk_at_byte(n - 1);
+                cursor.provide_context(pre_chunk, pre_start);
+            }
+            Err(GraphemeIncomplete::PrevChunk) => {
+                let (prev_chunk, prev_start, _, _) = rope.chunk_at_byte(chunk_start - 1);
+                chunk = prev_chunk;
+                chunk_start = prev_start;
+            }
+            Err(GraphemeIncomplete::NextChunk) => {
+                let (next_chunk, next_start, _, _) = rope.chunk_at_byte(chunk_start + chunk.len());
+                chunk = next_chunk;
+                chunk_start = next_start;
+            }
+            Err(GraphemeIncomplete::InvalidOffset) => return false,
+        }
+    }
+}
+
+fn snap_grapheme_back(doc: &Document, pos: usize, line_start: usize) -> usize {
+    if pos <= line_start || is_grapheme_boundary(doc, pos) {
+        return pos;
+    }
+    let rope = doc.rope();
+    let min_pos = line_start.max(pos.saturating_sub(GRAPHEME_SNAP_LIMIT));
+    let mut cursor = GraphemeCursor::new(pos, rope.len_bytes(), true);
+    let (mut chunk, mut chunk_start, _, _) = rope.chunk_at_byte(pos);
+    loop {
+        match cursor.prev_boundary(chunk, chunk_start) {
+            Ok(Some(prev)) => return if prev >= min_pos { prev } else { pos },
+            Ok(None) => return pos,
+            Err(GraphemeIncomplete::PreContext(n)) => {
+                let (pre_chunk, pre_start, _, _) = rope.chunk_at_byte(n - 1);
+                cursor.provide_context(pre_chunk, pre_start);
+            }
+            Err(GraphemeIncomplete::PrevChunk) => {
+                if chunk_start <= min_pos {
+                    return pos;
+                }
+                let (prev_chunk, prev_start, _, _) = rope.chunk_at_byte(chunk_start - 1);
+                chunk = prev_chunk;
+                chunk_start = prev_start;
+            }
+            Err(GraphemeIncomplete::NextChunk | GraphemeIncomplete::InvalidOffset) => return pos,
+        }
+    }
+}
+
+fn snap_grapheme_ahead(doc: &Document, pos: usize, line_end: usize) -> usize {
+    if pos >= line_end || is_grapheme_boundary(doc, pos) {
+        return pos;
+    }
+    let rope = doc.rope();
+    let max_pos = line_end.min(pos.saturating_add(GRAPHEME_SNAP_LIMIT));
+    let mut cursor = GraphemeCursor::new(pos, rope.len_bytes(), true);
+    let (mut chunk, mut chunk_start, _, _) = rope.chunk_at_byte(pos);
+    loop {
+        match cursor.next_boundary(chunk, chunk_start) {
+            Ok(Some(next)) => return if next <= max_pos { next } else { pos },
+            Ok(None) => return pos,
+            Err(GraphemeIncomplete::PreContext(n)) => {
+                let (pre_chunk, pre_start, _, _) = rope.chunk_at_byte(n - 1);
+                cursor.provide_context(pre_chunk, pre_start);
+            }
+            Err(GraphemeIncomplete::NextChunk) => {
+                let next_byte = chunk_start + chunk.len();
+                if next_byte >= max_pos {
+                    return pos;
+                }
+                let (next_chunk, next_start, _, _) = rope.chunk_at_byte(next_byte);
+                chunk = next_chunk;
+                chunk_start = next_start;
+            }
+            Err(GraphemeIncomplete::PrevChunk | GraphemeIncomplete::InvalidOffset) => return pos,
+        }
+    }
 }
 
 /// Where a step back from `offset` starts reading: its line's start, or
@@ -101,10 +190,14 @@ pub fn next_word(doc: &Document, offset: usize) -> usize {
 }
 
 /// The word (or whitespace / punctuation run) under `offset`, for double-click.
-/// Reads at most `±REACH` bytes around `offset` on its line.
+/// Reads `±REACH` bytes around `offset` on its line, snapping truncated edges
+/// to grapheme boundaries within `GRAPHEME_SNAP_LIMIT` bytes. Words extending
+/// beyond `REACH` from `offset` are clipped to that window.
 pub fn word_at(doc: &Document, offset: usize) -> Range<usize> {
-    let from = reach_back(doc, offset);
-    let to = reach_ahead(doc, offset);
+    let start = line_start(doc, offset);
+    let end = line_end(doc, offset);
+    let from = snap_grapheme_back(doc, reach_back(doc, offset), start);
+    let to = snap_grapheme_ahead(doc, reach_ahead(doc, offset), end);
     let text = doc.slice(from..to);
     let local = offset - from;
     let mut prev = None;
@@ -211,10 +304,9 @@ mod tests {
         let doc = Document::from_text(&text);
         let offset = text.len() / 2;
         let range = word_at(&doc, offset);
-        assert!(doc.is_char_boundary(range.start));
-        assert!(doc.is_char_boundary(range.end));
-        assert!(range.contains(&offset));
-        assert!(range.len() <= 2 * REACH);
+        assert_eq!(range, offset - REACH..offset + REACH);
+        assert!(is_grapheme_boundary(&doc, range.start));
+        assert!(is_grapheme_boundary(&doc, range.end));
     }
 
     #[test]
@@ -231,8 +323,82 @@ mod tests {
         let offset = word_start + 1;
         assert!(!doc.is_char_boundary(offset));
         let range = word_at(&doc, offset);
+        assert!(is_grapheme_boundary(&doc, range.start));
+        assert!(is_grapheme_boundary(&doc, range.end));
+        assert_eq!(range, word_start..word_start + word.len());
+    }
+
+    #[test]
+    fn word_at_flag_probe_preserves_pair_alignment() {
+        let text = "🇯🇵".repeat(1200);
+        let doc = Document::from_text(&text);
+        let first = word_at(&doc, 5600);
+        assert_eq!(first, 5600..5608);
+        let second = word_at(&doc, 5607);
+        assert_eq!(second, 5600..5608);
+        assert!(is_grapheme_boundary(&doc, second.start));
+        assert!(is_grapheme_boundary(&doc, second.end));
+    }
+
+    #[test]
+    fn word_at_flag_run_after_skin_tone_modifier() {
+        let mut text = "🇯🇵".repeat(600);
+        text.push('\u{1F3FB}');
+        text.push_str(&"🇯🇵".repeat(600));
+        let doc = Document::from_text(&text);
+        let caret = 4800 + 4 + 8 * 80;
+        let range = word_at(&doc, caret);
+        assert_eq!(range, caret..caret + 8);
+        assert!(is_grapheme_boundary(&doc, range.start));
+        assert!(is_grapheme_boundary(&doc, range.end));
+    }
+
+    #[test]
+    fn word_at_grapheme_straddling_reach_edges() {
+        let offset = 100usize;
+        let mut right = "a".repeat(offset + REACH - 1);
+        right.push('e');
+        right.push('\u{0301}');
+        right.push_str(&"z".repeat(80));
+        let doc = Document::from_text(&right);
+        let range = word_at(&doc, offset);
+        assert_eq!(range, 0..offset + REACH + 2);
+        assert!(is_grapheme_boundary(&doc, range.start));
+        assert!(is_grapheme_boundary(&doc, range.end));
+
+        let mut left = "a".repeat(80);
+        let e_pos = left.len();
+        left.push('e');
+        left.push('\u{0301}');
+        left.push_str(&"z".repeat(REACH + 200));
+        let doc = Document::from_text(&left);
+        let caret = e_pos + 1 + REACH;
+        assert!(!is_grapheme_boundary(&doc, caret - REACH));
+        let range = word_at(&doc, caret);
+        assert_eq!(range.start, e_pos);
+        assert!(is_grapheme_boundary(&doc, range.start));
+        assert!(is_grapheme_boundary(&doc, range.end));
+    }
+
+    #[test]
+    fn word_at_word_ending_at_exact_reach() {
+        let offset = REACH + 200;
+        let mut text = "a".repeat(offset + REACH);
+        text.push_str(" tail");
+        let doc = Document::from_text(&text);
+        assert_eq!(word_at(&doc, offset), offset - REACH..offset + REACH);
+    }
+
+    #[test]
+    fn word_at_oversized_combining_cluster_respects_snap_cap() {
+        let marks = "\u{0301}".repeat(3000);
+        let text = format!("a{marks}b");
+        let doc = Document::from_text(&text);
+        let offset = 1 + 2200 * 2;
+        let range = word_at(&doc, offset);
         assert!(doc.is_char_boundary(range.start));
         assert!(doc.is_char_boundary(range.end));
-        assert_eq!(range, word_start..word_start + word.len());
+        assert!(range.contains(&offset));
+        assert_eq!(range.start, offset - REACH);
     }
 }
