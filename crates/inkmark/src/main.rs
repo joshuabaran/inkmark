@@ -8503,7 +8503,24 @@ mod tests {
         assert!(app.tabs[0].live().unwrap().format_tables_on_leave);
         assert!(app.tabs[1].live().unwrap().format_tables_on_leave);
 
-        // Live reload back to false updates every open Markdown tab.
+        // A bad [editor] value reports an error and keeps the previous settings.
+        fs::write(
+            &config,
+            "[font]\ncode_size = 18\n\n[editor]\nformat_tables_on_leave = \"yes\"\n\n[keys]\nbold = \"Ctrl+Shift+L\"\n",
+        )
+        .unwrap();
+        app.apply_settings_from(Some(&config), |_| None);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("editor.format_tables_on_leave")),
+            "{:?}",
+            app.error
+        );
+        assert!(app.tabs[0].live().unwrap().format_tables_on_leave);
+        assert!(app.tabs[1].live().unwrap().format_tables_on_leave);
+
+        // Live reload back to false updates every open Markdown tab and clears the error.
         fs::write(&config, "[editor]\nformat_tables_on_leave = false\n").unwrap();
         app.apply_settings_from(Some(&config), |_| None);
         assert!(app.error.is_none(), "{:?}", app.error);

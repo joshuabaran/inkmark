@@ -653,6 +653,25 @@ mod tests {
                 "{name}: open + save without edits must be byte-identical"
             );
             assert_eq!(doc.disk_status().unwrap(), DiskStatus::Unchanged);
+
+            // An edit followed by undo and save also stays byte-identical.
+            let len = doc.rope().len_bytes();
+            doc.apply(
+                vec![Edit::insert(len, "x")],
+                Selection::caret(len),
+                Selection::caret(len + 1),
+                EditKind::Other,
+            )
+            .unwrap();
+            assert!(doc.is_dirty(), "{name}: edit should mark doc dirty");
+            assert!(doc.undo().is_some(), "{name}: undo should revert the edit");
+            assert!(!doc.is_dirty(), "{name}: undo back to saved state is clean");
+            doc.save().unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap().as_slice(),
+                *raw,
+                "{name}: edit + undo + save must be byte-identical"
+            );
         }
     }
 

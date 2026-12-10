@@ -307,7 +307,7 @@ pub struct LiveView {
     /// A link was Ctrl+clicked at this offset; the app follows it.
     follow: Option<crate::LinkClick>,
     /// The table the caret is in: its start, and its text when the caret
-    /// came in. Leaving it changed re-pads it.
+    /// came in. Leaving it changed re-pads it when `format_tables_on_leave` is enabled.
     table_visit: Option<(usize, String)>,
     /// Colors, refreshed from the context every frame.
     theme: std::sync::Arc<Theme>,
