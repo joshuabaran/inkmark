@@ -184,6 +184,11 @@ impl Document {
         self.path.as_deref()
     }
 
+    /// Whether this document has a recorded on-disk stamp from opening or saving.
+    pub fn has_disk_stamp(&self) -> bool {
+        self.disk_stamp.is_some()
+    }
+
     pub fn encoding(&self) -> Encoding {
         self.encoding
     }
@@ -793,5 +798,27 @@ mod tests {
         assert_eq!(doc.floor_char_boundary(7), 7);
         assert_eq!(doc.floor_char_boundary(8), 8);
         assert_eq!(doc.floor_char_boundary(99), 8);
+    }
+
+    #[test]
+    fn has_disk_stamp_tracks_on_disk_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+
+        let mut doc = Document::default();
+        assert!(!doc.has_disk_stamp());
+
+        doc.set_path(&path);
+        assert!(!doc.has_disk_stamp());
+
+        doc.save().unwrap();
+        assert!(doc.has_disk_stamp());
+
+        let mut opened = Document::open(&path).unwrap();
+        assert!(opened.has_disk_stamp());
+
+        std::fs::remove_file(&path).unwrap();
+        opened.acknowledge_disk_state().unwrap();
+        assert!(!opened.has_disk_stamp());
     }
 }

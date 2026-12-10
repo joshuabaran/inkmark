@@ -10,6 +10,7 @@
 //!
 //! [editor]
 //! format_tables_on_leave = false # re-pad an edited table when leaving it in the live pane
+//! reload = "auto"                # "auto" reloads clean tabs on disk change; "ask" shows a banner
 //!
 //! [keys]
 //! bold = "Ctrl+B"           # one chord, or a list; [] unbinds
@@ -28,6 +29,13 @@ use inkmark_view::keys::KeyMap;
 /// Sizes are clamped to this range, in points.
 const SIZES: std::ops::RangeInclusive<f32> = 6.0..=72.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReloadMode {
+    #[default]
+    Auto,
+    Ask,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub code_font: Option<String>,
@@ -36,6 +44,8 @@ pub struct Settings {
     pub text_size: Option<f32>,
     /// Whether leaving an edited table in the live pane re-pads its columns.
     pub format_tables_on_leave: bool,
+    /// Whether clean Markdown tabs reload silently on external disk changes or prompt.
+    pub reload: ReloadMode,
     /// Effective chords: defaults, with the `[keys]` entries that parsed.
     pub keys: KeyMap,
     /// Unknown actions, bad chords, conflicts, and desktop-key warnings.
@@ -70,6 +80,13 @@ fn apply_editor(settings: &mut Settings, editor: &toml::Value) -> Result<(), Str
         settings.format_tables_on_leave = value
             .as_bool()
             .ok_or("editor.format_tables_on_leave must be a boolean".to_owned())?;
+    }
+    if let Some(value) = editor.get("reload") {
+        settings.reload = match value.as_str() {
+            Some("auto") => ReloadMode::Auto,
+            Some("ask") => ReloadMode::Ask,
+            _ => return Err("editor.reload must be \"auto\" or \"ask\"".to_owned()),
+        };
     }
     Ok(())
 }
@@ -369,5 +386,29 @@ mod tests {
             parse("[editor]\nformat_tables_on_leave = \"yes\"\n").unwrap_err(),
             "editor.format_tables_on_leave must be a boolean"
         );
+    }
+
+    #[test]
+    fn editor_reload_setting_parses() {
+        assert_eq!(Settings::default().reload, ReloadMode::Auto);
+        assert_eq!(parse("").unwrap().reload, ReloadMode::Auto);
+        assert_eq!(
+            parse("[editor]\nreload = \"auto\"\n").unwrap().reload,
+            ReloadMode::Auto
+        );
+        assert_eq!(
+            parse("[editor]\nreload = \"ask\"\n").unwrap().reload,
+            ReloadMode::Ask
+        );
+
+        for bad in [
+            "[editor]\nreload = true\n",
+            "[editor]\nreload = 1\n",
+            "[editor]\nreload = \"never\"\n",
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert!(err.contains("editor.reload"), "{bad}: {err}");
+            assert_eq!(err, "editor.reload must be \"auto\" or \"ask\"");
+        }
     }
 }
