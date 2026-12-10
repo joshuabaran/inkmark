@@ -19,7 +19,7 @@
 | History | One undo stack per open document, shared by its two panes. |
 | Scope | Single-file open/save, dark theme, keyboard-usable. **Since 2026-10-02:** a folder browser picks which file is open ([file browser](#file-browser-next)). **Since 2026-10-10:** several documents can be open, each with its own undo stack ([tabs](#tabs-2026-10-10)). |
 | Perf target | Responsive on 5–10 MB CommonMark (~100k+ lines of typical prose). |
-| Platform | Native on the Omarchy host (Arch, Wayland, Hyprland). No Windows/macOS for MVP. **Proposed for 1.0 (2026-12-08, [question 8](#open-questions-2026-12-08) open):** Linux-only; after launch, an experimental unsigned macOS build with no support promise. |
+| Platform | Native on the Omarchy host (Arch, Wayland, Hyprland). **Confirmed for 1.0 (2026-12-09):** strictly Linux-only; no Windows or macOS builds. |
 
 ---
 
@@ -61,7 +61,7 @@
   - Detect and preserve the line-ending style (LF or CRLF) and any UTF-8 byte order mark (BOM).
   - Refuse to open a file that isn't valid UTF-8, with a clear error. No lossy decoding.
   - Save atomically: write a temp file in the same directory, fsync it, then rename it over the original.
-  - Detect changes made on disk (mtime and size) and prompt to reload or keep, never silently overwrite. (2026-12-08: a clean background tab or read-only tab already reloads without a prompt, and M2 in the [1.0 punch-list](#10-punch-list-2026-12-08) would extend that to the active tab. "Never silently overwrite" still holds, since a clean reload replaces the buffer with the file. The prompt rule changes only if [question 2](#open-questions-2026-12-08) is answered yes.)
+  - Detect changes made on disk (mtime and size) and prompt to reload or keep, never silently overwrite. (2026-12-09: confirmed in M2 — clean tabs, including the active tab, reload silently by default via `[editor] reload = "auto"`, and dirty tabs still show the reload banner. "Never silently overwrite" still holds.)
 - **Undo/redo:** one stack of inverse range ops, shared by both panes. Each entry records the selection before and after, so undo puts the caret back where it was. Typing is grouped into one entry until a pause (~300ms), a newline, or a cursor jump.
 - **Paint spans** (syntax colors, live styles) come from the BlockTree and SourceMap. They are never kept as a second copy of the text.
 - **Very long lines:** for lines above a threshold (e.g. 64 KB), shape only the visible part. Syntax coloring may fall back to plain text. **As built (CRO-112, 2026-10-08):** the threshold is 64 KiB. In the code pane, such a line wraps on its monospace cell grid without being shaped: each character takes one cell (two if wide, a tab to the next stop), so the rows, the line's height, and every caret position come from counting cells. Only the rows on screen are shaped, each as a short line, and syntax colors stay. In the live pane, a block holding such a line shows as a one-line notice to edit it in the code pane. The caret steps over the block, and typing at its start or end edits there.
@@ -425,7 +425,7 @@ Decided 2026-10-03.
 
 | Question | Decision |
 |---|---|
-| Re-padding | When the caret leaves a table it was editing (in the live pane), the table is re-padded so the pipes line up, as its own undo step. A table you only moved through is left as it is. Typing in a cell still changes only that cell. Ctrl+Alt+F formats the table at the caret in either pane. |
+| Re-padding | Originally on by default; updated 2026-12-09 (M3, PR #93) to off by default so diffs stay clean. Opt in via `[editor] format_tables_on_leave = true` to re-pad an edited live-pane table on leave as its own undo step. A table you only moved through is left as it is. Typing in a cell still changes only that cell. Ctrl+Alt+F formats the table at the caret in either pane. |
 | Layout | Leading and trailing pipes, one space inside each pipe, cells padded to the column's widest cell by display width (CJK counts double), padding on the side the column's alignment calls for. The delimiter row gets `:` where the alignment needs it. Each line keeps its container prefix (`> `, list indentation). Cell text is never changed, escaped pipes included; extra cells past the header's count are kept. |
 | Rows and columns | A right-click menu on a live-pane cell: insert row above/below, insert column left/right, delete row/column, move row up/down, move column left/right, alignment (left, center, right, none). Shortcuts in both panes: Ctrl+Alt+Up/Down insert a row, Ctrl+Alt+Left/Right a column, Ctrl+Alt+Backspace deletes the row and Ctrl+Alt+Shift+Backspace the column, Alt+Shift+arrows move the row or column. (Ctrl+Alt+Delete is Omarchy's "close all windows".) The header row can't be deleted or moved below the delimiter. |
 | New table | Ctrl+Alt+T, or "Insert table" in the live pane's right-click menu, inserts a 3×3 table with a header row and puts the caret in its first cell. |
@@ -582,21 +582,21 @@ Source: the board at https://inkmark-1-0-punch-list-quuy.pages.grok.bot/, writte
 | # | Item | Notes |
 |---|------|-------|
 | **M1** | Crash recovery | A swap copy of each dirty buffer in `$XDG_STATE_HOME/inkmark/recovery/`, written a few seconds after the last edit. Resolve the directory as `recent.rs` does: an absolute `XDG_STATE_HOME`, else `$HOME/.local/state`. Never touches your file. On restart, if a swap exists and the file differs from it, keep the swap and ask which to use. Do not compare modification times alone, because an agent that saves after you typed would make the file newer and drop your unsaved edits without a prompt. Delete the swap on save or discard. Always on. |
-| **M2** | Reload on external change | Reload an unmodified open file automatically and keep the caret and scroll. Show the banner only when the buffer is dirty. Today `App::can_reload_silently` already reloads a clean background tab and a clean read-only tab (up to `SILENT_RELOAD_MAX_BYTES`, 4 MiB), and `poll_tabs_on_disk` shows the banner on the active editable tab even when its buffer is clean. That active-tab case is the gap. Assumes the answer to [question 2](#open-questions-2026-12-08). |
-| **M3** | Byte-faithful guarantee | Open then save is byte-identical. Table re-padding on leaving an edited table becomes optional. |
+| **M2** | Reload on external change | Reload an unmodified open file automatically and keep the caret and scroll (`[editor] reload = "auto" \| "ask"`, default `"auto"`). Show the banner only when the buffer is dirty. Today `App::can_reload_silently` already reloads a clean background tab and a clean read-only tab (up to `SILENT_RELOAD_MAX_BYTES`, 4 MiB), and `poll_tabs_on_disk` shows the banner on the active editable tab even when its buffer is clean. That active-tab case is the gap. |
+| **M3** | Byte-faithful guarantee | Open then save is byte-identical. Table re-padding on leaving an edited table is off by default and opt-in via `[editor] format_tables_on_leave = true` (PR #93). |
 | **M4** | YAML frontmatter card | Render SKILL.md and `.mdc` frontmatter as a key/value card in the live pane. Reveal the raw YAML when the caret enters it. |
 | **M5** | Syntax highlighting | In fenced code, with a copy button. Also colors read-only preview tabs. |
 | **M6** | HTML export and Copy as HTML | Single self-contained file: tables as `<table>`, math from `latex-rust` SVG, inlined images, print CSS, no network. Builds the shared export model that M7 reuses. |
-| **M7** | PDF export | Written by `krilla`, using the `cosmic-text` shaping the repo already does (engine assumes the answer to [question 4](#open-questions-2026-12-08); `krilla` defaults to its own `rustybuzz` text path, so feeding it this repo's glyph runs is untraced). Includes a CLI PDF export beside S6's HTML export. This is the L item and the biggest schedule risk. Time-box it. If it slips, cut Should items. Do not ship 1.0 without PDF. |
-| **M8** | Native print (Ctrl+P) | Call `PreparePrint` on the xdg-desktop-portal Print portal, lay the PDF out to the chosen paper size, margins and orientation, then call `Print` with the file descriptor and the `token` that `PreparePrint` returned. Without the token the portal shows the dialog a second time. With no portal backend running, say so and offer Export PDF, then open the file in the default viewer. Ctrl+P assumes the answer to [question 1](#open-questions-2026-12-08). |
-| **M9** | Open config key | A chord (proposed Ctrl+,) opens `config.toml` in inkmark. It needs editable code tabs for non-Markdown files (S3). |
+| **M7** | PDF export | Written by `krilla`, using the `cosmic-text` shaping the repo already does (`krilla` defaults to its own `rustybuzz` text path, so feeding it this repo's glyph runs is untraced). Includes a CLI PDF export beside S6's HTML export. This is the L item and the biggest schedule risk. Time-box it. If it slips, cut Should items. Do not ship 1.0 without PDF. |
+| **M8** | Native print (Ctrl+P) | Call `PreparePrint` on the xdg-desktop-portal Print portal, lay the PDF out to the chosen paper size, margins and orientation, then call `Print` with the file descriptor and the `token` that `PreparePrint` returned. Without the token the portal shows the dialog a second time. With no portal backend running, say so and offer Export PDF, then open the file in the default viewer. |
+| **M9** | Open config key | Ctrl+, opens `config.toml` in an editable inkmark tab, creating a commented template if missing. Pulls editable plain-text tabs (S3) into 1.0. |
 | **M10** | AUR packages | Versioned `inkmark` and `inkmark-bin`. |
-| **M11** | Font-dependent test | The board reports that `missing_cjk_fonts_resolve_to_missing_and_lay_out_notdef_cells` fails on a machine with CJK fonts. It passes on master `fd6541a` with Noto Sans CJK installed (rerun 2026-12-08), because it builds its fonts with `latin_only_fonts`. First find which test fails in the board's environment or in CI, name it here, then make it pass without depending on installed fonts. Tests that also loop over `Fonts::shared`, such as `wide_chars_preserve_active_run_font_style`, are the likely candidates. |
+| **M11** | Font-dependent test | Done (PR #92, `650ab4b`). `latin_only_fonts` and `page_index_finds_face_outside_script_and_common_lists` now load egui's embedded `Hack` font instead of scraping host fonts. |
 | **M12** | 1.0 stability contract | State what stays stable: config keys, CLI flags, session and state files. |
 
-**Should ship, named on the board.** S1 opt-in autosave (off by default; `[editor] autosave = false`, names are a guess; pauses while the tab is in the `DiskChanged` or `DiskMissing` state, including a background tab with no banner on screen). S2 several files on one command line. S3 editable text tabs for YAML, JSON and TOML. S4 `.mdc` and dot-folders. S5 change marks. S6 CLI export for HTML. S7 command palette. S8 zoom. S9 perf backlog. S11 bug path, issue forms, CONTRIBUTING.md and SECURITY.md. S12 glibc. S13 themes. S14 macOS door (size S now): CI builds and tests only. No downloadable Mac binary and no support promise until after 1.0, and 1.0 stays Linux-only. Vim-lite is a Should after the Musts, or the promised 1.1 headline.
+**Should ship, named on the board.** S1 opt-in autosave (off by default; `[editor] autosave = false`, names are a guess; pauses while the tab is in the `DiskChanged` or `DiskMissing` state, including a background tab with no banner on screen). S2 several files on one command line. S3 editable text tabs for YAML, JSON, TOML, and `.mdx` (pulled into 1.0 with M9). S4 `.mdc` as Markdown and dot-folders (`.claude`, `.cursor`, `.github`). S5 change marks (kept in 1.0 as a Should; cut before Musts if M7 slips). S6 CLI export for HTML. S7 command palette on Ctrl+Shift+P (moving `select_paragraph` off it). S8 zoom. S9 perf backlog. S11 bug path, issue forms, CONTRIBUTING.md and SECURITY.md. S12 glibc. S13 themes. Vim-lite (S10) is a Should after the Musts, or the promised 1.1 headline.
 
-**Cut:** Helix, backlinks, graph, tags and LSP. The board's Post-1.0 list and its other Cut items are on the board and not copied here.
+**Cut:** macOS (CI and experimental builds dropped; strictly Linux-only), Helix, backlinks, graph, tags and LSP. The board's Post-1.0 list and its other Cut items are on the board and not copied here.
 
 **Path to 1.0**
 
@@ -606,7 +606,7 @@ Source: the board at https://inkmark-1-0-punch-list-quuy.pages.grok.bot/, writte
 | 0.5 | Reads agent files properly | M4, M5, M9, S2, S3, S4. |
 | 0.6 | HTML out | M6, S6. |
 | 0.7 | Paper | M7 (with CLI PDF), M8. |
-| 0.8 | Launch polish | S1, S5, S7, S8, S13, S14. |
+| 0.8 | Launch polish | S1, S5, S7, S8, S13. |
 | 0.9 | Release candidate | S9, M10, M12, S11, S12, the launch checklist. Soft-launch to Omarchy users. |
 | 1.0 | Launch on X | With Vim-lite if it is ready, otherwise promised as 1.1. |
 
@@ -614,28 +614,28 @@ Source: the board at https://inkmark-1-0-punch-list-quuy.pages.grok.bot/, writte
 
 **Autosave and recovery are separate.** Autosave to the real file is dangerous in this workflow because agents write the same file, git sees churn and file watchers fire. Recovery (M1) is a Must. Autosave (S1) is an opt-in Should.
 
-**macOS.** Proposed, not decided ([question 8](#open-questions-2026-12-08)). Free CI can build and run `cargo test --workspace` on macOS, but nobody can try the UI by hand, unsigned downloads fight Gatekeeper, and official Homebrew casks that fail Gatekeeper are removed. The proposal is Linux-only for 1.0. Known breakage, cited by symbol: `open_external` runs `xdg-open` with no per-OS branch, and `system_font` returns `None` without `fc-match`. Both are runtime failures, not compile errors. `rename_no_replace` in `inkmark-files` uses `RenameFlags::NOREPLACE`, which `rustix` maps to `RENAME_EXCL` on Apple, so it compiles and its runtime behavior there is untested. Also open: Omarchy theme and XDG paths, unverified Cmd chords, and the Linux-only Print portal.
+**macOS.** Decided 2026-12-09: strictly Linux-only. Drop macOS CI (S14) and experimental unsigned builds (P1) altogether.
 
-**Vim and Helix.** Helix stays cut. Vim-lite stays the candidate for 1.0 or the promised 1.1 headline, which [question 9](#open-questions-2026-12-08) leaves open. Vim-lite scope: Normal, Insert, Visual and Visual line; counts; `d c y` with motions; `dd yy cc x p P u`; `i a I A o O`; `iw aw ip`; `/ n N` on the existing find; `:w :q :wq`; block cursor and mode in the status bar. Code pane first, live pane after. Size is a guess: M for each pane. Helix is cut.
+**Vim and Helix.** Helix stays cut. Vim-lite stays a Should after the Musts, or the promised 1.1 headline if 1.0 is ready first. Vim-lite scope: Normal, Insert, Visual and Visual line; counts; `d c y` with motions; `dd yy cc x p P u`; `i a I A o O`; `iw aw ip`; `/ n N` on the existing find; `:w :q :wq`; block cursor and mode in the status bar. Code pane first, live pane after. Size is a guess: M for each pane.
 
-**Launch checklist.** Positioning line (draft): "The fast Markdown editor for the files your agents write. Opens instantly, reloads when an agent edits, never rewrites bytes you didn't touch. Not an IDE." Before launch: tagged release CI with tarball and sha256 (done), desktop entry for `text/markdown` (done), a hero GIF of an agent editing AGENTS.md (needs M2), a SKILL.md frontmatter GIF with `git diff` (needs M3 and M4), an Export PDF and Ctrl+P clip (needs M7 and M8), the open-time number re-measured on a typical laptop (119-138 ms first frame is the author's Ryzen 9 desktop), a README rewritten for this user (372 lines today; move the key table and behavior notes to `docs/`), repo description and topics (empty today), `rust-version` in `Cargo.toml` and a documented `cargo install --git ... --locked`, `CHANGELOG.md` back to 0.1.0, issue forms, CONTRIBUTING.md, SECURITY.md, a public roadmap, the stability statement (M12), and a bundled demo folder.
+**Launch checklist.** Positioning line (draft): "The fast Markdown editor for the files your agents write. Opens instantly, reloads when an agent edits, never rewrites bytes you didn't touch. Not an IDE." Before launch: tagged release CI with tarball and sha256 (done), desktop entry for `text/markdown` (done), a hero GIF of an agent editing AGENTS.md (needs M2), a SKILL.md frontmatter GIF with `git diff` (needs M3 and M4), an Export PDF and Ctrl+P clip (needs M7 and M8), the open-time number re-measured on a typical laptop (119-138 ms first frame is the author's Ryzen 9 desktop), a README rewritten for this user (372 lines today; move the key table and behavior notes to `docs/`), repo description and topics (empty today), `rust-version` in `Cargo.toml` and a documented `cargo install --git ... --locked`, `CHANGELOG.md` back to 0.1.0, issue forms, CONTRIBUTING.md, SECURITY.md, a public `ROADMAP.md`, the stability statement (M12), and a bundled demo folder.
 
-**Housekeeping.** `PLAN.md` links to private Linear issues. Publish a short `ROADMAP.md` or GitHub milestones ([question 10](#open-questions-2026-12-08)). Replace the long status line at the top with a version table, or move it to `CHANGELOG.md`.
+**Housekeeping.** `PLAN.md` links to private Linear issues. Publish a short public `ROADMAP.md` in the repo for 1.0 and keep Linear as the private work tracker (CRO-110). Replace the long status line at the top with a version table, or move it to `CHANGELOG.md`.
 
-#### Open questions (2026-12-08)
+#### Decisions confirmed (2026-12-09)
 
-These are not decided. Locked decisions above change only after an answer.
+All 10 open questions from 2026-12-08 are resolved:
 
-1. Ctrl+P is Print (assumed in M8). Move the command palette to Ctrl+Shift+P, taking `select_paragraph` off it?
-2. Reload on external change: automatic for unmodified buffers, banner only when dirty (assumed in M2).
-3. Table re-padding off by default for 1.0 (assumed in M3)?
-4. PDF: build the `krilla` paginator, or take Chromium as a quick first PDF and replace it later (`krilla` assumed in M7)?
-5. Open config on Ctrl+, with a commented template when the file is missing, and pull S3 into 1.0?
-6. Change marks (S5): 1.0 or just after?
-7. Render `.mdc` and `.mdx` as Markdown?
-8. macOS: "no Mac in 1.0; experimental unsigned arm64 build and a build-from-source tap afterwards, no support promise"?
-9. Vim-lite in 1.0, or the promised 1.1 headline?
-10. Move the public roadmap off Linear?
+1. **Print and command palette chords:** Ctrl+P is Print (M8), Ctrl+Shift+P is the command palette (S7), and `select_paragraph` moves off Ctrl+Shift+P.
+2. **Reload on external change (M2):** Automatic for unmodified active tabs by default, banner only when dirty, configurable via `[editor] reload = "auto" | "ask"`.
+3. **Table re-padding on leave (M3):** Off by default for 1.0, opt-in via `[editor] format_tables_on_leave = true` (PR #93).
+4. **PDF engine (M7):** Build the Rust `krilla` paginator for 1.0 (time-boxed; cut Should items before cutting PDF).
+5. **Open config and editable plain-text tabs (M9, S3):** Ctrl+, opens `config.toml` in an editable tab (creating a commented template if missing), and S3 is pulled into 1.0.
+6. **Change marks (S5):** Keep in 1.0 (0.8 polish) as a Should; cut before Musts if M7 slips.
+7. **`.mdc` and `.mdx` (S4, S3):** Render `.mdc` as Markdown; open `.mdx` as editable plain-text (S3) since JSX breaks CommonMark.
+8. **macOS:** Strictly Linux-only; drop macOS CI (S14) and experimental builds (P1) altogether.
+9. **Vim-lite (S10):** Keep as a 1.0 Should after the Musts, or the promised 1.1 headline if 1.0 is ready first.
+10. **Public roadmap (CRO-110):** Publish a short public `ROADMAP.md` in the repo for 1.0; keep Linear as the private work tracker.
 
 ### Later
 
@@ -644,7 +644,7 @@ After 1.0, or already scheduled in the [1.0 punch-list](#10-punch-list-2026-12-0
 - **Syntax highlighting in fenced code blocks and a live-view copy button.** Scheduled as M5. Local highlighting mapped onto the active Omarchy or built-in theme palette, plus a one-click copy button on fenced blocks in the live pane. The same highlighter also colors read-only preview tabs (`json`, `yaml`, `xml`, `toml`).
 - **YAML frontmatter support.** Scheduled as M4. Enable `Options::ENABLE_YAML_STYLE_METADATA_BLOCKS` in `pulldown.rs`, render frontmatter as a compact key-value header or collapsible card in the live pane, and reveal the raw YAML bytes when the caret enters it.
 - **Smart paste for URLs and clipboard images.** Wrap selected text into `[selection](url)` when pasting a URL, and save pasted clipboard images into a configurable relative folder while inserting `![](path)` as a source patch.
-- **Quick switcher and command palette.** Scheduled as S7. A fuzzy switcher for files and `#headings`, plus a command palette driven directly from `keys.rs`. The chord is open: Ctrl+P is assumed for Print in M8 ([question 1](#open-questions-2026-12-08)).
+- **Quick switcher and command palette.** Scheduled as S7. A fuzzy switcher for files and `#headings`, plus a command palette driven directly from `keys.rs` on Ctrl+Shift+P (moving `select_paragraph` off it; Ctrl+P is Print in M8).
 - **Standalone HTML export, PDF export, native print, and copy as HTML.** Scheduled as M6 (0.6), then M7 and M8 (0.7). The design is under the 1.0 punch-list.
 
 Held until the [product review](#product-review-2026-10-03) says to pick them up:
