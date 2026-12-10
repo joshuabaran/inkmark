@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::edit::{Edit, Selection};
+use crate::file::Encoding;
 
 /// Typing pauses longer than this start a new undo step.
 const COALESCE_IDLE: Duration = Duration::from_millis(300);
@@ -25,6 +26,8 @@ pub(crate) struct Transaction {
     pub(crate) inverses: Vec<Edit>,
     pub(crate) selection_before: Selection,
     pub(crate) selection_after: Selection,
+    pub(crate) encoding_before: Encoding,
+    pub(crate) encoding_after: Encoding,
     kind: EditKind,
     last_edit_at: Instant,
     sealed: bool,
@@ -51,6 +54,8 @@ impl History {
         inverses: Vec<Edit>,
         selection_before: Selection,
         selection_after: Selection,
+        encoding_before: Encoding,
+        encoding_after: Encoding,
         kind: EditKind,
         now: Instant,
     ) {
@@ -66,6 +71,8 @@ impl History {
             && kind != EditKind::Other
             && top.kind == kind
             && top.selection_after == selection_before
+            && top.encoding_after == encoding_before
+            && encoding_before == encoding_after
             && now.duration_since(top.last_edit_at) <= COALESCE_IDLE
             && !has_newline
         {
@@ -82,6 +89,8 @@ impl History {
             inverses,
             selection_before,
             selection_after,
+            encoding_before,
+            encoding_after,
             kind,
             last_edit_at: now,
             // A newline ends the current typing run; other edits stand alone.
@@ -118,10 +127,6 @@ impl History {
         self.seal();
         self.saved_id = self.done.last().map(|t| t.id);
         self.saved_unreachable = false;
-    }
-
-    pub(crate) fn mark_unsaved(&mut self) {
-        self.saved_unreachable = true;
     }
 
     pub(crate) fn is_dirty(&self) -> bool {

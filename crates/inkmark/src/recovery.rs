@@ -14,6 +14,10 @@ use inkmark_buffer::file::{self, LineEnding, MAX_FILE_BYTES};
 
 /// How long after the last edit to write a swap copy.
 pub(crate) const RECOVERY_DEBOUNCE: Duration = Duration::from_secs(3);
+/// Maximum interval between dirtying a buffer and writing a swap copy during continuous typing.
+pub(crate) const RECOVERY_MAX_INTERVAL: Duration = Duration::from_secs(30);
+/// Retry interval after a failed swap write.
+pub(crate) const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 const HEADER_V1: &[u8] = b"inkmark-recovery-1\n";
 const PATH_PREFIX: &[u8] = b"path ";
@@ -32,6 +36,12 @@ pub(crate) struct SwapEntry {
     pub(crate) swap_path: PathBuf,
     pub(crate) target: SwapTarget,
     pub(crate) body: Vec<u8>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScanResult {
+    pub(crate) entries: Vec<SwapEntry>,
+    pub(crate) corrupt: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +79,26 @@ pub(crate) fn write_file_swap(
     write_swap_atomic(dir, &target, |out| {
         write_header(out, path_bytes)?;
         file::encode(doc.rope(), doc.encoding(), out)
+    })?;
+    Ok(Some(target))
+}
+
+/// Writes an atomic swap copy for a path-backed document using pre-encoded `body` bytes.
+/// Returns `Ok(None)` without writing if `body` exceeds `MAX_FILE_BYTES`.
+pub(crate) fn write_file_swap_bytes(
+    dir: &Path,
+    path: &Path,
+    body: &[u8],
+) -> io::Result<Option<PathBuf>> {
+    if body.len() as u64 > MAX_FILE_BYTES {
+        return Ok(None);
+    }
+    let canon = crate::normalized_path(path);
+    let target = file_swap_path(dir, &canon);
+    let path_bytes = canon.as_os_str().as_bytes();
+    write_swap_atomic(dir, &target, |out| {
+        write_header(out, path_bytes)?;
+        out.write_all(body)
     })?;
     Ok(Some(target))
 }
@@ -127,11 +157,12 @@ pub(crate) fn find_file_swap(dir: &Path, path: &Path) -> Option<SwapEntry> {
     }
 }
 
-/// Scans `dir` for valid `.swp` files, ignoring hidden temp files (`.` prefix)
-/// and malformed entries. Returns entries sorted by filename for determinism.
-pub(crate) fn scan_recovery_dir(dir: &Path) -> Vec<SwapEntry> {
+/// Scans `dir` for `.swp` files, ignoring hidden temp files (`.` prefix) and
+/// non-regular entries such as symlinks. Valid entries are returned in `entries`
+/// and malformed regular `.swp` files in `corrupt`, both sorted by filename.
+pub(crate) fn scan_recovery_dir(dir: &Path) -> ScanResult {
     let Ok(read_dir) = fs::read_dir(dir) else {
-        return Vec::new();
+        return ScanResult::default();
     };
     let mut paths = Vec::new();
     for entry in read_dir.flatten() {
@@ -140,10 +171,21 @@ pub(crate) fn scan_recovery_dir(dir: &Path) -> Vec<SwapEntry> {
         if raw.starts_with(b".") || !raw.ends_with(b".swp") {
             continue;
         }
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
         paths.push(entry.path());
     }
     paths.sort();
-    paths.into_iter().filter_map(|p| read_swap(&p)).collect()
+    let mut result = ScanResult::default();
+    for path in paths {
+        if let Some(entry) = read_swap(&path) {
+            result.entries.push(entry);
+        } else {
+            result.corrupt.push(path);
+        }
+    }
+    result
 }
 
 /// Compares `swap_body` byte-for-byte against the file at `path`.
@@ -240,8 +282,7 @@ fn parse_swap(swap_path: PathBuf, bytes: &[u8]) -> Option<SwapEntry> {
             .and_then(|n| n.strip_prefix("untitled-"))
             .and_then(|n| n.strip_suffix(".swp"))
             .filter(|id| !id.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(random_hex_128);
+            .map(ToOwned::to_owned)?;
         SwapTarget::Untitled { id }
     } else {
         SwapTarget::File(PathBuf::from(OsString::from_vec(raw_path.to_vec())))
@@ -254,7 +295,20 @@ fn parse_swap(swap_path: PathBuf, bytes: &[u8]) -> Option<SwapEntry> {
 }
 
 fn ensure_recovery_dir(dir: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "recovery directory is not a regular directory",
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
@@ -427,40 +481,100 @@ mod tests {
             b"inkmark-recovery-1\npath 0\n\nhi",
         )
         .unwrap();
-        let entries = scan_recovery_dir(&rec);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].swap_path, swap);
+        let scan = scan_recovery_dir(&rec);
+        assert!(scan.corrupt.is_empty());
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].swap_path, swap);
     }
 
     #[test]
-    fn corrupt_and_garbage_swaps_are_ignored() {
+    fn preexisting_0755_recovery_dir_is_tightened_to_0700() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = dir.path().join("recovery");
+        fs::create_dir(&rec).unwrap();
+        fs::set_permissions(&rec, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            fs::metadata(&rec).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let doc = Document::from_text("private\n");
+        let id = random_hex_128();
+        let _swap = write_untitled_swap(&rec, &id, &doc).unwrap().unwrap();
+        assert_eq!(
+            fs::metadata(&rec).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn symlink_recovery_dir_is_rejected_and_symlink_swp_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_target = dir.path().join("real_target");
+        fs::create_dir(&real_target).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rec_link = dir.path().join("recovery_link");
+        std::os::unix::fs::symlink(&real_target, &rec_link).unwrap();
+
+        let doc = Document::from_text("hello\n");
+        let err = write_untitled_swap(&rec_link, "abc", &doc).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Symlink target was not modified or populated.
+        assert_eq!(
+            fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read_dir(&real_target).unwrap().count(), 0);
+
+        // Symlink .swp inside a real recovery dir is ignored by read_swap and scan_recovery_dir.
+        let rec = dir.path().join("recovery");
+        ensure_recovery_dir(&rec).unwrap();
+        let external_file = dir.path().join("external.txt");
+        fs::write(&external_file, b"inkmark-recovery-1\npath 0\n\nsecret").unwrap();
+        let swp_link = rec.join("untitled-link.swp");
+        std::os::unix::fs::symlink(&external_file, &swp_link).unwrap();
+
+        assert!(read_swap(&swp_link).is_none());
+        let scan = scan_recovery_dir(&rec);
+        assert!(scan.entries.is_empty());
+        assert!(scan.corrupt.is_empty());
+    }
+
+    #[test]
+    fn corrupt_and_garbage_swaps_are_reported() {
         let dir = tempfile::tempdir().unwrap();
         let rec = dir.path().join("recovery");
         ensure_recovery_dir(&rec).unwrap();
 
-        fs::write(rec.join("bad-header.swp"), b"not-a-swap\n").unwrap();
-        fs::write(
-            rec.join("bad-len.swp"),
-            b"inkmark-recovery-1\npath nope\n\nbody",
-        )
-        .unwrap();
-        fs::write(
-            rec.join("truncated-path.swp"),
-            b"inkmark-recovery-1\npath 50\nshort",
-        )
-        .unwrap();
-        fs::write(
-            rec.join("missing-nl.swp"),
-            b"inkmark-recovery-1\npath 3\nabcXbody",
-        )
-        .unwrap();
+        let bad_header = rec.join("bad-header.swp");
+        let bad_len = rec.join("bad-len.swp");
+        let truncated = rec.join("truncated-path.swp");
+        let missing_nl = rec.join("missing-nl.swp");
+        let bad_untitled_name = rec.join("stray.swp");
+        fs::write(&bad_header, b"not-a-swap\n").unwrap();
+        fs::write(&bad_len, b"inkmark-recovery-1\npath nope\n\nbody").unwrap();
+        fs::write(&truncated, b"inkmark-recovery-1\npath 50\nshort").unwrap();
+        fs::write(&missing_nl, b"inkmark-recovery-1\npath 3\nabcXbody").unwrap();
+        fs::write(&bad_untitled_name, b"inkmark-recovery-1\npath 0\n\nbody").unwrap();
         fs::write(
             rec.join("not-a-swp.txt"),
             b"inkmark-recovery-1\npath 0\n\nhi",
         )
         .unwrap();
 
-        assert!(scan_recovery_dir(&rec).is_empty());
+        let scan = scan_recovery_dir(&rec);
+        assert!(scan.entries.is_empty());
+        assert_eq!(
+            scan.corrupt,
+            vec![
+                bad_header,
+                bad_len,
+                missing_nl,
+                bad_untitled_name,
+                truncated
+            ]
+        );
     }
 
     #[test]
