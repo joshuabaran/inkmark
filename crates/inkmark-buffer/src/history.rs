@@ -120,6 +120,10 @@ impl History {
         self.saved_unreachable = false;
     }
 
+    pub(crate) fn mark_unsaved(&mut self) {
+        self.saved_unreachable = true;
+    }
+
     pub(crate) fn is_dirty(&self) -> bool {
         self.saved_unreachable || self.done.last().map(|t| t.id) != self.saved_id
     }

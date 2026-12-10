@@ -326,7 +326,11 @@ Closing the window with several unsaved tabs asks once, names each file,
 and offers Save all, Discard all, or Cancel. Closing the last tab leaves
 the window open, with recent files in the empty pane. Starting with no
 file reopens those tabs, which one was active, and each caret and scroll
-position. Text that was not saved is not restored. A file named on the
+position. Unsaved edits are copied to `$XDG_STATE_HOME/inkmark/recovery/`
+a few seconds after the last edit without touching your file; on restart,
+if a swap differs from disk, a banner offers to restore it or keep the
+file on disk (untitled drafts offer **Keep** or **Discard**), and saving
+or discarding deletes the swap. A file named on the
 command line opens beside them. Ctrl+Shift+T reopens the tab closed most
 recently. An open read-only tab also reloads silently on external changes
 up to 4 MiB (including after the file is deleted and recreated) and keeps
