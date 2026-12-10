@@ -514,6 +514,11 @@ impl LiveView {
         self.clear_table_caches();
     }
 
+    /// Whether an IME composition (preedit) is currently active in this view.
+    pub fn is_composing(&self) -> bool {
+        !self.preedit.is_empty()
+    }
+
     /// Gives up keyboard focus (e.g. while a dialog is open).
     pub fn release_focus(&self, ctx: &egui::Context) {
         ctx.memory_mut(|m| m.surrender_focus(self.id));

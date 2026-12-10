@@ -312,14 +312,14 @@ Anything else (scripts, `.desktop` files, or any file marked executable)
 isn't opened, and the status bar says why.
 
 inkmark keeps your line endings (LF/CRLF) and byte-order mark, saves
-atomically, and never overwrites changes made by other programs without
-asking: clean open Markdown tabs (active or background) reload silently
-when another program changes the file on disk (up to 4 MiB), keeping
-their caret and scroll line; larger files prompt to reload. If a tab has
-unsaved edits, or `[editor] reload = "ask"` is set, a banner offers
-**Reload** or **Keep mine** (background tabs are marked ↻ and show the
-banner when selected). If an open file is deleted, your text stays and
-saving recreates it.
+atomically, and never overwrites changes made by other programs on save
+without asking. When another program edits an existing file on disk, a
+clean open Markdown tab reloads silently (up to 4 MiB), keeping its
+caret and scroll line; larger changes, unsaved edits, a previously
+deleted file, or `[editor] reload = "ask"` show a **Reload** / **Keep
+mine** banner instead (background tabs are marked ↻ and show the banner
+when selected). If an open file is deleted, your text stays and saving
+recreates it.
 Opening another file keeps the unsaved tab and shows the new file beside
 it. Closing one dirty tab asks Save, Discard, or Cancel for that tab.
 Closing the window with several unsaved tabs asks once, names each file,
