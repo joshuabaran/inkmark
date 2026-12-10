@@ -923,6 +923,7 @@ fn shift_on_insert_column_selects_a_word_instead() {
 #[test]
 fn leaving_an_edited_table_re_pads_it_as_its_own_undo_step() {
     let mut s = Split::new(TABLE);
+    s.live.format_tables_on_leave = true;
     let c = TABLE.find('c').unwrap();
     s.caret(c + 1);
     s.type_text("ell");
@@ -951,10 +952,38 @@ fn leaving_an_edited_table_re_pads_it_as_its_own_undo_step() {
 
     // Only passing through a table doesn't touch it.
     let mut s = Split::new(TABLE);
+    s.live.format_tables_on_leave = true;
     s.caret(TABLE.find('c').unwrap());
     s.press(Key::ArrowRight);
     s.key(Key::End, Modifiers::COMMAND);
     assert_eq!(s.text(), TABLE);
+}
+
+#[test]
+fn leaving_an_edited_table_does_not_re_pad_by_default_but_format_table_still_works() {
+    let src = "Intro.\n\n| a |   b   |\n|---|-------|\n| c |  d |\n\nAfter.\n";
+    let mut s = Split::new(src);
+    assert!(
+        !s.live.format_tables_on_leave,
+        "format_tables_on_leave should be off by default"
+    );
+    let c = src.find('c').unwrap();
+    s.caret(c + 1);
+    s.type_text("ell");
+    let edited = src.replace("| c |", "| cell |");
+    assert_eq!(s.text(), edited);
+
+    // Leaving the table must not re-pad the other lines.
+    s.key(Key::End, Modifiers::COMMAND);
+    assert_eq!(s.text(), edited);
+
+    // Explicit FormatTable (Ctrl+Alt+F) still formats the table on demand.
+    s.caret(edited.find("cell").unwrap());
+    s.key(Key::F, Modifiers::COMMAND.plus(Modifiers::ALT));
+    assert_eq!(
+        s.text(),
+        "Intro.\n\n| a    | b   |\n| ---- | --- |\n| cell | d   |\n\nAfter.\n"
+    );
 }
 
 #[test]
@@ -1035,6 +1064,7 @@ fn a_quoted_table_is_re_padded_on_leaving() {
     // Review of #32: the visit was keyed by an offset before the block.
     let src = "> | a | b |\n> |---|---|\n> | c | d |\n\nAfter.\n";
     let mut s = Split::new(src);
+    s.live.format_tables_on_leave = true;
     s.caret(src.find('c').unwrap() + 1);
     s.type_text("ell");
     s.key(Key::End, Modifiers::COMMAND);
@@ -1048,6 +1078,7 @@ fn a_quoted_table_is_re_padded_on_leaving() {
 fn editing_a_table_in_the_code_pane_doesnt_re_pad_it() {
     // Review of #32: the live pane re-pads only what it edited itself.
     let mut s = Split::new(TABLE);
+    s.live.format_tables_on_leave = true;
     s.code.request_focus(&s.ctx);
     // As the app does in split mode: the live pane mirrors the code caret.
     let frame = |s: &mut Split, events: Vec<Event>| {

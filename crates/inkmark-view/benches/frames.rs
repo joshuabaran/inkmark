@@ -462,6 +462,7 @@ fn tables(r: &Reporter) {
     let cell = row_start + row.find("| ").unwrap() + 2;
     if r.wants("live/table_typing_500x8") {
         let mut p = Panes::new(&text, Mode::Split);
+        p.live.format_tables_on_leave = true;
         p.caret(cell);
         let mut run = Run::default();
         for _ in 0..iterations(60, 15) {

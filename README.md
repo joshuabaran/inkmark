@@ -223,8 +223,9 @@ An empty, zero, or non-numeric entry stays put, and a line past the end
 lands on the last line.
 
 In the live pane, click a task's checkbox to tick it. Right-click a table cell for the
-row, column and alignment commands. When you leave a table you edited,
-its columns are padded so the pipes line up again (one undo step).
+row, column and alignment commands. Leaving an edited table keeps its spacing
+as written unless `format_tables_on_leave = true` is set under `[editor]`;
+**Format table** (`Ctrl+Alt+F` or the right-click menu) always pads the table on demand.
 `$...$` and `$$...$$` are drawn as formulas there. The source stays as
 written, and a caret in the formula shows those bytes.
 
@@ -277,6 +278,9 @@ text = "Inter"            # live pane; default: the system sans-serif font
                           # neither changes the sidebar or the other chrome
 code_size = 14            # points
 text_size = 16
+
+[editor]
+format_tables_on_leave = false # re-pad an edited table in the live pane when the caret leaves it
 
 [keys]
 bold = "Ctrl+Shift+L"     # one chord, or a list of them

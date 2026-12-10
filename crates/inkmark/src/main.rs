@@ -1435,6 +1435,7 @@ impl App {
         live.font_size = text_size;
         live.line_height = text_height;
         live.show_minimap = live_minimap;
+        live.format_tables_on_leave = self.settings.format_tables_on_leave;
         live.set_keys(self.keys.clone());
         let ctx = self.ctx.clone();
         let parse = ParseState::new(Arc::new(GfmParser), doc, move || ctx.request_repaint());
@@ -1851,6 +1852,7 @@ impl App {
             if let Some(live) = tab.live_mut() {
                 live.font_size = text_size;
                 live.line_height = text_height;
+                live.format_tables_on_leave = settings.format_tables_on_leave;
             }
         }
         // Show what's wrong; once nothing is, take down only our own banner.
@@ -8476,6 +8478,83 @@ mod tests {
         app.apply_settings_from(Some(&config), system);
         assert_eq!(app.tab().live().unwrap().font_size, TEXT_SIZE);
         assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn editor_format_tables_on_leave_propagates_and_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second.md");
+        fs::write(&first, "| a | b |\n|---|---|\n| 1 | 2 |\n").unwrap();
+        fs::write(&second, "| c | d |\n|---|---|\n| 3 | 4 |\n").unwrap();
+
+        let mut app = app(dir.path(), Some(first));
+        assert!(!app.tab().live().unwrap().format_tables_on_leave);
+
+        let config = dir.path().join("config.toml");
+        fs::write(&config, "[editor]\nformat_tables_on_leave = true\n").unwrap();
+        app.apply_settings_from(Some(&config), |_| None);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.tab().live().unwrap().format_tables_on_leave);
+
+        // Newly opened Markdown tabs inherit the active setting.
+        app.push_tab(Document::open(&second).unwrap());
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.tabs[0].live().unwrap().format_tables_on_leave);
+        assert!(app.tabs[1].live().unwrap().format_tables_on_leave);
+
+        // A bad [editor] value reports an error and keeps the previous settings.
+        fs::write(
+            &config,
+            "[font]\ncode_size = 18\n\n[editor]\nformat_tables_on_leave = \"yes\"\n\n[keys]\nbold = \"Ctrl+Shift+L\"\n",
+        )
+        .unwrap();
+        app.apply_settings_from(Some(&config), |_| None);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("editor.format_tables_on_leave")),
+            "{:?}",
+            app.error
+        );
+        assert!(app.tabs[0].live().unwrap().format_tables_on_leave);
+        assert!(app.tabs[1].live().unwrap().format_tables_on_leave);
+
+        // Live reload back to false updates every open Markdown tab and clears the error.
+        fs::write(&config, "[editor]\nformat_tables_on_leave = false\n").unwrap();
+        app.apply_settings_from(Some(&config), |_| None);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(!app.tabs[0].live().unwrap().format_tables_on_leave);
+        assert!(!app.tabs[1].live().unwrap().format_tables_on_leave);
+    }
+
+    #[test]
+    fn app_open_and_save_without_edits_is_byte_identical() {
+        let cases: &[(&str, &[u8])] = &[
+            ("lf.md", b"# Title\n\nParagraph.\n"),
+            ("crlf.md", b"# Title\r\n\r\nParagraph.\r\n"),
+            ("bom_lf.md", b"\xEF\xBB\xBF# Title\n\nBody\n"),
+            ("bom_crlf.md", b"\xEF\xBB\xBF# Title\r\n\r\nBody\r\n"),
+            ("no_trailing_nl.md", b"# Title\n\nNo newline at EOF"),
+            (
+                "irregular_table.md",
+                b"Intro.\n\n| a |   b   |\n|---|-------|\n| c |  d |\n\nAfter.\n",
+            ),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, raw) in cases {
+            let path = dir.path().join(name);
+            fs::write(&path, raw).unwrap();
+            let mut r = Run::new(dir.path(), Some(path.clone()));
+            r.app.save();
+            assert!(r.app.error.is_none(), "{name}: {:?}", r.app.error);
+            assert_eq!(
+                fs::read(&path).unwrap().as_slice(),
+                *raw,
+                "{name}: App open + save without edits must be byte-identical"
+            );
+        }
     }
 
     #[test]
