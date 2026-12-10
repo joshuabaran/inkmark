@@ -115,6 +115,33 @@ impl Document {
         self.disk_stamp = None;
     }
 
+    /// Replaces the document text and encoding with recovered swap bytes,
+    /// keeping `path` and `disk_stamp`. Records a single undoable edit step
+    /// that restores both text and encoding on undo.
+    pub fn restore_recovered(&mut self, bytes: Vec<u8>) -> Result<(), OpenError> {
+        let (text, encoding) = file::decode(bytes)?;
+        let encoding_before = self.encoding;
+        let edits = vec![Edit {
+            range: 0..self.len(),
+            insert: text,
+        }];
+        let inverses = self
+            .apply_all(&edits)
+            .expect("full-document replacement is always valid");
+        self.history.record(
+            edits,
+            inverses,
+            Selection::caret(0),
+            Selection::caret(0),
+            encoding_before,
+            encoding,
+            EditKind::Other,
+            Instant::now(),
+        );
+        self.encoding = encoding;
+        Ok(())
+    }
+
     /// The file was renamed or moved (by us): save to `path` from now on.
     /// `was_unchanged` is whether it matched our last load or save just
     /// before the move. If so, the moved file is taken as seen (a rename
@@ -290,6 +317,8 @@ impl Document {
                 inverses,
                 selection_before,
                 selection_after,
+                self.encoding,
+                self.encoding,
                 kind,
                 now,
             );
@@ -308,6 +337,7 @@ impl Document {
         let inverses: Vec<Edit> = t.inverses.iter().rev().cloned().collect();
         self.apply_all(&inverses)
             .expect("inverse edits are valid by construction");
+        self.encoding = t.encoding_before;
         let selection = t.selection_before;
         self.history.push_undone(t);
         Some(selection)
@@ -318,6 +348,7 @@ impl Document {
         let t: Transaction = self.history.pop_redo()?;
         self.apply_all(&t.edits)
             .expect("redo edits are valid by construction");
+        self.encoding = t.encoding_after;
         let selection = t.selection_after;
         self.history.push_done(t);
         Some(selection)
@@ -820,5 +851,50 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         opened.acknowledge_disk_state().unwrap();
         assert!(!opened.has_disk_stamp());
+    }
+
+    #[test]
+    fn restore_recovered_preserves_path_and_stamp_updates_encoding_and_is_undoable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "disk line\n").unwrap();
+
+        let mut doc = Document::open(&path).unwrap();
+        assert!(!doc.is_dirty());
+        assert!(doc.has_disk_stamp());
+        assert_eq!(doc.encoding().line_ending, crate::file::LineEnding::Lf);
+        assert!(!doc.encoding().bom);
+
+        doc.restore_recovered(b"\xEF\xBB\xBFrecovered\r\ntext\r\n".to_vec())
+            .unwrap();
+        assert_eq!(doc.path(), Some(path.as_path()));
+        assert!(doc.has_disk_stamp());
+        assert_eq!(doc.disk_status().unwrap(), DiskStatus::Unchanged);
+        assert_eq!(doc.slice(0..doc.len()), "recovered\ntext\n");
+        assert_eq!(doc.encoding().line_ending, crate::file::LineEnding::CrLf);
+        assert!(doc.encoding().bom);
+        assert!(doc.is_dirty());
+
+        // Undo reverts both text and encoding back to disk state and returns to clean.
+        assert!(doc.undo().is_some());
+        assert_eq!(doc.slice(0..doc.len()), "disk line\n");
+        assert_eq!(doc.encoding().line_ending, crate::file::LineEnding::Lf);
+        assert!(!doc.encoding().bom);
+        assert!(!doc.is_dirty());
+
+        // Redo restores the recovered text, encoding, and dirty state.
+        assert!(doc.redo().is_some());
+        assert_eq!(doc.slice(0..doc.len()), "recovered\ntext\n");
+        assert_eq!(doc.encoding().line_ending, crate::file::LineEnding::CrLf);
+        assert!(doc.encoding().bom);
+        assert!(doc.is_dirty());
+
+        // Saving writes with the recovered encoding and clears dirty.
+        doc.save().unwrap();
+        assert!(!doc.is_dirty());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"\xEF\xBB\xBFrecovered\r\ntext\r\n"
+        );
     }
 }

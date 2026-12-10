@@ -50,6 +50,7 @@ mod measure;
 mod os_theme;
 mod outline;
 mod recent;
+mod recovery;
 mod session;
 mod session_tabs;
 mod tabs;
@@ -193,6 +194,28 @@ enum Banner {
     /// Another program changed the file since we loaded or saved it.
     DiskChanged,
     DiskMissing,
+    /// Unsaved edits from a previous session are waiting on a decision.
+    Recovery,
+}
+
+/// An unresolved crash-recovery swap attached to a tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingRecovery {
+    File {
+        swap_path: PathBuf,
+        missing_on_disk: bool,
+    },
+    Untitled {
+        swap_path: PathBuf,
+    },
+}
+
+impl PendingRecovery {
+    fn swap_path(&self) -> &Path {
+        match self {
+            Self::File { swap_path, .. } | Self::Untitled { swap_path } => swap_path,
+        }
+    }
 }
 
 /// A save or discard the user has not answered yet.
@@ -353,6 +376,20 @@ struct Tab {
     /// Replaced by the next preview open. A double click or an edit clears
     /// it. The strip draws the title in italic while it is set.
     preview: bool,
+    /// Unresolved crash-recovery swap from a previous session.
+    recovery: Option<PendingRecovery>,
+    /// Document epoch last flushed to the swap file (or last seen clean).
+    recovery_epoch: u64,
+    /// Document epoch when the recovery debounce timer was last armed.
+    recovery_seen_epoch: u64,
+    /// When the next debounced swap write is due.
+    recovery_due: Option<Instant>,
+    /// When the buffer first became dirty since the last swap write (for max checkpoint interval).
+    recovery_first_dirty: Option<Instant>,
+    /// Stable random identifier for an untitled tab's swap file.
+    recovery_id: Option<String>,
+    /// Exact swap file currently on disk for this tab.
+    recovery_path: Option<PathBuf>,
 }
 
 impl Tab {
@@ -409,6 +446,24 @@ impl Tab {
 
     fn is_composing(&self) -> bool {
         self.code.is_composing() || self.live().is_some_and(LiveView::is_composing)
+    }
+
+    fn clear_recovery(&mut self, delete_swap: bool) {
+        if delete_swap {
+            if let Some(path) = self.recovery_path.take() {
+                recovery::remove_swap(&path);
+            }
+            if let Some(pending) = &self.recovery {
+                recovery::remove_swap(pending.swap_path());
+            }
+        }
+        self.recovery = None;
+        self.recovery_id = None;
+        self.recovery_due = None;
+        self.recovery_first_dirty = None;
+        let epoch = self.doc.epoch();
+        self.recovery_epoch = epoch;
+        self.recovery_seen_epoch = epoch;
     }
 }
 
@@ -487,6 +542,7 @@ struct App {
     title: String,
     measure: Option<measure::Measure>,
     recent: recent::Recent,
+    recovery_dir: Option<PathBuf>,
     /// The recent-files dialog is open, with this entry selected. The empty
     /// window draws its list in the pane and leaves this `None`.
     recent_list: Option<usize>,
@@ -567,6 +623,8 @@ struct App {
     outline: outline::Outline,
     /// The error banner text the settings put up, to take down once fixed.
     settings_error: Option<String>,
+    /// The error banner text crash recovery put up, to take down once a write succeeds.
+    recovery_error: Option<String>,
     /// A dialog took keyboard focus from the panes last frame.
     modal_was_open: bool,
     /// Tests receive the dialog kind instead of opening a portal window.
@@ -650,6 +708,7 @@ impl App {
         let sidebar_store = state_dir.as_ref().map(|dir| dir.join("sidebar"));
         let layout_store = state_dir.as_ref().map(|dir| dir.join("layout"));
         let session_store = state_dir.as_ref().map(|dir| dir.join("tabs"));
+        let recovery_dir = state_dir.as_ref().map(|dir| dir.join("recovery"));
         let session_saved = session_store
             .as_deref()
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -690,6 +749,13 @@ impl App {
                 failed_reload_stamp: None,
                 find: FindState::default(),
                 preview: false,
+                recovery: None,
+                recovery_epoch: 0,
+                recovery_seen_epoch: 0,
+                recovery_due: None,
+                recovery_first_dirty: None,
+                recovery_id: None,
+                recovery_path: None,
             }],
             active: 0,
             mru: vec![0],
@@ -722,6 +788,7 @@ impl App {
             title: String::new(),
             measure: None,
             recent,
+            recovery_dir,
             recent_list: None,
             empty_recent: 0,
             browser: FileBrowser::new(root.clone()),
@@ -758,6 +825,7 @@ impl App {
             search: FolderSearch::new(root, move || search_ctx.request_repaint()),
             outline: outline::Outline::default(),
             settings_error: None,
+            recovery_error: None,
             modal_was_open: false,
             #[cfg(test)]
             dialog_hook: None,
@@ -777,13 +845,18 @@ impl App {
         // banner. A session file that could not be read still needs to be
         // reported, or the launch looks like it succeeded.
         let session_error = app.error.clone();
-        match launch {
-            Launch::File { file, .. } => app.open(file),
-            Launch::Folder { .. } => {
-                if path.is_none() && app.sole_blank_tab() && !app.recent.entries().is_empty() {
-                    app.recent_list = Some(0);
-                }
-            }
+        if let Launch::File { file, .. } = &launch {
+            app.open(file.clone());
+        }
+        if restore {
+            app.restore_recovery();
+        }
+        if matches!(launch, Launch::Folder { .. })
+            && path.is_none()
+            && app.sole_blank_tab()
+            && !app.recent.entries().is_empty()
+        {
+            app.recent_list = Some(0);
         }
         if let Some(earlier) = session_error {
             app.error = Some(match app.error.as_deref() {
@@ -885,14 +958,18 @@ impl App {
         // Only files that opened (or are deliberately new) are remembered.
         self.recent.add(path);
         if !pin && let Some(index) = self.tabs.iter().position(|tab| tab.preview) {
-            // An edit pins a preview, and so does an unanswered disk alert.
+            // An edit pins a preview, and so does an unanswered disk or recovery alert.
             // Replacing the slot would drop the only buffer of a missing file.
-            if self.tabs[index].doc.is_dirty() || self.tabs[index].disk.is_some() {
+            if self.tabs[index].doc.is_dirty()
+                || self.tabs[index].disk.is_some()
+                || self.tabs[index].recovery.is_some()
+            {
                 self.tabs[index].preview = false;
             } else {
                 self.activate(index);
                 self.replace_document(doc);
                 self.tabs[self.active].preview = true;
+                self.check_recovery_for_tab(self.active);
                 self.focus_active();
                 return Ok(true);
             }
@@ -901,12 +978,14 @@ impl App {
             self.replace_document(doc);
             self.tabs[self.active].preview = !pin;
             self.note_mru(self.active);
+            self.check_recovery_for_tab(self.active);
             self.focus_active();
         } else {
             self.push_tab(doc);
             if !pin {
                 self.tabs[self.active].preview = true;
             }
+            self.check_recovery_for_tab(self.active);
         }
         Ok(true)
     }
@@ -973,12 +1052,14 @@ impl App {
         }
     }
 
-    /// The on-screen tab shows a disk banner it picked up in the background.
+    /// The on-screen tab shows a recovery or disk banner it picked up in the background.
     fn reveal_disk(&mut self) {
         if self.tabs.is_empty() {
             return;
         }
-        if let Some(mark) = self.tab().disk {
+        if self.tab().recovery.is_some() {
+            self.tab_mut().banner = Some(Banner::Recovery);
+        } else if let Some(mark) = self.tab().disk {
             self.tab_mut().banner = Some(mark);
         }
     }
@@ -1202,9 +1283,11 @@ impl App {
             self.replace_document(doc);
             self.tabs[self.active].preview = false;
             self.note_mru(self.active);
+            self.check_recovery_for_tab(self.active);
             self.focus_active();
         } else {
             self.push_tab(doc);
+            self.check_recovery_for_tab(self.active);
         }
         ExistingOpen::Opened
     }
@@ -1489,6 +1572,7 @@ impl App {
             };
             (kind, focus)
         };
+        let epoch = doc.epoch();
         self.tabs.push(Tab {
             id,
             doc,
@@ -1500,6 +1584,13 @@ impl App {
             failed_reload_stamp: None,
             find: FindState::default(),
             preview: false,
+            recovery: None,
+            recovery_epoch: epoch,
+            recovery_seen_epoch: epoch,
+            recovery_due: None,
+            recovery_first_dirty: None,
+            recovery_id: None,
+            recovery_path: None,
         });
         self.active = self.tabs.len() - 1;
         self.note_mru(self.active);
@@ -1558,6 +1649,7 @@ impl App {
         tab.disk = None;
         tab.failed_reload_stamp = None;
         tab.find.reset_matches();
+        tab.clear_recovery(true);
         self.error = None;
         self.remember_epoch();
     }
@@ -1662,6 +1754,7 @@ impl App {
         if !self.tabs.is_empty() {
             self.tab_mut().banner = None;
             self.tab_mut().disk = None;
+            self.tab_mut().clear_recovery(true);
         }
         self.error = None;
         self.touch_session();
@@ -1892,7 +1985,7 @@ impl App {
 
     fn can_reload_silently(&self, index: usize) -> bool {
         let tab = &self.tabs[index];
-        if tab.doc.is_dirty() || tab.is_composing() {
+        if tab.doc.is_dirty() || tab.is_composing() || tab.recovery.is_some() {
             return false;
         }
         let read_only = tab.is_read_only();
@@ -1930,14 +2023,14 @@ impl App {
                 }
                 Ok(DiskStatus::Modified) => {
                     self.tabs[index].disk = Some(Banner::DiskChanged);
-                    if index == active {
+                    if index == active && self.tabs[index].recovery.is_none() {
                         self.tabs[index].banner = Some(Banner::DiskChanged);
                     }
                 }
                 Ok(DiskStatus::Missing) => {
                     self.tabs[index].disk = Some(Banner::DiskMissing);
                     self.tabs[index].failed_reload_stamp = None;
-                    if index == active {
+                    if index == active && self.tabs[index].recovery.is_none() {
                         self.tabs[index].banner = Some(Banner::DiskMissing);
                     }
                 }
@@ -1991,6 +2084,7 @@ impl App {
                 tab.disk = None;
                 tab.failed_reload_stamp = None;
                 tab.find.reset_matches();
+                tab.clear_recovery(true);
                 let lines = tab.doc.line_count();
                 // mirror, not set_selection: set_selection scrolls to the caret
                 // and would throw away the line the view was on.
@@ -2026,6 +2120,369 @@ impl App {
                 }
             }
         }
+    }
+
+    fn set_recovery_error(&mut self, message: String) {
+        self.error = Some(message.clone());
+        self.recovery_error = Some(message);
+    }
+
+    fn clear_recovery_error(&mut self) {
+        if self.error.is_some() && self.error == self.recovery_error {
+            self.error = None;
+        }
+        self.recovery_error = None;
+    }
+
+    fn sync_recovery(&mut self, ctx: &egui::Context) {
+        self.sync_recovery_at(ctx, Instant::now());
+    }
+
+    fn sync_recovery_at(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(dir) = self.recovery_dir.clone() else {
+            return;
+        };
+        let mut earliest_due: Option<Instant> = None;
+        let mut last_error: Option<String> = None;
+        let mut any_succeeded = false;
+        for tab in &mut self.tabs {
+            if tab.is_read_only() {
+                continue;
+            }
+            if tab.recovery.is_some() {
+                if tab.doc.epoch() != tab.recovery_seen_epoch {
+                    // User edited the buffer while the Recovery banner was up:
+                    // drop the stale banner so Restore cannot overwrite their
+                    // edits, keeping the old swap on disk until debounce writes
+                    // the new buffer.
+                    tab.recovery = None;
+                    if matches!(tab.banner, Some(Banner::Recovery)) {
+                        tab.banner = tab.disk;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            if !tab.doc.is_dirty() {
+                if let Some(path) = tab.recovery_path.take() {
+                    recovery::remove_swap(&path);
+                }
+                tab.recovery_id = None;
+                tab.recovery_due = None;
+                tab.recovery_first_dirty = None;
+                let epoch = tab.doc.epoch();
+                tab.recovery_epoch = epoch;
+                tab.recovery_seen_epoch = epoch;
+                continue;
+            }
+            let epoch = tab.doc.epoch();
+            if epoch != tab.recovery_seen_epoch {
+                tab.recovery_seen_epoch = epoch;
+                let first_dirty = *tab.recovery_first_dirty.get_or_insert(now);
+                tab.recovery_due = Some(
+                    (now + recovery::RECOVERY_DEBOUNCE)
+                        .min(first_dirty + recovery::RECOVERY_MAX_INTERVAL),
+                );
+            }
+            if let Some(due) = tab.recovery_due {
+                if now >= due {
+                    let written = if let Some(doc_path) = tab.doc.path() {
+                        recovery::write_file_swap(&dir, doc_path, &tab.doc)
+                    } else {
+                        let id = tab
+                            .recovery_id
+                            .get_or_insert_with(recovery::random_hex_128)
+                            .clone();
+                        recovery::write_untitled_swap(&dir, &id, &tab.doc)
+                    };
+                    match written {
+                        Ok(Some(swap_path)) => {
+                            if let Some(old) = &tab.recovery_path
+                                && old != &swap_path
+                            {
+                                recovery::remove_swap(old);
+                            }
+                            tab.recovery_path = Some(swap_path);
+                            tab.recovery_epoch = epoch;
+                            tab.recovery_due = None;
+                            tab.recovery_first_dirty = None;
+                            any_succeeded = true;
+                        }
+                        Ok(None) => {
+                            tab.recovery_due = None;
+                            tab.recovery_first_dirty = None;
+                            last_error = Some(format!(
+                                "Crash recovery skipped for {}: file exceeds 64 MiB",
+                                tab.title()
+                            ));
+                        }
+                        Err(e) => {
+                            let retry = now + recovery::RECOVERY_RETRY_INTERVAL;
+                            tab.recovery_due = Some(retry);
+                            earliest_due = Some(match earliest_due {
+                                Some(prev) => prev.min(retry),
+                                None => retry,
+                            });
+                            last_error = Some(format!(
+                                "Couldn't save recovery copy for {}: {e}",
+                                tab.title()
+                            ));
+                        }
+                    }
+                } else {
+                    earliest_due = Some(match earliest_due {
+                        Some(prev) => prev.min(due),
+                        None => due,
+                    });
+                }
+            }
+        }
+        if let Some(err) = last_error {
+            self.set_recovery_error(err);
+        } else if any_succeeded {
+            self.clear_recovery_error();
+        }
+        if let Some(due) = earliest_due {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
+        }
+    }
+
+    #[cfg(test)]
+    fn flush_recovery_now(&mut self) {
+        let now = Instant::now();
+        for tab in &mut self.tabs {
+            if !tab.is_read_only()
+                && tab.recovery.is_none()
+                && tab.doc.is_dirty()
+                && (tab.doc.epoch() != tab.recovery_epoch || tab.recovery_due.is_some())
+            {
+                tab.recovery_seen_epoch = tab.doc.epoch();
+                tab.recovery_due = Some(now);
+            }
+        }
+        let ctx = self.ctx.clone();
+        self.sync_recovery_at(&ctx, now);
+    }
+
+    fn restore_recovery(&mut self) {
+        let Some(dir) = self.recovery_dir.clone() else {
+            return;
+        };
+        let earlier_error = self.error.clone();
+        let scan = recovery::scan_recovery_dir(&dir);
+        let mut problems: Vec<String> = scan
+            .corrupt
+            .into_iter()
+            .map(|p| format!("Unreadable recovery file: {}", p.display()))
+            .collect();
+        for entry in scan.entries {
+            match &entry.target {
+                recovery::SwapTarget::File(path) => {
+                    let path = path.clone();
+                    if is_preview_text_path(&path) {
+                        continue;
+                    }
+                    if recovery::disk_matches_swap(&path, &entry.body)
+                        == recovery::DiskComparison::Matches
+                    {
+                        recovery::remove_swap(&entry.swap_path);
+                        continue;
+                    }
+                    if let Some(index) = self.tab_index(&path) {
+                        if self.tabs[index].recovery.is_none() {
+                            self.attach_file_recovery(index, entry);
+                        }
+                    } else if path.is_file() {
+                        match self.open_existing(&path, false) {
+                            ExistingOpen::Opened => {
+                                if let Some(index) = self.tab_index(&path)
+                                    && self.tabs[index].recovery.is_none()
+                                {
+                                    self.attach_file_recovery(index, entry);
+                                }
+                            }
+                            ExistingOpen::Failed(msg) => {
+                                problems.push(format!(
+                                    "Couldn't open {} for recovery ({}): {msg}",
+                                    path.display(),
+                                    entry.swap_path.display()
+                                ));
+                            }
+                            ExistingOpen::Missing => {}
+                        }
+                    } else {
+                        let mut doc = Document::default();
+                        doc.set_path(&path);
+                        if self.sole_blank_tab() {
+                            self.replace_document(doc);
+                            self.note_mru(self.active);
+                        } else {
+                            self.push_tab(doc);
+                        }
+                        let index = self.active;
+                        self.attach_file_recovery(index, entry);
+                    }
+                }
+                recovery::SwapTarget::Untitled { id } => {
+                    let id = id.clone();
+                    if entry.body.is_empty() {
+                        recovery::remove_swap(&entry.swap_path);
+                        continue;
+                    }
+                    let mut doc = Document::default();
+                    if let Err(e) = doc.restore_recovered(entry.body) {
+                        problems.push(format!(
+                            "Couldn't decode recovery file {}: {e}",
+                            entry.swap_path.display()
+                        ));
+                        continue;
+                    }
+                    if self.sole_blank_tab() {
+                        self.replace_document(doc);
+                        self.note_mru(self.active);
+                    } else {
+                        self.push_tab(doc);
+                    }
+                    let index = self.active;
+                    let tab = &mut self.tabs[index];
+                    tab.recovery_id = Some(id);
+                    tab.recovery_path = Some(entry.swap_path.clone());
+                    tab.recovery = Some(PendingRecovery::Untitled {
+                        swap_path: entry.swap_path,
+                    });
+                    tab.banner = Some(Banner::Recovery);
+                    tab.preview = false;
+                    let epoch = tab.doc.epoch();
+                    tab.recovery_epoch = epoch;
+                    tab.recovery_seen_epoch = epoch;
+                    tab.recovery_due = None;
+                    tab.recovery_first_dirty = None;
+                }
+            }
+        }
+        if !problems.is_empty() {
+            let msg = problems.join(". ");
+            self.error = Some(match earlier_error {
+                Some(earlier) if earlier != msg => format!("{earlier}. {msg}"),
+                _ => msg,
+            });
+        } else if self.error.is_none() {
+            self.error = earlier_error;
+        }
+    }
+
+    fn check_recovery_for_tab(&mut self, index: usize) {
+        let Some(dir) = self.recovery_dir.clone() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if tab.is_read_only() || tab.recovery.is_some() {
+            return;
+        }
+        let Some(path) = tab.doc.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(entry) = recovery::find_file_swap(&dir, &path) else {
+            return;
+        };
+        self.attach_file_recovery(index, entry);
+    }
+
+    fn attach_file_recovery(&mut self, index: usize, entry: recovery::SwapEntry) {
+        let Some(path) = self.tabs.get(index).and_then(|t| t.doc.path()) else {
+            return;
+        };
+        let missing_on_disk = match recovery::disk_matches_swap(path, &entry.body) {
+            recovery::DiskComparison::Matches => {
+                recovery::remove_swap(&entry.swap_path);
+                return;
+            }
+            recovery::DiskComparison::Differs => false,
+            recovery::DiskComparison::Missing => true,
+        };
+        let tab = &mut self.tabs[index];
+        tab.recovery_path = Some(entry.swap_path.clone());
+        tab.recovery = Some(PendingRecovery::File {
+            swap_path: entry.swap_path,
+            missing_on_disk,
+        });
+        tab.banner = Some(Banner::Recovery);
+        tab.preview = false;
+        let epoch = tab.doc.epoch();
+        tab.recovery_epoch = epoch;
+        tab.recovery_seen_epoch = epoch;
+        tab.recovery_due = None;
+        tab.recovery_first_dirty = None;
+    }
+
+    fn restore_active_recovery(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let Some(PendingRecovery::File { swap_path, .. }) = self.tab().recovery.clone() else {
+            return;
+        };
+        let Some(entry) = recovery::read_swap(&swap_path) else {
+            self.error = Some("Couldn't read recovery file.".into());
+            return;
+        };
+        if let Err(e) = self.tab_mut().doc.restore_recovered(entry.body) {
+            self.error = Some(format!("Couldn't restore recovery file: {e}"));
+            return;
+        }
+        {
+            let tab = self.tab_mut();
+            tab.code.reset();
+            if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                live.reset();
+                parse.reset(&tab.doc);
+            }
+            tab.find.reset_matches();
+            tab.recovery = None;
+            tab.banner = None;
+            tab.recovery_path = Some(swap_path);
+            tab.recovery_due = None;
+            tab.recovery_first_dirty = None;
+            let epoch = tab.doc.epoch();
+            tab.recovery_epoch = epoch;
+            tab.recovery_seen_epoch = epoch;
+        }
+        self.remember_epoch();
+    }
+
+    fn keep_disk_active_recovery(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.tab_mut().clear_recovery(true);
+        self.tab_mut().banner = None;
+        self.reveal_disk();
+    }
+
+    fn keep_untitled_active_recovery(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let tab = self.tab_mut();
+        tab.recovery = None;
+        tab.banner = None;
+        tab.recovery_due = None;
+        tab.recovery_first_dirty = None;
+        let epoch = tab.doc.epoch();
+        tab.recovery_epoch = epoch;
+        tab.recovery_seen_epoch = epoch;
+    }
+
+    fn discard_active_recovery(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let active = self.active;
+        self.tabs[active].clear_recovery(true);
+        self.tabs[active].banner = None;
+        self.remove_tab(active);
     }
 
     fn selection(&self) -> inkmark_buffer::Selection {
@@ -2729,12 +3186,13 @@ impl App {
             }
             return;
         }
-        let Some(banner) = &self.tab().banner else {
+        let Some(banner) = self.tab().banner else {
             if action == Some("dismiss") {
                 self.error = None;
             }
             return;
         };
+        let recovery_state = self.tab().recovery.clone();
         ui.horizontal(|ui| match banner {
             Banner::DiskChanged => {
                 ui.label("This file was changed by another program.");
@@ -2761,6 +3219,44 @@ impl App {
                     action = Some("keep");
                 }
             }
+            Banner::Recovery => match recovery_state {
+                Some(PendingRecovery::File {
+                    missing_on_disk: false,
+                    ..
+                }) => {
+                    ui.label("Unsaved edits were recovered from a previous session.");
+                    if ui.button("Restore").clicked() {
+                        action = Some("recovery_restore");
+                    }
+                    if ui.button("Keep disk").clicked() {
+                        action = Some("recovery_keep_disk");
+                    }
+                }
+                Some(PendingRecovery::File {
+                    missing_on_disk: true,
+                    ..
+                }) => {
+                    ui.label(
+                        "Unsaved edits were recovered from a previous session (file not on disk).",
+                    );
+                    if ui.button("Restore").clicked() {
+                        action = Some("recovery_restore");
+                    }
+                    if ui.button("Discard").clicked() {
+                        action = Some("recovery_discard");
+                    }
+                }
+                Some(PendingRecovery::Untitled { .. }) => {
+                    ui.label("Recovered unsaved draft from a previous session.");
+                    if ui.button("Keep").clicked() {
+                        action = Some("recovery_keep_untitled");
+                    }
+                    if ui.button("Discard").clicked() {
+                        action = Some("recovery_discard");
+                    }
+                }
+                None => {}
+            },
         });
         match action {
             Some("dismiss") => self.error = None,
@@ -2773,6 +3269,10 @@ impl App {
                     self.error = Some(format!("Couldn't check the file: {e}"));
                 }
             }
+            Some("recovery_restore") => self.restore_active_recovery(),
+            Some("recovery_keep_disk") => self.keep_disk_active_recovery(),
+            Some("recovery_keep_untitled") => self.keep_untitled_active_recovery(),
+            Some("recovery_discard") => self.discard_active_recovery(),
             _ => {}
         }
     }
@@ -3160,9 +3660,25 @@ impl App {
                     self.close_allowed = true;
                 }
             }
-            ("discard", Confirm::Close(_) | Confirm::CloseAll) => self.close_allowed = true,
+            ("discard", Confirm::Close(id)) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+                    && tab.doc.is_dirty()
+                {
+                    tab.clear_recovery(true);
+                }
+                self.close_allowed = true;
+            }
+            ("discard", Confirm::CloseAll) => {
+                for tab in &mut self.tabs {
+                    if tab.doc.is_dirty() {
+                        tab.clear_recovery(true);
+                    }
+                }
+                self.close_allowed = true;
+            }
             ("discard", Confirm::CloseTab(id)) => {
                 if let Some(index) = self.index_of_tab(id) {
+                    self.tabs[index].clear_recovery(true);
                     self.remove_tab(index);
                 }
             }
@@ -3746,10 +4262,88 @@ impl App {
         let mut session_moved = false;
         for (index, was_unchanged, rest) in &snapshot.tabs {
             if self.tabs[*index].doc.path().is_some() {
-                self.tabs[*index]
-                    .doc
-                    .moved_to(join_rest(rest), *was_unchanged);
+                let new_path = join_rest(rest);
+                self.tabs[*index].doc.moved_to(&new_path, *was_unchanged);
                 self.sync_tab_kind(*index);
+                if let Some(dir) = self.recovery_dir.clone() {
+                    let pending = self.tabs[*index].recovery.clone();
+                    match pending {
+                        None if self.tabs[*index].doc.is_dirty() => {
+                            match recovery::write_file_swap(&dir, &new_path, &self.tabs[*index].doc)
+                            {
+                                Ok(Some(new_swap)) => {
+                                    if let Some(old_swap) =
+                                        self.tabs[*index].recovery_path.replace(new_swap.clone())
+                                        && old_swap != new_swap
+                                    {
+                                        recovery::remove_swap(&old_swap);
+                                    }
+                                    let epoch = self.tabs[*index].doc.epoch();
+                                    self.tabs[*index].recovery_epoch = epoch;
+                                    self.tabs[*index].recovery_seen_epoch = epoch;
+                                    self.tabs[*index].recovery_due = None;
+                                    self.tabs[*index].recovery_first_dirty = None;
+                                    self.clear_recovery_error();
+                                }
+                                Ok(None) => {
+                                    self.tabs[*index].recovery_due = None;
+                                    self.tabs[*index].recovery_first_dirty = None;
+                                    let title = self.tabs[*index].title();
+                                    self.set_recovery_error(format!(
+                                        "Crash recovery skipped for {title}: file exceeds 64 MiB"
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.tabs[*index].recovery_due =
+                                        Some(Instant::now() + recovery::RECOVERY_RETRY_INTERVAL);
+                                    let title = self.tabs[*index].title();
+                                    self.set_recovery_error(format!(
+                                        "Couldn't save recovery copy for {title}: {e}"
+                                    ));
+                                }
+                            }
+                        }
+                        Some(PendingRecovery::File {
+                            swap_path,
+                            missing_on_disk,
+                        }) => {
+                            if let Some(entry) = recovery::read_swap(&swap_path) {
+                                match recovery::write_file_swap_bytes(&dir, &new_path, &entry.body)
+                                {
+                                    Ok(Some(new_swap)) => {
+                                        if swap_path != new_swap {
+                                            recovery::remove_swap(&swap_path);
+                                        }
+                                        self.tabs[*index].recovery = Some(PendingRecovery::File {
+                                            swap_path: new_swap.clone(),
+                                            missing_on_disk,
+                                        });
+                                        self.tabs[*index].recovery_path = Some(new_swap);
+                                        self.clear_recovery_error();
+                                    }
+                                    Ok(None) => {
+                                        let title = self.tabs[*index].title();
+                                        self.set_recovery_error(format!(
+                                            "Crash recovery skipped for {title}: file exceeds 64 MiB"
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        let title = self.tabs[*index].title();
+                                        self.set_recovery_error(format!(
+                                            "Couldn't save recovery copy for {title}: {e}"
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let title = self.tabs[*index].title();
+                                self.set_recovery_error(format!(
+                                    "Couldn't read recovery copy for {title}"
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 session_moved = true;
             }
         }
@@ -3842,7 +4436,9 @@ impl App {
                         self.browser.refresh_dir(dir);
                     }
                     for index in affected_tabs {
-                        self.tabs[index].banner = Some(Banner::DiskMissing);
+                        if self.tabs[index].recovery.is_none() {
+                            self.tabs[index].banner = Some(Banner::DiskMissing);
+                        }
                         self.tabs[index].disk = Some(Banner::DiskMissing);
                     }
                 }
@@ -3884,7 +4480,7 @@ impl App {
                     Some(Banner::DiskMissing) => {
                         missing_paths.insert(path.to_path_buf());
                     }
-                    None => {}
+                    Some(Banner::Recovery) | None => {}
                 }
             }
         }
@@ -4905,6 +5501,7 @@ impl App {
         self.rename_ui(&ctx);
         self.trash_ui(&ctx);
         self.confirm_ui(&ctx);
+        self.sync_recovery(&ctx);
         self.update_title(&ctx);
         self.measure_step(&ctx);
         self.trim_background_line_caches();
@@ -4982,7 +5579,7 @@ fn binding_tip(keys: &keys::KeyMap, action: Action) -> String {
 /// Two paths that name one file. A missing file is the nearest existing
 /// ancestor's canonical path plus the unresolved suffix, so `sub/../draft.md`
 /// and `draft.md` are the same file before either exists.
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -5070,7 +5667,7 @@ fn strip_symlink_entry_prefix(path: &Path, base_entry: &Path) -> Option<PathBuf>
 
 /// `path` canonicalized when it exists, or with `.` and `..` collapsed and
 /// the longest existing prefix canonicalized plus the missing tail unchanged.
-fn normalized_path(path: &Path) -> PathBuf {
+pub(crate) fn normalized_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -12786,5 +13383,664 @@ mod tests {
         assert_eq!(text(&r.app), "original\n");
         assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
         assert!(matches!(r.app.tab().disk, Some(Banner::DiskChanged)));
+    }
+
+    #[test]
+    fn crash_recovery_debounce_writes_swap_and_save_deletes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "initial\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.frame(vec![egui::Event::Text("edited ".into())]);
+        assert!(r.app.tab().doc.is_dirty());
+        assert!(r.app.tab().recovery_due.is_some());
+        let rec_dir = dir.path().join("recovery");
+        assert!(
+            recovery::scan_recovery_dir(&rec_dir).entries.is_empty(),
+            "swap should wait for debounce"
+        );
+        // Original file on disk is untouched.
+        assert_eq!(fs::read_to_string(&path).unwrap(), "initial\n");
+
+        // Advance past the 3s debounce.
+        let due = r.app.tab().recovery_due.unwrap();
+        let ctx = r.ctx.clone();
+        r.app.sync_recovery_at(&ctx, due);
+        let swaps = recovery::scan_recovery_dir(&rec_dir).entries;
+        assert_eq!(swaps.len(), 1);
+        assert_eq!(swaps[0].body, b"edited initial\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "initial\n");
+
+        // Saving updates disk and deletes the swap.
+        r.app.save();
+        assert!(!r.app.tab().doc.is_dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "edited initial\n");
+        assert!(recovery::scan_recovery_dir(&rec_dir).entries.is_empty());
+    }
+
+    #[test]
+    fn crash_recovery_restart_with_agent_edited_newer_disk_file_restore_and_keep_disk() {
+        // Restore path (including CRLF+BOM preservation).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("crlf.md");
+            fs::write(&path, b"\xEF\xBB\xBFline1\r\n").unwrap();
+
+            let mut r = Run::new(dir.path(), Some(path.clone()));
+            r.frame(vec![egui::Event::Text("unsaved ".into())]);
+            r.app.flush_recovery_now();
+            assert_eq!(
+                recovery::scan_recovery_dir(&dir.path().join("recovery"))
+                    .entries
+                    .len(),
+                1
+            );
+            drop(r);
+
+            // Agent modifies the file on disk *after* the swap (newer mtime).
+            fs::write(&path, b"\xEF\xBB\xBFagent version\r\n").unwrap();
+
+            let mut r = Run::new(dir.path(), None);
+            assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+            assert!(r.text_rect("Restore").is_some());
+            assert!(r.text_rect("Keep disk").is_some());
+            assert_eq!(text(&r.app), "agent version\n");
+
+            r.click_text("Restore");
+            r.frame(vec![]);
+            assert!(r.app.tab().banner.is_none());
+            assert!(r.app.tab().doc.is_dirty());
+            assert_eq!(text(&r.app), "unsaved line1\n");
+            assert_eq!(r.app.tab().doc.encoding().line_ending, LineEnding::CrLf);
+            assert!(r.app.tab().doc.encoding().bom);
+            // Swap stays alive until saved.
+            assert_eq!(
+                recovery::scan_recovery_dir(&dir.path().join("recovery"))
+                    .entries
+                    .len(),
+                1
+            );
+
+            r.app.save();
+            assert!(!r.app.tab().doc.is_dirty());
+            assert_eq!(fs::read(&path).unwrap(), b"\xEF\xBB\xBFunsaved line1\r\n");
+            assert!(
+                recovery::scan_recovery_dir(&dir.path().join("recovery"))
+                    .entries
+                    .is_empty()
+            );
+        }
+
+        // Keep disk path.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("note.md");
+            fs::write(&path, "old\n").unwrap();
+
+            let mut r = Run::new(dir.path(), Some(path.clone()));
+            r.frame(vec![egui::Event::Text("mine ".into())]);
+            r.app.flush_recovery_now();
+            drop(r);
+
+            fs::write(&path, "agent version\n").unwrap();
+
+            let mut r = Run::new(dir.path(), None);
+            assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+            r.click_text("Keep disk");
+            r.frame(vec![]);
+            assert!(r.app.tab().banner.is_none());
+            assert!(!r.app.tab().doc.is_dirty());
+            assert_eq!(text(&r.app), "agent version\n");
+            assert!(
+                recovery::scan_recovery_dir(&dir.path().join("recovery"))
+                    .entries
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn crash_recovery_matching_disk_bytes_silently_deletes_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same.md");
+        fs::write(&path, "old\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.frame(vec![egui::Event::Text("new ".into())]);
+        r.app.flush_recovery_now();
+        assert_eq!(
+            recovery::scan_recovery_dir(&dir.path().join("recovery"))
+                .entries
+                .len(),
+            1
+        );
+        drop(r);
+
+        // Disk already has the exact same bytes as the swap.
+        fs::write(&path, "new old\n").unwrap();
+
+        let r = Run::new(dir.path(), None);
+        assert!(r.app.tab().banner.is_none());
+        assert!(r.app.tab().recovery.is_none());
+        assert_eq!(text(&r.app), "new old\n");
+        assert!(
+            recovery::scan_recovery_dir(&dir.path().join("recovery"))
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn crash_recovery_untitled_draft_keep_and_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recovery");
+
+        let mut r = Run::new(dir.path(), None);
+        r.frame(vec![egui::Event::Text("my draft".into())]);
+        r.app.flush_recovery_now();
+        assert_eq!(recovery::scan_recovery_dir(&rec_dir).entries.len(), 1);
+        drop(r);
+
+        // Restart: untitled draft reopens with Keep / Discard banner.
+        let mut r = Run::new(dir.path(), None);
+        assert_eq!(r.app.tabs.len(), 1);
+        assert!(r.app.tab().doc.path().is_none());
+        assert!(r.app.tab().doc.is_dirty());
+        assert_eq!(text(&r.app), "my draft");
+        assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+        assert!(r.text_rect("Keep").is_some());
+        assert!(r.text_rect("Discard").is_some());
+
+        // Keep retains the dirty draft and keeps the swap alive.
+        r.click_text("Keep");
+        r.frame(vec![]);
+        assert!(r.app.tab().banner.is_none());
+        assert!(r.app.tab().doc.is_dirty());
+        assert_eq!(text(&r.app), "my draft");
+        assert_eq!(recovery::scan_recovery_dir(&rec_dir).entries.len(), 1);
+        drop(r);
+
+        // Restart again and click Discard: swap deleted and tab closed.
+        let mut r = Run::new(dir.path(), None);
+        assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+        r.click_text("Discard");
+        r.frame(vec![]);
+        assert!(r.app.tabs.is_empty());
+        assert!(recovery::scan_recovery_dir(&rec_dir).entries.is_empty());
+    }
+
+    #[test]
+    fn crash_recovery_discard_tab_and_discard_window_delete_swaps() {
+        // CloseTab -> Discard, then Close -> Discard.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let rec_dir = dir.path().join("recovery");
+            let a = dir.path().join("a.md");
+            let b = dir.path().join("b.md");
+            fs::write(&a, "a\n").unwrap();
+            fs::write(&b, "b\n").unwrap();
+
+            let mut r = Run::new(dir.path(), Some(a.clone()));
+            r.frame(vec![egui::Event::Text("1 ".into())]);
+            r.app.open(b.clone());
+            r.settle();
+            r.frame(vec![egui::Event::Text("2 ".into())]);
+            r.app.flush_recovery_now();
+            assert_eq!(recovery::scan_recovery_dir(&rec_dir).entries.len(), 2);
+
+            // Discard tab 1 (b.md).
+            r.app.close_tab(1);
+            r.frame(vec![]);
+            r.click_text("Discard");
+            r.frame(vec![]);
+            assert_eq!(r.app.tabs.len(), 1);
+            assert_eq!(recovery::scan_recovery_dir(&rec_dir).entries.len(), 1);
+
+            // Discard window (a.md).
+            r.close_window();
+            r.frame(vec![]);
+            r.click_text("Discard");
+            r.frame(vec![]);
+            assert!(r.app.close_allowed);
+            assert!(recovery::scan_recovery_dir(&rec_dir).entries.is_empty());
+        }
+
+        // CloseAll -> Discard all.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let rec_dir = dir.path().join("recovery");
+            let a = dir.path().join("a.md");
+            let b = dir.path().join("b.md");
+            fs::write(&a, "a\n").unwrap();
+            fs::write(&b, "b\n").unwrap();
+
+            let mut r = Run::new(dir.path(), Some(a.clone()));
+            r.frame(vec![egui::Event::Text("1 ".into())]);
+            r.app.open(b.clone());
+            r.settle();
+            r.frame(vec![egui::Event::Text("2 ".into())]);
+            r.app.flush_recovery_now();
+            assert_eq!(recovery::scan_recovery_dir(&rec_dir).entries.len(), 2);
+
+            r.close_window();
+            r.frame(vec![]);
+            r.click_text("Discard all");
+            r.frame(vec![]);
+            assert!(r.app.close_allowed);
+            assert!(recovery::scan_recovery_dir(&rec_dir).entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn crash_recovery_undo_back_to_clean_deletes_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recovery");
+        let path = dir.path().join("undo.md");
+        fs::write(&path, "start\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.frame(vec![egui::Event::Text("x".into())]);
+        r.app.flush_recovery_now();
+        assert_eq!(recovery::scan_recovery_dir(&rec_dir).entries.len(), 1);
+
+        // Undo back to clean.
+        assert!(r.app.tab_mut().doc.undo().is_some());
+        assert!(!r.app.tab().doc.is_dirty());
+        r.frame(vec![]);
+        assert!(recovery::scan_recovery_dir(&rec_dir).entries.is_empty());
+    }
+
+    #[test]
+    fn crash_recovery_opening_file_after_folder_launch_triggers_banner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "disk\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.frame(vec![egui::Event::Text("unsaved ".into())]);
+        r.app.flush_recovery_now();
+        drop(r);
+
+        // Launch on folder (restore == false), then open note.md later.
+        let mut r = Run::new(dir.path(), Some(dir.path().to_path_buf()));
+        assert!(r.app.tab().banner.is_none());
+        r.app.open(path);
+        r.frame(vec![]);
+        assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+        assert!(r.text_rect("Restore").is_some());
+        assert!(r.text_rect("Keep disk").is_some());
+    }
+
+    #[test]
+    fn crash_recovery_blocks_silent_reload_while_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.md");
+        fs::write(&path, "v1\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.frame(vec![egui::Event::Text("unsaved ".into())]);
+        r.app.flush_recovery_now();
+        drop(r);
+
+        let mut r = Run::new(dir.path(), None);
+        assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+        assert!(!r.app.can_reload_silently(0));
+
+        // Another external edit arrives while the recovery banner is still up.
+        fs::write(&path, "v2\n").unwrap();
+        r.check_disk_now();
+        assert_eq!(text(&r.app), "v1\n");
+        assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+        assert!(matches!(r.app.tab().disk, Some(Banner::DiskChanged)));
+
+        // Clicking Keep disk reveals the queued DiskChanged banner.
+        r.click_text("Keep disk");
+        r.frame(vec![]);
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
+    }
+
+    #[test]
+    fn crash_recovery_failed_write_surfaces_error_and_retries_once_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "initial\n").unwrap();
+
+        // Point recovery/ at a symlink so writes fail with InvalidInput.
+        let decoy = dir.path().join("decoy");
+        fs::create_dir(&decoy).unwrap();
+        let rec_dir = dir.path().join("recovery");
+        std::os::unix::fs::symlink(&decoy, &rec_dir).unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.frame(vec![egui::Event::Text("edit ".into())]);
+        let edited_epoch = r.app.tab().doc.epoch();
+        let due = r.app.tab().recovery_due.unwrap();
+        let ctx = r.ctx.clone();
+        r.app.sync_recovery_at(&ctx, due);
+
+        // Error is surfaced, recovery_epoch did NOT advance, and retry is scheduled.
+        assert!(
+            r.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Couldn't save recovery copy")),
+            "expected recovery error, got {:?}",
+            r.app.error
+        );
+        assert_ne!(r.app.tab().recovery_epoch, edited_epoch);
+        let retry_due = r.app.tab().recovery_due.expect("retry should be armed");
+        assert!(retry_due > due);
+
+        // Replace symlink with a real directory; retry succeeds and clears error.
+        fs::remove_file(&rec_dir).unwrap();
+        r.app.sync_recovery_at(&ctx, retry_due);
+        assert_eq!(r.app.tab().recovery_epoch, edited_epoch);
+        assert!(r.app.tab().recovery_due.is_none());
+        assert!(r.app.error.is_none());
+        let swaps = recovery::scan_recovery_dir(&rec_dir).entries;
+        assert_eq!(swaps.len(), 1);
+        assert_eq!(swaps[0].body, b"edit initial\n");
+    }
+
+    #[test]
+    fn crash_recovery_rename_while_dirty_writes_before_delete_and_preserves_old_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recovery");
+        let old_path = dir.path().join("old.md");
+        let new_path = dir.path().join("new.md");
+        fs::write(&old_path, "start\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(old_path.clone()));
+        r.frame(vec![egui::Event::Text("dirty ".into())]);
+        r.app.flush_recovery_now();
+        let old_swap = r.app.tab().recovery_path.clone().unwrap();
+        assert!(old_swap.exists());
+
+        // Rename while dirty writes new swap and removes old swap.
+        let snapshot = r.app.snapshot_move(&old_path);
+        fs::rename(&old_path, &new_path).unwrap();
+        r.app.moved(&old_path, &new_path, &snapshot);
+
+        let new_swap = r.app.tab().recovery_path.clone().unwrap();
+        assert_ne!(new_swap, old_swap);
+        assert!(!old_swap.exists());
+        assert!(new_swap.exists());
+        assert!(recovery::find_file_swap(&rec_dir, &new_path).is_some());
+
+        // Now block writes by pointing recovery_dir at a non-directory file.
+        let blocker = dir.path().join("not-a-dir");
+        fs::write(&blocker, b"x").unwrap();
+        r.app.recovery_dir = Some(blocker);
+        let third_path = dir.path().join("third.md");
+        let snapshot2 = r.app.snapshot_move(&new_path);
+        fs::rename(&new_path, &third_path).unwrap();
+        r.app.moved(&new_path, &third_path, &snapshot2);
+
+        // Old swap is still intact on disk and error is surfaced.
+        assert!(new_swap.exists());
+        assert_eq!(
+            r.app.tab().recovery_path.as_deref(),
+            Some(new_swap.as_path())
+        );
+        assert!(
+            r.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Couldn't save recovery copy"))
+        );
+    }
+
+    #[test]
+    fn crash_recovery_rename_while_recovery_banner_up_retargets_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("old.md");
+        let new_path = dir.path().join("renamed.md");
+        fs::write(&old_path, "disk\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(old_path.clone()));
+        r.frame(vec![egui::Event::Text("recovered ".into())]);
+        r.app.flush_recovery_now();
+        drop(r);
+
+        // Restart so Recovery banner is up on old.md.
+        let mut r = Run::new(dir.path(), None);
+        assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+        let old_swap = r.app.tab().recovery_path.clone().unwrap();
+
+        // Rename old.md -> renamed.md while Recovery banner is still unresolved.
+        let snapshot = r.app.snapshot_move(&old_path);
+        fs::rename(&old_path, &new_path).unwrap();
+        r.app.moved(&old_path, &new_path, &snapshot);
+        assert!(!old_swap.exists());
+        assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+        drop(r);
+
+        // Restart again: swap attaches to renamed.md and restores the edits.
+        let mut r = Run::new(dir.path(), None);
+        assert_eq!(r.app.tab().doc.path(), Some(new_path.as_path()));
+        assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+        r.click_text("Restore");
+        r.frame(vec![]);
+        assert_eq!(text(&r.app), "recovered disk\n");
+    }
+
+    #[test]
+    fn crash_recovery_window_discard_preserves_nondirty_recovery_tab_swap() {
+        // Both Confirm::Close(id) (1 dirty tab + 1 clean Recovery tab) and
+        // Confirm::CloseAll (2 dirty tabs + 1 clean Recovery tab) must leave
+        // the clean Recovery tab's swap untouched.
+        for two_dirty in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let rec_dir = dir.path().join("recovery");
+            let rec_file = dir.path().join("rec.md");
+            let dirty_a = dir.path().join("a.md");
+            let dirty_b = dir.path().join("b.md");
+            fs::write(&rec_file, "disk\n").unwrap();
+            fs::write(&dirty_a, "a\n").unwrap();
+            fs::write(&dirty_b, "b\n").unwrap();
+
+            // Create a pending swap for rec.md.
+            let mut r = Run::new(dir.path(), Some(rec_file.clone()));
+            r.frame(vec![egui::Event::Text("unsaved ".into())]);
+            r.app.flush_recovery_now();
+            drop(r);
+
+            // Restart: rec.md has Banner::Recovery and is NOT dirty.
+            let mut r = Run::new(dir.path(), None);
+            assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+            assert!(!r.app.tab().doc.is_dirty());
+
+            // Open and dirty a.md (and optionally b.md).
+            r.app.open(dirty_a.clone());
+            r.settle();
+            r.frame(vec![egui::Event::Text("1 ".into())]);
+            if two_dirty {
+                r.app.open(dirty_b.clone());
+                r.settle();
+                r.frame(vec![egui::Event::Text("2 ".into())]);
+            }
+            r.app.flush_recovery_now();
+
+            r.close_window();
+            r.frame(vec![]);
+            r.click_text(if two_dirty { "Discard all" } else { "Discard" });
+            r.frame(vec![]);
+            assert!(r.app.close_allowed);
+
+            // rec.md's swap is preserved; dirty tab swap(s) are deleted.
+            let swaps = recovery::scan_recovery_dir(&rec_dir).entries;
+            assert_eq!(swaps.len(), 1);
+            assert!(recovery::find_file_swap(&rec_dir, &rec_file).is_some());
+        }
+    }
+
+    #[test]
+    fn crash_recovery_save_as_preserves_destination_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recovery");
+        let dest = dir.path().join("dest.md");
+        let src = dir.path().join("src.md");
+        fs::write(&dest, "dest disk\n").unwrap();
+        fs::write(&src, "src disk\n").unwrap();
+
+        // Create a crash swap belonging to dest.md.
+        let mut r = Run::new(dir.path(), Some(dest.clone()));
+        r.frame(vec![egui::Event::Text("dest crash ".into())]);
+        r.app.flush_recovery_now();
+        drop(r);
+        assert!(recovery::find_file_swap(&rec_dir, &dest).is_some());
+
+        // Launch on folder, open src.md, edit it, and Save As onto dest.md.
+        let mut r = Run::new(dir.path(), Some(dir.path().to_path_buf()));
+        r.app.open(src.clone());
+        r.settle();
+        r.frame(vec![egui::Event::Text("src edit ".into())]);
+        r.app.flush_recovery_now();
+        assert!(recovery::find_file_swap(&rec_dir, &src).is_some());
+
+        r.app.save_as(dest.clone());
+        // src.md's swap is deleted, while dest.md's pre-existing crash swap is preserved.
+        assert!(recovery::find_file_swap(&rec_dir, &src).is_none());
+        let dest_swap = recovery::find_file_swap(&rec_dir, &dest).expect("dest swap preserved");
+        assert_eq!(dest_swap.body, b"dest crash dest disk\n");
+    }
+
+    #[test]
+    fn crash_recovery_typing_during_banner_drops_banner_and_backs_up_new_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recovery");
+        let path = dir.path().join("note.md");
+        fs::write(&path, "disk\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.frame(vec![egui::Event::Text("old crash ".into())]);
+        r.app.flush_recovery_now();
+        drop(r);
+
+        let mut r = Run::new(dir.path(), None);
+        assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+        assert!(r.app.tab().recovery.is_some());
+
+        // User types while the Recovery banner is up.
+        r.frame(vec![egui::Event::Text("fresh ".into())]);
+        assert!(r.app.tab().recovery.is_none());
+        assert!(r.app.tab().banner.is_none());
+        assert!(r.app.tab().recovery_due.is_some());
+        // Old swap stays on disk until debounce expires.
+        let before = recovery::find_file_swap(&rec_dir, &path).unwrap();
+        assert_eq!(before.body, b"old crash disk\n");
+
+        // After debounce, new edits replace the swap.
+        let due = r.app.tab().recovery_due.unwrap();
+        let ctx = r.ctx.clone();
+        r.app.sync_recovery_at(&ctx, due);
+        let after = recovery::find_file_swap(&rec_dir, &path).unwrap();
+        assert_eq!(after.body, b"fresh disk\n");
+    }
+
+    #[test]
+    fn crash_recovery_undo_after_restore_returns_clean_restores_encoding_and_deletes_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recovery");
+        let path = dir.path().join("enc.md");
+        fs::write(&path, b"\xEF\xBB\xBFline\r\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.frame(vec![egui::Event::Text("unsaved ".into())]);
+        r.app.flush_recovery_now();
+        drop(r);
+
+        // Disk file is rewritten with LF and no BOM.
+        fs::write(&path, b"disk lf\n").unwrap();
+
+        let mut r = Run::new(dir.path(), None);
+        assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+        assert_eq!(r.app.tab().doc.encoding().line_ending, LineEnding::Lf);
+        assert!(!r.app.tab().doc.encoding().bom);
+
+        r.click_text("Restore");
+        r.frame(vec![]);
+        assert!(r.app.tab().doc.is_dirty());
+        assert_eq!(r.app.tab().doc.encoding().line_ending, LineEnding::CrLf);
+        assert!(r.app.tab().doc.encoding().bom);
+        assert_eq!(recovery::scan_recovery_dir(&rec_dir).entries.len(), 1);
+
+        // Undo reverts to disk text and LF/no-BOM encoding, returns to clean, and deletes swap.
+        assert!(r.app.tab_mut().doc.undo().is_some());
+        assert!(!r.app.tab().doc.is_dirty());
+        assert_eq!(text(&r.app), "disk lf\n");
+        assert_eq!(r.app.tab().doc.encoding().line_ending, LineEnding::Lf);
+        assert!(!r.app.tab().doc.encoding().bom);
+        r.frame(vec![]);
+        assert!(recovery::scan_recovery_dir(&rec_dir).entries.is_empty());
+    }
+
+    #[test]
+    fn crash_recovery_missing_on_disk_shows_restore_and_discard() {
+        // Restore path.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let rec_dir = dir.path().join("recovery");
+            let path = dir.path().join("vanished.md");
+            fs::write(&path, "original\n").unwrap();
+
+            let mut r = Run::new(dir.path(), Some(path.clone()));
+            r.frame(vec![egui::Event::Text("saved in swap ".into())]);
+            r.app.flush_recovery_now();
+            drop(r);
+
+            fs::remove_file(&path).unwrap();
+
+            let mut r = Run::new(dir.path(), None);
+            assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+            assert!(r.text_rect("Restore").is_some());
+            assert!(r.text_rect("Discard").is_some());
+
+            r.click_text("Restore");
+            r.frame(vec![]);
+            assert!(r.app.tab().banner.is_none());
+            assert!(r.app.tab().doc.is_dirty());
+            assert_eq!(text(&r.app), "saved in swap original\n");
+            assert_eq!(recovery::scan_recovery_dir(&rec_dir).entries.len(), 1);
+        }
+
+        // Discard path.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let rec_dir = dir.path().join("recovery");
+            let path = dir.path().join("vanished.md");
+            fs::write(&path, "original\n").unwrap();
+
+            let mut r = Run::new(dir.path(), Some(path.clone()));
+            r.frame(vec![egui::Event::Text("saved in swap ".into())]);
+            r.app.flush_recovery_now();
+            drop(r);
+
+            fs::remove_file(&path).unwrap();
+
+            let mut r = Run::new(dir.path(), None);
+            assert!(matches!(r.app.tab().banner, Some(Banner::Recovery)));
+            r.click_text("Discard");
+            r.frame(vec![]);
+            assert!(r.app.tabs.is_empty());
+            assert!(recovery::scan_recovery_dir(&rec_dir).entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn crash_recovery_invalid_utf8_swap_surfaces_error_naming_swap_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recovery");
+        fs::create_dir_all(&rec_dir).unwrap();
+        let bad_swap = rec_dir.join("untitled-badutf8.swp");
+        fs::write(&bad_swap, b"inkmark-recovery-1\npath 0\n\n\xff\xfeinvalid").unwrap();
+
+        let r = Run::new(dir.path(), None);
+        let err = r.app.error.as_deref().expect("error should be surfaced");
+        assert!(
+            err.contains("untitled-badutf8.swp"),
+            "error should name the swap file, got: {err}"
+        );
     }
 }
