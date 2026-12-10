@@ -1266,50 +1266,26 @@ mod tests {
         assert!(text.wide_scale_cache.is_empty());
     }
 
-    /// Builds a deterministic single-face Latin-only `FontSystem` copied from
-    /// the host so tests can reliably exercise missing-CJK/emoji/RTL paths on
-    /// any machine regardless of installed fonts.
+    /// Builds a deterministic single-face Latin-only `FontSystem` from egui's
+    /// embedded `Hack` font so tests can reliably exercise missing-CJK/emoji/RTL
+    /// paths on any machine regardless of installed host fonts.
     fn latin_only_fonts(ctx: &egui::Context) -> SharedFonts {
         use cosmic_text::fontdb;
 
-        let host = FontSystem::new();
+        let font_data = egui::FontDefinitions::default()
+            .font_data
+            .remove("Hack")
+            .expect("egui default fonts include Hack");
         let mut db = fontdb::Database::new();
-        let face_id = host
-            .db()
+        db.load_font_data(font_data.bytes().to_vec());
+        let family_name = db
             .faces()
-            .find(|face| {
-                face.style == fontdb::Style::Normal
-                    && face.weight == Weight::NORMAL
-                    && face.families.iter().any(|(name, _)| {
-                        matches!(
-                            name.as_str(),
-                            "DejaVu Sans"
-                                | "Liberation Sans"
-                                | "Noto Sans"
-                                | "JetBrainsMono Nerd Font"
-                        )
-                    })
-            })
-            .or_else(|| host.db().faces().next())
-            .expect("host needs at least one font")
-            .id;
-        let family_name = host
-            .db()
-            .face(face_id)
-            .unwrap()
-            .families
-            .first()
-            .map(|(n, _)| n.clone())
-            .unwrap_or_default();
-        let bytes = host
-            .db()
-            .with_face_data(face_id, |data, _| data.to_vec())
-            .expect("read host font bytes");
-        db.load_font_data(bytes);
-        if !family_name.is_empty() {
-            db.set_monospace_family(family_name.clone());
-            db.set_sans_serif_family(family_name);
-        }
+            .next()
+            .and_then(|face| face.families.first())
+            .map(|(name, _)| name.clone())
+            .expect("embedded Hack font should expose a family name");
+        db.set_monospace_family(family_name.clone());
+        db.set_sans_serif_family(family_name);
         Fonts::from_font_system(ctx, FontSystem::new_with_locale_and_db("en-US".into(), db))
     }
 
@@ -1494,7 +1470,6 @@ mod tests {
         let ctx = egui::Context::default();
         let fonts = latin_only_fonts(&ctx);
 
-        // Verify FallbackResolver classifies Latin as Primary and CJK/emoji as Missing.
         {
             let mut f = fonts.borrow_mut();
             let Fonts {
@@ -1502,6 +1477,11 @@ mod tests {
                 fallback,
                 ..
             } = &mut *f;
+            assert_eq!(
+                font_system.db().faces().count(),
+                1,
+                "latin_only_fonts must load only the single embedded face"
+            );
             assert_eq!(
                 fallback.resolve_grapheme(font_system, true, "a"),
                 FallbackMatch::Primary
@@ -1516,6 +1496,10 @@ mod tests {
             );
             assert_eq!(
                 fallback.resolve_grapheme(font_system, false, "𠀀"),
+                FallbackMatch::Missing
+            );
+            assert_eq!(
+                fallback.resolve_grapheme(font_system, false, "مرحبا"),
                 FallbackMatch::Missing
             );
         }
@@ -1807,7 +1791,7 @@ mod tests {
                 AttrsList::new(&r.attrs(FontStyle::default())),
                 Shaping::Advanced,
             );
-            let raw_w = layout(
+            let raw_lines = layout(
                 &mut raw,
                 &mut fonts.borrow_mut().font_system,
                 sans,
@@ -1815,10 +1799,17 @@ mod tests {
                 1.0,
                 false,
                 None,
-            )
-            .iter()
-            .map(|l| l.w)
-            .sum::<f32>();
+            );
+            assert_eq!(
+                raw_lines.len(),
+                1,
+                "unwrapped U+180E sample should lay out on one line"
+            );
+            let raw_w = raw_lines[0]
+                .glyphs
+                .iter()
+                .map(|g| g.x + g.w)
+                .fold(0.0f32, f32::max);
             assert!(
                 (got_w - raw_w).abs() < 0.5,
                 "U+180E width {got_w} diverged from raw cosmic-text {raw_w}"
