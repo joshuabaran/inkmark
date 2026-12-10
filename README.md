@@ -281,6 +281,7 @@ text_size = 16
 
 [editor]
 format_tables_on_leave = false # re-pad an edited table in the live pane when the caret leaves it
+reload = "auto"                # "auto" reloads clean tabs on disk change; "ask" shows a banner
 
 [keys]
 bold = "Ctrl+Shift+L"     # one chord, or a list of them
@@ -311,9 +312,14 @@ Anything else (scripts, `.desktop` files, or any file marked executable)
 isn't opened, and the status bar says why.
 
 inkmark keeps your line endings (LF/CRLF) and byte-order mark, saves
-atomically, and never overwrites changes made by other programs without
-asking: if the open file changes on disk, a banner offers **Reload** or
-**Keep mine**; if it's deleted, your text stays and saving recreates it.
+atomically, and never overwrites changes made by other programs on save
+without asking. When another program edits an existing file on disk, a
+clean open Markdown tab reloads silently (up to 4 MiB), keeping its
+caret and scroll line; larger changes, unsaved edits, a previously
+deleted file, or `[editor] reload = "ask"` show a **Reload** / **Keep
+mine** banner instead (background tabs are marked ↻ and show the banner
+when selected). If an open file is deleted, your text stays and saving
+recreates it.
 Opening another file keeps the unsaved tab and shows the new file beside
 it. Closing one dirty tab asks Save, Discard, or Cancel for that tab.
 Closing the window with several unsaved tabs asks once, names each file,
@@ -322,13 +328,11 @@ the window open, with recent files in the empty pane. Starting with no
 file reopens those tabs, which one was active, and each caret and scroll
 position. Text that was not saved is not restored. A file named on the
 command line opens beside them. Ctrl+Shift+T reopens the tab closed most
-recently. A clean file that another program changes in a background tab
-reloads silently, and that tab keeps its caret and scroll line. An open
-read-only tab also reloads silently on external changes up to 4 MiB (including
-after the file is deleted and recreated) and keeps its caret and scroll line;
-larger changes prompt to reload. A dirty tab is marked ↻, and the banner appears when that
-tab is selected. A missing file keeps its text and is marked ✕. Saving a
-tab as a path another tab already has open is refused.
+recently. An open read-only tab also reloads silently on external changes
+up to 4 MiB (including after the file is deleted and recreated) and keeps
+its caret and scroll line; larger changes prompt to reload. A missing
+file keeps its text and is marked ✕. Saving a tab as a path another tab
+already has open is refused.
 
 ## Develop
 

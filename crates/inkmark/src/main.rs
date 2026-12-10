@@ -406,6 +406,10 @@ impl Tab {
             _ => self.code.selection(),
         }
     }
+
+    fn is_composing(&self) -> bool {
+        self.code.is_composing() || self.live().is_some_and(LiveView::is_composing)
+    }
 }
 
 /// What `open_existing` did with a path that was supposed to be a file.
@@ -1888,14 +1892,15 @@ impl App {
 
     fn can_reload_silently(&self, index: usize) -> bool {
         let tab = &self.tabs[index];
-        if tab.doc.is_dirty() {
+        if tab.doc.is_dirty() || tab.is_composing() {
             return false;
         }
         let read_only = tab.is_read_only();
-        if index == self.active && !read_only {
-            return false;
-        }
-        if !read_only && tab.disk.is_some() {
+        if !read_only
+            && (self.settings.reload == config::ReloadMode::Ask
+                || tab.disk.is_some()
+                || !tab.doc.has_disk_stamp())
+        {
             return false;
         }
         let Some(path) = tab.doc.path() else {
@@ -6069,11 +6074,12 @@ mod tests {
         assert_eq!(text(&app), "open\n");
         assert!(app.tab().banner.is_none());
 
+        type_into(&mut app, "mine\n");
         fs::write(&open, "changed by someone else\n").unwrap();
         app.next_disk_check = std::time::Instant::now();
         app.check_disk(&ctx);
         assert!(matches!(app.tab().banner, Some(Banner::DiskChanged)));
-        assert_eq!(text(&app), "open\n");
+        assert_eq!(text(&app), "open\nmine\n");
     }
 
     #[test]
@@ -6085,6 +6091,7 @@ mod tests {
         fs::write(&path, "one\n").unwrap();
         let ctx = egui::Context::default();
         let mut app = app(dir.path(), Some(path.clone()));
+        type_into(&mut app, "mine\n");
         app.error = Some("Couldn't save: disk full".into());
         fs::write(&path, "changed elsewhere\n").unwrap();
         app.next_disk_check = Instant::now();
@@ -8286,6 +8293,7 @@ mod tests {
         r.app.save();
         assert_eq!(fs::read_to_string(&path).unwrap(), "one\nmine\n");
 
+        type_into(&mut r.app, "more\n");
         fs::write(&path, "theirs again\n").unwrap();
         r.check_disk_now();
         r.click_text("Reload");
@@ -12503,5 +12511,280 @@ mod tests {
         run.frame(vec![]);
         assert_eq!(run.app.opened_urls.len(), 1);
         assert!(run.app.error.is_some());
+    }
+
+    #[test]
+    fn active_clean_markdown_tab_reloads_silently_keeping_and_clamping_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        let body: String = (0..80).map(|i| format!("line {i} stays\n")).collect();
+        fs::write(&path, &body).unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        let caret = r.app.tab().doc.line_to_byte(40);
+        r.app.jump_to(caret);
+        {
+            let tab = r.app.tab_mut();
+            let pos = inkmark_view::ScrollPos {
+                line: 10,
+                frac: 0.0,
+            };
+            tab.code.set_scroll_pos(pos);
+            if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                live.set_scroll_pos(&tab.doc, parse.output(), pos);
+            }
+        }
+
+        let mut extended = body.clone();
+        extended.push_str("appended by agent\n");
+        fs::write(&path, &extended).unwrap();
+        r.check_disk_now();
+        r.settle();
+
+        assert_eq!(text(&r.app), extended);
+        assert!(r.app.tab().banner.is_none());
+        assert!(r.app.tab().disk.is_none());
+        assert_eq!(r.app.tab().code.selection().head, caret);
+        assert_eq!(r.app.tab().live().unwrap().selection().head, caret);
+        assert_eq!(r.app.tab().code.scroll_pos().line, 10);
+        assert_eq!(
+            r.app
+                .tab()
+                .live()
+                .unwrap()
+                .scroll_pos(&r.app.tab().doc, r.app.tab().parse().unwrap().output())
+                .line,
+            10
+        );
+
+        let short = "short\n";
+        fs::write(&path, short).unwrap();
+        r.check_disk_now();
+        r.settle();
+
+        assert_eq!(text(&r.app), short);
+        assert!(r.app.tab().banner.is_none());
+        assert!(r.app.tab().disk.is_none());
+        assert_eq!(r.app.tab().code.selection().head, short.len());
+        assert_eq!(r.app.tab().live().unwrap().selection().head, short.len());
+        assert!(r.app.tab().code.scroll_pos().line < r.app.tab().doc.line_count());
+        assert!(
+            r.app
+                .tab()
+                .live()
+                .unwrap()
+                .scroll_pos(&r.app.tab().doc, r.app.tab().parse().unwrap().output())
+                .line
+                < r.app.tab().doc.line_count()
+        );
+    }
+
+    #[test]
+    fn active_clean_markdown_tab_over_size_limit_prompts_instead_of_reloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "small\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        let big = "a".repeat(SILENT_RELOAD_MAX_BYTES as usize + 16);
+        fs::write(&path, &big).unwrap();
+        r.check_disk_now();
+
+        assert_eq!(text(&r.app), "small\n");
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
+        assert!(matches!(r.app.tab().disk, Some(Banner::DiskChanged)));
+    }
+
+    #[test]
+    fn active_dirty_markdown_tab_prompts_instead_of_reloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "initial\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        type_into(&mut r.app, "mine\n");
+        fs::write(&path, "agent change\n").unwrap();
+        r.check_disk_now();
+
+        assert_eq!(text(&r.app), "initial\nmine\n");
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
+        assert!(matches!(r.app.tab().disk, Some(Banner::DiskChanged)));
+    }
+
+    #[test]
+    fn editor_reload_ask_disables_silent_reload_and_hot_reloads_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("b.md");
+        let config = dir.path().join("config.toml");
+        fs::write(&a, "a1\n").unwrap();
+        fs::write(&b, "b1\n").unwrap();
+        fs::write(&config, "[editor]\nreload = \"ask\"\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(a.clone()));
+        r.app.request_open(b.clone());
+        r.settle();
+        r.app.apply_settings_from(Some(&config), |_| None);
+        assert!(r.app.error.is_none());
+        assert_eq!(r.app.settings.reload, config::ReloadMode::Ask);
+
+        // Active clean tab (b.md) prompts instead of silently reloading.
+        fs::write(&b, "b2\n").unwrap();
+        r.check_disk_now();
+        assert_eq!(text(&r.app), "b1\n");
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
+        assert!(matches!(r.app.tab().disk, Some(Banner::DiskChanged)));
+
+        // Background clean tab (a.md) is marked DiskChanged and shows banner when selected.
+        fs::write(&a, "a2\n").unwrap();
+        r.check_disk_now();
+        assert_eq!(tab_text(&r.app, 0), "a1\n");
+        assert!(matches!(r.app.tabs[0].disk, Some(Banner::DiskChanged)));
+        assert!(r.app.tabs[0].banner.is_none());
+        r.click_tab("a.md");
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
+        assert_eq!(text(&r.app), "a1\n");
+
+        // Acknowledge so tab 0 is clean with no pending banner before testing bad config.
+        r.app.reload();
+        assert_eq!(text(&r.app), "a2\n");
+        assert!(r.app.tab().banner.is_none());
+
+        // Bad value in config.toml sets an error and preserves the previous Ask setting.
+        fs::write(&config, "[editor]\nreload = \"never\"\n").unwrap();
+        r.app.apply_settings_from(Some(&config), |_| None);
+        assert!(
+            r.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("editor.reload")),
+            "{:?}",
+            r.app.error
+        );
+        assert_eq!(r.app.settings.reload, config::ReloadMode::Ask);
+
+        fs::write(&a, "a3\n").unwrap();
+        r.check_disk_now();
+        assert_eq!(text(&r.app), "a2\n");
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
+
+        // Switching back to "auto" clears the config error and re-enables silent reload.
+        r.app.reload();
+        assert_eq!(text(&r.app), "a3\n");
+        fs::write(&config, "[editor]\nreload = \"auto\"\n").unwrap();
+        r.app.apply_settings_from(Some(&config), |_| None);
+        assert!(r.app.error.is_none());
+        assert_eq!(r.app.settings.reload, config::ReloadMode::Auto);
+
+        fs::write(&a, "a4\n").unwrap();
+        r.check_disk_now();
+        assert_eq!(text(&r.app), "a4\n");
+        assert!(r.app.tab().banner.is_none());
+        assert!(r.app.tab().disk.is_none());
+    }
+
+    #[test]
+    fn active_clean_markdown_tab_does_not_reload_silently_during_ime_preedit() {
+        let preedit = || {
+            egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "にほ".into(),
+                active_range_chars: None,
+            })
+        };
+
+        // Code pane preedit blocks silent reload.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("code.md");
+            fs::write(&path, "initial\n").unwrap();
+
+            let mut r = Run::new(dir.path(), Some(path.clone()));
+            r.app.tab_mut().code.request_focus(&r.ctx);
+            r.frame(vec![]);
+            assert!(r.app.tab().code.has_focus(&r.ctx));
+
+            r.frame(vec![preedit()]);
+            assert!(r.app.tab().is_composing());
+            assert!(!r.app.tab().doc.is_dirty());
+
+            fs::write(&path, "agent change\n").unwrap();
+            r.check_disk_now();
+
+            assert_eq!(text(&r.app), "initial\n");
+            assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
+            assert!(matches!(r.app.tab().disk, Some(Banner::DiskChanged)));
+        }
+
+        // Live pane preedit blocks silent reload.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("live.md");
+            fs::write(&path, "initial\n").unwrap();
+
+            let mut r = Run::new(dir.path(), Some(path.clone()));
+            r.app.tab_mut().live().unwrap().request_focus(&r.ctx);
+            r.frame(vec![]);
+            assert!(r.app.tab().live().unwrap().has_focus(&r.ctx));
+
+            r.frame(vec![preedit()]);
+            assert!(r.app.tab().is_composing());
+            assert!(!r.app.tab().doc.is_dirty());
+
+            fs::write(&path, "agent change\n").unwrap();
+            r.check_disk_now();
+
+            assert_eq!(text(&r.app), "initial\n");
+            assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
+            assert!(matches!(r.app.tab().disk, Some(Banner::DiskChanged)));
+        }
+    }
+
+    #[test]
+    fn active_silent_reload_clamps_multibyte_crlf_bom_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bom_crlf.md");
+        fs::write(&path, b"\xEF\xBB\xBFabcdef\r\nghij\r\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        assert_eq!(text(&r.app), "abcdef\nghij\n");
+        // Byte offset 2 sits inside the first 3-byte UTF-8 scalar after rewrite.
+        r.app.jump_to(2);
+        assert_eq!(r.app.tab().code.selection().head, 2);
+        assert_eq!(r.app.tab().live().unwrap().selection().head, 2);
+
+        fs::write(&path, "\u{FEFF}あい\r\nう\r\n").unwrap();
+        r.check_disk_now();
+        r.settle();
+
+        let reloaded = text(&r.app);
+        assert_eq!(reloaded, "あい\nう\n");
+        assert!(r.app.tab().banner.is_none());
+        assert!(r.app.tab().disk.is_none());
+
+        let code_head = r.app.tab().code.selection().head;
+        let live_head = r.app.tab().live().unwrap().selection().head;
+        assert!(reloaded.is_char_boundary(code_head));
+        assert!(reloaded.is_char_boundary(live_head));
+        assert_eq!(code_head, 0);
+        assert_eq!(live_head, 0);
+    }
+
+    #[test]
+    fn active_deleted_markdown_tab_does_not_reload_silently_when_recreated_without_dismiss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone.md");
+        fs::write(&path, "original\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        fs::remove_file(&path).unwrap();
+        r.check_disk_now();
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskMissing)));
+        assert!(matches!(r.app.tab().disk, Some(Banner::DiskMissing)));
+
+        fs::write(&path, "recreated\n").unwrap();
+        r.check_disk_now();
+        assert_eq!(text(&r.app), "original\n");
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
+        assert!(matches!(r.app.tab().disk, Some(Banner::DiskChanged)));
     }
 }
