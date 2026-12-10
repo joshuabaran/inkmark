@@ -1277,7 +1277,7 @@ mod tests {
             .remove("Hack")
             .expect("egui default fonts include Hack");
         let mut db = fontdb::Database::new();
-        db.load_font_data(font_data.font.as_ref().as_ref().to_vec());
+        db.load_font_data(font_data.bytes().to_vec());
         let family_name = db
             .faces()
             .next()
@@ -1791,7 +1791,7 @@ mod tests {
                 AttrsList::new(&r.attrs(FontStyle::default())),
                 Shaping::Advanced,
             );
-            let raw_w = layout(
+            let raw_lines = layout(
                 &mut raw,
                 &mut fonts.borrow_mut().font_system,
                 sans,
@@ -1799,11 +1799,17 @@ mod tests {
                 1.0,
                 false,
                 None,
-            )
-            .iter()
-            .flat_map(|l| l.glyphs.iter())
-            .map(|g| g.x + g.w)
-            .fold(0.0f32, f32::max);
+            );
+            assert_eq!(
+                raw_lines.len(),
+                1,
+                "unwrapped U+180E sample should lay out on one line"
+            );
+            let raw_w = raw_lines[0]
+                .glyphs
+                .iter()
+                .map(|g| g.x + g.w)
+                .fold(0.0f32, f32::max);
             assert!(
                 (got_w - raw_w).abs() < 0.5,
                 "U+180E width {got_w} diverged from raw cosmic-text {raw_w}"

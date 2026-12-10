@@ -17,6 +17,7 @@ unicode-width.workspace = true
 criterion.workspace = true
 inkmark-bench.workspace = true
 eframe.workspace = true
+egui = { workspace = true, features = ["default_fonts"] }
 
 [features]
 # Lets the spike example run on the glow renderer (`--features glow -- --glow`).

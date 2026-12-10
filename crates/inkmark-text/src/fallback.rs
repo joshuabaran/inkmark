@@ -884,7 +884,7 @@ mod tests {
             .remove("Hack")
             .expect("egui default fonts include Hack");
         let mut db = fontdb::Database::new();
-        db.load_font_data(font_data.font.as_ref().as_ref().to_vec());
+        db.load_font_data(font_data.bytes().to_vec());
         let expected_families: Vec<String> = db
             .faces()
             .next()
