@@ -298,6 +298,8 @@ pub struct LiveView {
     preedit: String,
     /// Per-pane minimap toggle; survives mode switches with the view.
     pub show_minimap: bool,
+    /// Whether leaving an edited table re-pads its columns.
+    pub format_tables_on_leave: bool,
     /// The caret moved since the last edit: start a new undo step.
     seal_undo: bool,
     /// A short explanation for a key that did nothing, for the status bar.
@@ -365,6 +367,7 @@ impl LiveView {
             dragging: false,
             preedit: String::new(),
             show_minimap: true,
+            format_tables_on_leave: false,
             seal_undo: false,
             hint: None,
             follow: None,
@@ -2749,8 +2752,13 @@ impl LiveView {
 
     /// Notices the caret leaving a table whose text it changed (edits
     /// undone don't count) and re-pads that table, as an undo step of its
-    /// own. A table only moved through is left as it is.
+    /// own, when `format_tables_on_leave` is enabled. A table only moved
+    /// through is left as it is.
     fn repad_left_table(&mut self, doc: &mut Document, state: &mut ParseState) {
+        if !self.format_tables_on_leave {
+            self.table_visit = None;
+            return;
+        }
         // Only while this pane has the keyboard: a caret mirrored from the
         // code pane, and edits made there, aren't the live pane's.
         if !self.focused {
@@ -4991,6 +4999,7 @@ mod tests {
             }
             view.sync(&doc, false);
             view.focused = true;
+            view.format_tables_on_leave = true;
 
             view.selection = Selection::caret(src.find('1').unwrap());
             view.repad_left_table(&mut doc, &mut state);

@@ -623,6 +623,40 @@ mod tests {
     }
 
     #[test]
+    fn open_and_save_without_edits_is_byte_identical() {
+        let cases: &[(&str, &[u8])] = &[
+            ("lf.md", b"# Title\n\nParagraph with UTF-8: caf\xC3\xA9.\n"),
+            ("crlf.md", b"# Title\r\n\r\nParagraph.\r\n"),
+            ("bom_lf.md", b"\xEF\xBB\xBF# Title\n\nBody\n"),
+            ("bom_crlf.md", b"\xEF\xBB\xBF# Title\r\n\r\nBody\r\n"),
+            ("no_trailing_nl.md", b"# Title\n\nNo newline at EOF"),
+            (
+                "irregular_table.md",
+                b"Intro.\n\n| a |   b   |\n|---|-------|\n| c |  d |\n\nAfter.\n",
+            ),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, raw) in cases {
+            let path = dir.path().join(name);
+            std::fs::write(&path, raw).unwrap();
+
+            let mut doc = Document::open(&path).unwrap();
+            assert!(
+                !doc.is_dirty(),
+                "{name}: freshly opened doc should be clean"
+            );
+            doc.save().unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap().as_slice(),
+                *raw,
+                "{name}: open + save without edits must be byte-identical"
+            );
+            assert_eq!(doc.disk_status().unwrap(), DiskStatus::Unchanged);
+        }
+    }
+
+    #[test]
     fn changes_report_line_deltas() {
         let mut doc = Document::from_text("one\ntwo\nthree\n");
         let before = doc.epoch();

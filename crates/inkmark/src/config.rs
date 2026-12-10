@@ -1,5 +1,5 @@
 //! inkmark's settings file, `$XDG_CONFIG_HOME/inkmark/config.toml`, and the
-//! system fonts it falls back to. It sets fonts and key bindings:
+//! system fonts it falls back to. It sets fonts, editor options, and key bindings:
 //!
 //! ```toml
 //! [font]
@@ -7,6 +7,9 @@
 //! text = "Inter"            # live pane; default: fontconfig's sans-serif
 //! code_size = 14            # points
 //! text_size = 16
+//!
+//! [editor]
+//! format_tables_on_leave = false # re-pad an edited table when leaving it in the live pane
 //!
 //! [keys]
 //! bold = "Ctrl+B"           # one chord, or a list; [] unbinds
@@ -31,6 +34,8 @@ pub struct Settings {
     pub text_font: Option<String>,
     pub code_size: Option<f32>,
     pub text_size: Option<f32>,
+    /// Whether leaving an edited table in the live pane re-pads its columns.
+    pub format_tables_on_leave: bool,
     /// Effective chords: defaults, with the `[keys]` entries that parsed.
     pub keys: KeyMap,
     /// Unknown actions, bad chords, conflicts, and desktop-key warnings.
@@ -39,19 +44,34 @@ pub struct Settings {
 }
 
 /// Parses config.toml. Unknown keys are ignored, so older inkmarks read
-/// newer files; a wrong type in `[font]` is an error naming the key. A
-/// problem in `[keys]` is recorded on [`Settings::key_problems`] and that
-/// entry keeps its default.
+/// newer files; a wrong type in `[font]` or `[editor]` is an error naming the
+/// key. A problem in `[keys]` is recorded on [`Settings::key_problems`] and
+/// that entry keeps its default.
 pub fn parse(text: &str) -> Result<Settings, String> {
     let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let mut settings = Settings::default();
     if let Some(font) = table.get("font") {
         apply_font(&mut settings, font)?;
     }
+    if let Some(editor) = table.get("editor") {
+        apply_editor(&mut settings, editor)?;
+    }
     if let Some(keys) = table.get("keys") {
         apply_keys(&mut settings, keys);
     }
     Ok(settings)
+}
+
+fn apply_editor(settings: &mut Settings, editor: &toml::Value) -> Result<(), String> {
+    let editor = editor
+        .as_table()
+        .ok_or("[editor] must be a table".to_owned())?;
+    if let Some(value) = editor.get("format_tables_on_leave") {
+        settings.format_tables_on_leave = value
+            .as_bool()
+            .ok_or("editor.format_tables_on_leave must be a boolean".to_owned())?;
+    }
+    Ok(())
 }
 
 fn apply_font(settings: &mut Settings, font: &toml::Value) -> Result<(), String> {
@@ -325,5 +345,29 @@ mod tests {
         let (text, problems) = list_keys_from(Err("permission denied".into()));
         assert_eq!(parse(&text).unwrap().keys, KeyMap::builtin());
         assert!(problems[0].contains("permission denied"));
+    }
+
+    #[test]
+    fn editor_settings_parse() {
+        assert!(!Settings::default().format_tables_on_leave);
+        assert!(!parse("").unwrap().format_tables_on_leave);
+
+        let enabled = parse("[editor]\nformat_tables_on_leave = true\n").unwrap();
+        assert!(enabled.format_tables_on_leave);
+
+        let disabled = parse("[editor]\nformat_tables_on_leave = false\n").unwrap();
+        assert!(!disabled.format_tables_on_leave);
+
+        let unknown = parse("[editor]\nfuture_flag = 42\n").unwrap();
+        assert!(!unknown.format_tables_on_leave);
+
+        assert_eq!(
+            parse("editor = 1\n").unwrap_err(),
+            "[editor] must be a table"
+        );
+        assert_eq!(
+            parse("[editor]\nformat_tables_on_leave = \"yes\"\n").unwrap_err(),
+            "editor.format_tables_on_leave must be a boolean"
+        );
     }
 }
