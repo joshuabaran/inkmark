@@ -190,7 +190,7 @@ pub fn highlight_line_into(
     if slice.is_empty() {
         return state;
     }
-    match lang {
+    let next = match lang {
         Language::Json => highlight_json(slice, state, out),
         Language::Yaml => highlight_yaml(slice, out),
         Language::Toml => highlight_toml(slice, state, out),
@@ -210,6 +210,13 @@ pub fn highlight_line_into(
         | Language::CFamily
         | Language::Ruby
         | Language::Lua => highlight_code(lang, slice, state, out),
+    };
+    if limit < line.len() {
+        // Line was truncated at MAX_HIGHLIGHT_LINE_BYTES; do not carry an
+        // unclosed multi-line state whose closer may sit in the unscanned tail.
+        LineState::Normal
+    } else {
+        next
     }
 }
 
@@ -1480,34 +1487,37 @@ fn highlight_mdx(
 ) -> LineState {
     let bytes = line.as_bytes();
     let len = bytes.len();
+    let mut i = 0;
     if state == LineState::HtmlComment {
         let (end, next) = scan_html_comment(bytes, 0);
         if end > 0 {
             out.push((0..end, TokenKind::Comment));
         }
+        i = end;
         state = next;
         if state != LineState::Normal {
             return state;
         }
     }
-    let ws = skip_ws(bytes, 0);
-    if ws >= len {
-        return LineState::Normal;
-    }
-    let rest = &line[ws..];
-    if rest.starts_with('#') {
-        out.push((ws..len, TokenKind::Heading));
-        return LineState::Normal;
-    }
-    if rest.starts_with("```") || rest.starts_with("~~~") {
-        out.push((ws..len, TokenKind::Punctuation));
-        return LineState::Normal;
-    }
-    if rest.starts_with("import ") || rest.starts_with("export ") {
-        return highlight_code(Language::JsTs, line, LineState::Normal, out);
+    if i == 0 {
+        let ws = skip_ws(bytes, 0);
+        if ws >= len {
+            return LineState::Normal;
+        }
+        let rest = &line[ws..];
+        if rest.starts_with('#') {
+            out.push((ws..len, TokenKind::Heading));
+            return LineState::Normal;
+        }
+        if rest.starts_with("```") || rest.starts_with("~~~") {
+            out.push((ws..len, TokenKind::Punctuation));
+            return LineState::Normal;
+        }
+        if rest.starts_with("import ") || rest.starts_with("export ") {
+            return highlight_code(Language::JsTs, line, LineState::Normal, out);
+        }
     }
     // Inline JSX tags, HTML comments, and inline code spans
-    let mut i = 0;
     while i < len {
         if bytes[i] == b'`' {
             let start = i;
@@ -1903,7 +1913,7 @@ fn scan_block_comment(
             depth = depth.saturating_add(1);
             i += 2;
         } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            depth -= 1;
+            depth = depth.saturating_sub(1);
             i += 2;
             if depth == 0 {
                 return (i, LineState::Normal);
@@ -2250,5 +2260,46 @@ mod tests {
             let (spans, _) = highlight_line(lang, line, LineState::Normal);
             assert_valid_spans(line, &spans);
         }
+    }
+
+    #[test]
+    fn resumed_mdx_html_comment_does_not_overlap_and_scans_tail() {
+        let line = "<div>still --> after <Card />";
+        let (spans, next) = highlight_line(Language::Mdx, line, LineState::HtmlComment);
+        assert_eq!(next, LineState::Normal);
+        assert_valid_spans(line, &spans);
+        assert_eq!(spans[0], (0..14, TokenKind::Comment));
+        // JSX tag after the closed comment is still highlighted without overlap.
+        assert!(
+            spans
+                .iter()
+                .any(|(r, k)| &line[r.clone()] == "Card" && *k == TokenKind::Type)
+        );
+    }
+
+    #[test]
+    fn truncated_line_closer_past_16kib_does_not_taint_following_lines() {
+        let long = format!("/* {} */ code", "a".repeat(20_000));
+        let (spans, next) = highlight_line(Language::Rust, &long, LineState::Normal);
+        assert_valid_spans(&long, &spans);
+        assert_eq!(next, LineState::Normal);
+
+        let follow = "let y = 1;";
+        let (spans2, next2) = highlight_line(Language::Rust, follow, next);
+        assert_valid_spans(follow, &spans2);
+        assert_eq!(next2, LineState::Normal);
+        assert!(
+            spans2
+                .iter()
+                .any(|(r, k)| &follow[r.clone()] == "let" && *k == TokenKind::Keyword)
+        );
+    }
+
+    #[test]
+    fn block_comment_depth_zero_does_not_underflow() {
+        let (spans, next) =
+            highlight_line(Language::Rust, "*/ let x = 1;", LineState::BlockComment(0));
+        assert_valid_spans("*/ let x = 1;", &spans);
+        assert_eq!(next, LineState::Normal);
     }
 }

@@ -442,6 +442,14 @@ mod tests {
             ("list_marker", t.list_marker, 3.0),
             ("error", t.error, 4.5),
             ("hint", t.hint, 3.0),
+            ("syn_keyword", t.syn_keyword, 4.5),
+            ("syn_string", t.syn_string, 4.5),
+            ("syn_comment", t.syn_comment, 3.0),
+            ("syn_number", t.syn_number, 4.5),
+            ("syn_type", t.syn_type, 4.5),
+            ("syn_function", t.syn_function, 4.5),
+            ("syn_property", t.syn_property, 4.5),
+            ("syn_punctuation", t.syn_punctuation, 3.0),
         ];
         let mut failures = Vec::new();
         for (name, color, min) in roles {

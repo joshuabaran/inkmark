@@ -181,6 +181,10 @@ impl Builder<'_> {
                 *state = syntax::highlight_line_into(lang, part, *state, &mut tokens);
                 let mut cursor = 0;
                 for (tok, kind) in &tokens {
+                    debug_assert!(tok.start >= cursor && tok.end <= part.len());
+                    if tok.start < cursor || tok.end > part.len() || tok.is_empty() {
+                        continue;
+                    }
                     if tok.start > cursor {
                         self.push(
                             &part[cursor..tok.start],
@@ -1238,6 +1242,31 @@ mod tests {
             assert!(piece.exact);
             assert_eq!(
                 &code_seg.text[piece.display.clone()],
+                doc.slice(piece.source.clone()).as_ref()
+            );
+        }
+    }
+
+    #[test]
+    fn fenced_mdx_resumed_html_comment_reproduces_exact_source_bytes() {
+        let src = "```mdx\n<!-- open\n<div>still --> after\n```\n";
+        let doc = Document::from_text(src);
+        let out = inkmark_parse::GfmParser.parse(src);
+        let leaf = out.blocks.leaves_from(0).next().unwrap();
+        let theme = Theme::dark();
+        let layout = build(&doc, &out.map, &leaf, None, &theme, &[], None);
+        assert_eq!(layout.style, LeafStyle::Code);
+
+        let resumed = layout
+            .segments
+            .iter()
+            .find(|s| s.text.contains("still"))
+            .expect("resumed comment line");
+        assert_eq!(resumed.text, "<div>still --> after");
+        for piece in &resumed.pieces {
+            assert!(piece.exact);
+            assert_eq!(
+                &resumed.text[piece.display.clone()],
                 doc.slice(piece.source.clone()).as_ref()
             );
         }
