@@ -112,11 +112,13 @@ with `INKMARK_RENDERER=glow` to use OpenGL.
 ## Use
 
 ```sh
-inkmark --help        # usage; inkmark --version prints the version
-inkmark --list-keys   # the key bindings below, as config.toml
-inkmark notes.md      # browses that file's folder; a missing path is a new file there
-inkmark ~/notes       # browses the folder, with nothing open
-inkmark               # browses the current directory and shows recent files
+inkmark --help             # usage; inkmark --version prints the version
+inkmark --list-keys        # the key bindings below, as config.toml
+inkmark notes.md           # browses that file's folder; a missing path is a new file there
+inkmark a.md b.md cfg.json # opens all files as pinned tabs in order, browsing a.md's folder
+inkmark ~/notes a.md b.md  # browses ~/notes and opens a.md and b.md
+inkmark ~/notes            # browses the folder, with nothing open
+inkmark                    # browses the current directory and shows recent files
 ```
 
 | Keys | Action |
@@ -239,8 +241,11 @@ fold.
 The sidebar sits to the left of the panes. Its buttons are ↑ up to the
 parent folder, ↗ to open a folder, ↻ to re-read the folders that are
 expanded, + for a new note, ⊞ for a new folder, and ∗ to search. Each one
-has a tooltip. **All files** stays words. Checking it lists names that start
-with a dot and files that are not Markdown. Structured text and config files
+has a tooltip. **All files** stays words. Without it, the sidebar shows Markdown files
+(`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdc`), regular folders, and agent
+config folders (`.claude`, `.cursor`, `.github`), while hiding other
+dot-entries such as `.git`. Checking it lists all dot-files, dot-folders,
+and non-Markdown files. Structured text and config files
 (`.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, `.mdx`) open in an editable
 single-pane code tab with Save, Save As, Replace, `[editor] reload`, and crash
 recovery, without changing your Markdown split/live mode. Other plain-text data
@@ -338,8 +343,8 @@ position. Unsaved edits are copied to `$XDG_STATE_HOME/inkmark/recovery/`
 a few seconds after the last edit without touching your file; on restart,
 if a swap differs from disk, a banner offers to restore it or keep the
 file on disk (untitled drafts offer **Keep** or **Discard**), and saving
-or discarding deletes the swap. A file named on the
-command line opens beside them. Ctrl+Shift+T reopens the tab closed most
+or discarding deletes the swap. Files named on the command line open beside them in order, with the first
+file active. Ctrl+Shift+T reopens the tab closed most
 recently. An open read-only tab also reloads silently on external changes
 up to 4 MiB (including after the file is deleted and recreated) and keeps
 its caret and scroll line; larger changes prompt to reload. A missing
