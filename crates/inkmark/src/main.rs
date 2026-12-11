@@ -105,6 +105,14 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comm
     Ok(Command::Run(paths))
 }
 
+fn push_distinct_errors(errors: &mut Vec<String>, message: &str) {
+    for part in message.split(". ") {
+        if !part.is_empty() && !errors.iter().any(|existing| existing == part) {
+            errors.push(part.to_owned());
+        }
+    }
+}
+
 fn main() -> eframe::Result {
     let start = Instant::now();
     let paths = match parse_args(std::env::args_os().skip(1)) {
@@ -880,30 +888,28 @@ impl App {
         // banner. Keep session and per-file errors distinct so none is lost.
         let mut errors = Vec::new();
         if let Some(earlier) = app.error.take() {
-            errors.push(earlier);
+            push_distinct_errors(&mut errors, &earlier);
         }
+        let mut first_opened = None;
         if let Launch::Files { files, .. } = &launch {
-            let mut first_opened = None;
             for file in files {
                 app.error = None;
                 if app.open_tab_checked(file.clone(), true).is_ok() {
                     if first_opened.is_none() {
                         first_opened = Some(app.tab().id);
                     }
-                } else if let Some(err) = app.error.take()
-                    && !errors.contains(&err)
-                {
-                    errors.push(err);
+                } else if let Some(err) = app.error.take() {
+                    push_distinct_errors(&mut errors, &err);
                 }
-            }
-            if let Some(id) = first_opened
-                && let Some(index) = app.tabs.iter().position(|tab| tab.id == id)
-            {
-                app.activate(index);
             }
         }
         if restore {
             app.restore_recovery();
+        }
+        if let Some(id) = first_opened
+            && let Some(index) = app.tabs.iter().position(|tab| tab.id == id)
+        {
+            app.activate(index);
         }
         if matches!(launch, Launch::Folder { .. })
             && !explicit_args
@@ -912,10 +918,8 @@ impl App {
         {
             app.recent_list = Some(0);
         }
-        if let Some(later) = app.error.take()
-            && !errors.contains(&later)
-        {
-            errors.push(later);
+        if let Some(later) = app.error.take() {
+            push_distinct_errors(&mut errors, &later);
         }
         if !errors.is_empty() {
             app.error = Some(errors.join(". "));
@@ -9099,6 +9103,19 @@ mod tests {
                 .unwrap_err()
                 .contains("--frobnicate")
         );
+        assert!(
+            parse(&["notes.md", "--frobnicate"])
+                .unwrap_err()
+                .contains("--frobnicate")
+        );
+        assert_eq!(
+            parse(&["a.md", "--", "-b.md", "--"]),
+            Ok(Command::Run(vec![
+                "a.md".into(),
+                "-b.md".into(),
+                "--".into()
+            ]))
+        );
     }
 
     #[test]
@@ -14672,5 +14689,65 @@ mod tests {
                 ".github".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn multi_file_startup_handles_read_errors_error_dedup_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_first = dir.path().join("bad-first.md");
+        let bad_session = dir.path().join("bad-session.md");
+        let good_second = dir.path().join("good-second.md");
+        let good_third = dir.path().join("good-third.md");
+        fs::write(&bad_first, [0xff, 0xfe, 0x00]).unwrap();
+        fs::write(&bad_session, [0xff, 0xfe, 0x00]).unwrap();
+        fs::write(&good_second, "# Second\n").unwrap();
+        fs::write(&good_third, "# Third\n").unwrap();
+
+        let mut draft = Run::new(dir.path(), None);
+        draft.settle();
+        draft.frame(vec![egui::Event::Text("unsaved draft".into())]);
+        draft.app.flush_recovery_now();
+        drop(draft);
+
+        session_tabs::save(
+            &dir.path().join("tabs"),
+            &session_tabs::Session {
+                active: 0,
+                tabs: vec![
+                    session_tabs::StoredTab {
+                        path: bad_first.clone(),
+                        preview: false,
+                        caret: 0,
+                        scroll_line: 0,
+                        scroll_frac: 0.0,
+                    },
+                    session_tabs::StoredTab {
+                        path: bad_session.clone(),
+                        preview: false,
+                        caret: 0,
+                        scroll_line: 0,
+                        scroll_frac: 0.0,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let run = Run::new(
+            dir.path(),
+            vec![bad_first.clone(), good_second.clone(), good_third.clone()],
+        );
+
+        assert_eq!(run.app.tab().doc.path(), Some(good_second.as_path()));
+        let paths: Vec<Option<&Path>> = run.app.tabs.iter().map(|tab| tab.doc.path()).collect();
+        assert!(paths.contains(&Some(good_second.as_path())));
+        assert!(paths.contains(&Some(good_third.as_path())));
+        assert!(run.app.tabs.iter().any(|tab| tab.recovery.is_some()));
+
+        let err = run.app.error.as_deref().expect("startup errors reported");
+        let bad_first_name = bad_first.display().to_string();
+        let bad_session_name = bad_session.display().to_string();
+        assert_eq!(err.matches(&bad_first_name).count(), 1);
+        assert_eq!(err.matches(&bad_session_name).count(), 1);
     }
 }

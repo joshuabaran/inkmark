@@ -370,6 +370,26 @@ fn the_root_follows_a_file_a_folder_a_missing_path_or_no_argument() {
         ),
         Err("only one folder can be opened".into())
     );
+    let dangling = cwd.join("dangling.md");
+    symlink("missing-target.md", &dangling).unwrap();
+    assert_eq!(
+        choose_root(std::slice::from_ref(&dangling), cwd),
+        Ok(Launch::Files {
+            root: cwd.to_path_buf(),
+            files: vec![dangling],
+        })
+    );
+    assert_eq!(
+        choose_root(&[PathBuf::from("notes"), PathBuf::from("notes")], cwd),
+        Err("only one folder can be opened".into())
+    );
+    assert_eq!(
+        choose_root(&[PathBuf::from("notes.md")], Path::new("")),
+        Ok(Launch::Files {
+            root: PathBuf::new(),
+            files: vec![PathBuf::from("notes.md")],
+        })
+    );
     // No argument is the current directory even when a relative file would
     // have used that same directory as its parent.
     assert!(matches!(
@@ -442,12 +462,17 @@ fn mdc_and_agent_dot_folders_are_visible_without_show_all() {
         .collect();
     assert_eq!(walked_file_case, vec!["note.md".to_string()]);
 
+    let outside = tempfile::tempdir().unwrap();
+    touch(&outside.path().join("secret.md"));
+    touch(&outside.path().join("secret.mdc"));
+
     let link_case = tempfile::tempdir().unwrap();
     let target_dir = link_case.path().join("agent-config");
     fs::create_dir(&target_dir).unwrap();
     touch(&target_dir.join("prompt.mdc"));
     symlink("agent-config", link_case.path().join(".claude")).unwrap();
     symlink("missing", link_case.path().join(".cursor")).unwrap();
+    symlink(outside.path(), link_case.path().join(".github")).unwrap();
     let listed_links: Vec<_> = list_dir(link_case.path(), false, None)
         .unwrap()
         .into_iter()
@@ -455,8 +480,18 @@ fn mdc_and_agent_dot_folders_are_visible_without_show_all() {
         .collect();
     assert_eq!(
         listed_links,
-        vec![".claude".to_string(), "agent-config".to_string()]
+        vec![
+            ".claude".to_string(),
+            ".github".to_string(),
+            "agent-config".to_string(),
+        ]
     );
+    let walked_links: Vec<_> = walk_notes(link_case.path(), false, None)
+        .unwrap()
+        .into_iter()
+        .map(|note| note.relative)
+        .collect();
+    assert_eq!(walked_links, vec!["agent-config/prompt.mdc".to_string()]);
 }
 
 #[test]
