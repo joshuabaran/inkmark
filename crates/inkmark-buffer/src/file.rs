@@ -170,10 +170,7 @@ impl DiskStamp {
 /// on the open fd that it is a regular file within `max_bytes`, clears
 /// `O_NONBLOCK`, reads through a bounded reader, and returns the bytes together
 /// with the `DiskStamp` from that same fd.
-pub(crate) fn read_regular_bounded(
-    path: &Path,
-    max_bytes: u64,
-) -> io::Result<(Vec<u8>, DiskStamp)> {
+pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, DiskStamp)> {
     use std::os::unix::fs::OpenOptionsExt;
 
     // Pre-check avoids open(2) side effects on device nodes while the post-open

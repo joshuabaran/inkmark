@@ -63,6 +63,7 @@ mod sidebar;
 
 const USAGE: &str = "\
 Usage: inkmark [FILE... | FOLDER]
+       inkmark --export-html <INPUT> [-o <OUTPUT>]
 
   FILE...  open one or more files beside the restored tabs, browsing
            the first file's folder (a missing path becomes a new file)
@@ -72,37 +73,208 @@ Usage: inkmark [FILE... | FOLDER]
             browsing the current directory)
 
 Options:
-  -h, --help     show this help
-  -V, --version  show the version
-  --list-keys    print key bindings, as config.toml
-  --             treat what follows as a path, even if it starts with -";
+  --export-html <INPUT>  export Markdown to standalone HTML (- reads stdin)
+  -o, --output <OUTPUT>  write exported HTML to OUTPUT (- or omitted: stdout)
+  -h, --help             show this help
+  -V, --version          show the version
+  --list-keys            print key bindings, as config.toml
+  --                     treat what follows as a path, even if it starts with -";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Run(Vec<PathBuf>),
+    ExportHtml {
+        input: PathBuf,
+        output: Option<PathBuf>,
+    },
     Help,
     Version,
     ListKeys,
 }
 
 fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, String> {
+    let mut iter = args.into_iter();
     let mut paths = Vec::new();
+    let mut export_input: Option<PathBuf> = None;
+    let mut export_output: Option<PathBuf> = None;
     let mut options_done = false;
-    for arg in args {
+    while let Some(arg) = iter.next() {
         let text = arg.to_str().unwrap_or_default();
-        match text {
-            "--" if !options_done => options_done = true,
-            "-h" | "--help" if !options_done => return Ok(Command::Help),
-            "-V" | "--version" if !options_done => return Ok(Command::Version),
-            "--list-keys" if !options_done => return Ok(Command::ListKeys),
-            _ if !options_done && text.starts_with('-') && text.len() > 1 => {
-                return Err(format!("unknown option {text}"));
+        if !options_done {
+            match text {
+                "--" => {
+                    options_done = true;
+                    continue;
+                }
+                "-h" | "--help" => return Ok(Command::Help),
+                "-V" | "--version" => return Ok(Command::Version),
+                "--list-keys" => return Ok(Command::ListKeys),
+                "--export-html" => {
+                    if export_input.is_some() {
+                        return Err("--export-html given more than once".to_owned());
+                    }
+                    let next = iter
+                        .next()
+                        .ok_or_else(|| "--export-html requires an input file".to_owned())?;
+                    if next
+                        .to_str()
+                        .is_some_and(|s| s.starts_with('-') && s.len() > 1)
+                    {
+                        return Err("--export-html requires an input file".to_owned());
+                    }
+                    export_input = Some(PathBuf::from(next));
+                    continue;
+                }
+                "-o" | "--output" => {
+                    if export_output.is_some() {
+                        return Err("-o/--output given more than once".to_owned());
+                    }
+                    let next = iter
+                        .next()
+                        .ok_or_else(|| "-o/--output requires an output path".to_owned())?;
+                    if next
+                        .to_str()
+                        .is_some_and(|s| s.starts_with('-') && s.len() > 1)
+                    {
+                        return Err("-o/--output requires an output path".to_owned());
+                    }
+                    export_output = Some(PathBuf::from(next));
+                    continue;
+                }
+                _ => {
+                    if let Some(val) = text.strip_prefix("--export-html=") {
+                        if export_input.is_some() {
+                            return Err("--export-html given more than once".to_owned());
+                        }
+                        if val.is_empty() {
+                            return Err("--export-html requires an input file".to_owned());
+                        }
+                        export_input = Some(PathBuf::from(val));
+                        continue;
+                    }
+                    if let Some(val) = text.strip_prefix("--output=") {
+                        if export_output.is_some() {
+                            return Err("-o/--output given more than once".to_owned());
+                        }
+                        if val.is_empty() {
+                            return Err("-o/--output requires an output path".to_owned());
+                        }
+                        export_output = Some(PathBuf::from(val));
+                        continue;
+                    }
+                    if text.starts_with('-') && text.len() > 1 {
+                        return Err(format!("unknown option {text}"));
+                    }
+                }
             }
-            _ => paths.push(PathBuf::from(arg)),
         }
+        paths.push(PathBuf::from(arg));
+    }
+
+    if let Some(input) = export_input {
+        if !paths.is_empty() {
+            return Err("unexpected extra arguments with --export-html".to_owned());
+        }
+        return Ok(Command::ExportHtml {
+            input,
+            output: export_output,
+        });
+    }
+    if export_output.is_some() {
+        return Err("-o/--output requires --export-html".to_owned());
     }
     Ok(Command::Run(paths))
+}
+
+fn same_disk_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    same_file(a, b)
+}
+
+fn export_html_from_path(input: &Path) -> Result<String, String> {
+    use inkmark_buffer::file::MAX_FILE_BYTES;
+    use std::io::Read;
+
+    let (src, base_dir, fallback_title) = if input == Path::new("-") {
+        let mut raw = Vec::new();
+        std::io::stdin()
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        if raw.len() as u64 > MAX_FILE_BYTES {
+            return Err(format!(
+                "stdin exceeds {} MiB limit",
+                MAX_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        let text = String::from_utf8(raw).map_err(|_| "stdin is not valid UTF-8".to_owned())?;
+        let cwd = std::env::current_dir().ok();
+        (text, cwd, None)
+    } else {
+        let (raw, _) = inkmark_buffer::file::read_regular_bounded(input, MAX_FILE_BYTES)
+            .map_err(|e| format!("{}: {e}", input.display()))?;
+        let text = String::from_utf8(raw)
+            .map_err(|_| format!("{}: file is not valid UTF-8", input.display()))?;
+        let base_dir = input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok());
+        let title = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned);
+        (text, base_dir, title)
+    };
+
+    let export_opts = inkmark_export::ExportOptions {
+        base_dir: base_dir.as_deref(),
+        fallback_title: fallback_title.as_deref(),
+        ..Default::default()
+    };
+    Ok(inkmark_export::export_html_document(
+        &src,
+        &export_opts,
+        &inkmark_export::HtmlOptions::default(),
+    ))
+}
+
+fn run_cli_export_html(input: &Path, output: Option<&Path>) -> Result<(), String> {
+    use std::io::Write;
+
+    if input != Path::new("-")
+        && let Some(out) = output
+        && out != Path::new("-")
+        && same_disk_file(input, out)
+    {
+        return Err(format!(
+            "{}: refusing to overwrite input file",
+            out.display()
+        ));
+    }
+
+    let html = export_html_from_path(input)?;
+    match output {
+        Some(out) if out != Path::new("-") => {
+            inkmark_buffer::file::write_atomic(out, |w| w.write_all(html.as_bytes()))
+                .map(|_| ())
+                .map_err(|e| format!("{}: {e}", out.display()))
+        }
+        _ => {
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(html.as_bytes())
+                .and_then(|()| stdout.flush())
+                .map_err(|e| format!("failed to write stdout: {e}"))
+        }
+    }
 }
 
 fn push_distinct_errors(errors: &mut Vec<String>, message: &str) {
@@ -117,6 +289,13 @@ fn main() -> eframe::Result {
     let start = Instant::now();
     let paths = match parse_args(std::env::args_os().skip(1)) {
         Ok(Command::Run(paths)) => paths,
+        Ok(Command::ExportHtml { input, output }) => {
+            if let Err(message) = run_cli_export_html(&input, output.as_deref()) {
+                eprintln!("inkmark: {message}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Ok(Command::Help) => {
             println!("inkmark {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -264,6 +443,10 @@ enum DialogKind {
     /// Save As for this tab. The picker outlives the tab that was on screen
     /// when it opened.
     SaveAs(u64),
+    ExportHtml {
+        tab_id: u64,
+        default_name: String,
+    },
     Folder,
     /// Pick the folder to move this file or folder into.
     MoveTo(PathBuf),
@@ -273,6 +456,7 @@ enum DialogResult {
     Open(Option<PathBuf>),
     /// The tab that opened Save As, and the path it chose.
     SaveAs(u64, Option<PathBuf>),
+    ExportHtml(u64, Option<PathBuf>),
     Folder(Option<PathBuf>),
     MoveTo(PathBuf, Option<PathBuf>),
 }
@@ -554,6 +738,7 @@ struct App {
     #[cfg(test)]
     opened_urls: Vec<String>,
     dialog: Option<Receiver<DialogResult>>,
+    export_task: Option<Receiver<Result<String, String>>>,
     confirm: Option<Confirm>,
     after_save: Option<AfterSave>,
     close_allowed: bool,
@@ -820,6 +1005,7 @@ impl App {
             #[cfg(test)]
             opened_urls: Vec::new(),
             dialog: None,
+            export_task: None,
             confirm: None,
             after_save: None,
             close_allowed: false,
@@ -1947,6 +2133,16 @@ impl App {
                         .set_file_name("untitled.md")
                         .save_file(),
                 ),
+                DialogKind::ExportHtml {
+                    tab_id,
+                    default_name,
+                } => DialogResult::ExportHtml(
+                    tab_id,
+                    dialog
+                        .add_filter("HTML", &["html", "htm"])
+                        .set_file_name(&default_name)
+                        .save_file(),
+                ),
                 DialogKind::Folder => DialogResult::Folder(dialog.pick_folder()),
                 DialogKind::MoveTo(path) => {
                     let folder = dialog.set_title("Move to…").pick_folder();
@@ -1969,6 +2165,8 @@ impl App {
             // Edits may have been made while the dialog was up.
             Ok(DialogResult::Open(Some(path))) => self.request_open(path),
             Ok(DialogResult::SaveAs(id, Some(path))) => self.finish_save_as(id, path),
+            Ok(DialogResult::ExportHtml(id, Some(path))) => self.finish_export_html(id, path),
+            Ok(DialogResult::ExportHtml(_, None)) => {}
             Ok(DialogResult::Folder(Some(path))) => {
                 self.browser.set_root(path);
                 // The picker can be opened while the sidebar is hidden.
@@ -2000,6 +2198,129 @@ impl App {
             self.activate(index);
         }
         self.save_as(path);
+    }
+
+    fn begin_export_html(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        if self.tab().is_plain_text() {
+            self.show_hint("HTML export is for Markdown files");
+            return;
+        }
+        let default_name = self
+            .tab()
+            .doc
+            .path()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "untitled.html".to_owned(), |s| format!("{s}.html"));
+        let tab_id = self.tab().id;
+        self.spawn_dialog(DialogKind::ExportHtml {
+            tab_id,
+            default_name,
+        });
+    }
+
+    fn finish_export_html(&mut self, id: u64, path: PathBuf) {
+        let Some(index) = self.index_of_tab(id) else {
+            return;
+        };
+        if self.tabs[index].is_plain_text() {
+            return;
+        }
+        let doc = &self.tabs[index].doc;
+        let src = doc.slice(0..doc.len()).into_owned();
+        let base_dir = doc
+            .path()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let fallback_title = doc
+            .path()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(str::to_owned);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let export_opts = inkmark_export::ExportOptions {
+                base_dir: base_dir.as_deref(),
+                fallback_title: fallback_title.as_deref(),
+                ..Default::default()
+            };
+            let html = inkmark_export::export_html_document(
+                &src,
+                &export_opts,
+                &inkmark_export::HtmlOptions::default(),
+            );
+            let result =
+                inkmark_buffer::file::write_atomic(&path, |w| w.write_all(html.as_bytes())).map(
+                    |_| {
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    },
+                );
+            let _ = tx.send(result.map_err(|err| format!("Export HTML failed: {err}")));
+        });
+        self.export_task = Some(rx);
+    }
+
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.export_task.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => {
+                self.export_task = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Ok(Ok(name)) => {
+                self.show_hint(format!("Exported {name}"));
+            }
+            Ok(Err(message)) => {
+                self.error = Some(message);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.error = Some("Export HTML failed unexpectedly".to_owned());
+            }
+        }
+    }
+
+    fn copy_as_html(&mut self, ctx: &egui::Context) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        if self.tab().is_plain_text() {
+            self.show_hint("HTML export is for Markdown files");
+            return;
+        }
+        let doc = &self.tab().doc;
+        let src = doc.slice(0..doc.len()).into_owned();
+        let base_dir = doc
+            .path()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let fallback_title = doc
+            .path()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(str::to_owned);
+        let export_opts = inkmark_export::ExportOptions {
+            base_dir: base_dir.as_deref(),
+            fallback_title: fallback_title.as_deref(),
+            ..Default::default()
+        };
+        let html = inkmark_export::export_html_fragment(
+            &src,
+            &export_opts,
+            &inkmark_export::HtmlOptions::default(),
+        );
+        ctx.copy_text(html);
+        self.show_hint("Copied HTML");
     }
 
     /// Reads config.toml and the system fonts and applies them: config
@@ -2874,6 +3195,8 @@ impl App {
                 self.spawn_dialog(DialogKind::Open);
             }
             Action::OpenConfig => self.open_config(),
+            Action::ExportHtml => self.begin_export_html(),
+            Action::CopyHtml => self.copy_as_html(ctx),
             Action::CloseTab => self.close_tab(self.active),
             Action::ReopenTab => self.reopen_closed(),
             Action::TabNext => self.cycle_mru(true),
@@ -3408,7 +3731,7 @@ impl App {
             return;
         }
         let head = self.selection().head;
-        let (line, column, encoding, path, dirty, read_only) = {
+        let (line, column, encoding, path, dirty, read_only, is_plain_text) = {
             let tab = self.tab();
             let doc = &tab.doc;
             let line = doc.byte_to_line(head);
@@ -3423,12 +3746,17 @@ impl App {
                 path,
                 doc.is_dirty(),
                 tab.is_read_only(),
+                tab.is_plain_text(),
             )
         };
         let files_tip = binding_tip(&self.keys, Action::ToggleSidebar);
         let outline_tip = binding_tip(&self.keys, Action::ToggleOutline);
+        let export_shortcut = self.keys.shortcut_text(Action::ExportHtml);
+        let copy_html_shortcut = self.keys.shortcut_text(Action::CopyHtml);
         let mut toggle_files = false;
         let mut toggle_outline = false;
+        let mut do_export_html = false;
+        let mut do_copy_html = false;
         ui.horizontal(|ui| {
             // « and » are drawn by Hack. They sit at the outer edges.
             let files = ui
@@ -3457,6 +3785,22 @@ impl App {
                     LineEnding::CrLf => "CRLF",
                 });
                 ui.label(format!("Ln {}, Col {column}", line + 1));
+                if !is_plain_text {
+                    ui.menu_button("Export", |ui| {
+                        let export_btn =
+                            egui::Button::new("Export HTML…").shortcut_text(&export_shortcut);
+                        if ui.add(export_btn).clicked() {
+                            do_export_html = true;
+                            ui.close();
+                        }
+                        let copy_btn =
+                            egui::Button::new("Copy as HTML").shortcut_text(&copy_html_shortcut);
+                        if ui.add(copy_btn).clicked() {
+                            do_copy_html = true;
+                            ui.close();
+                        }
+                    });
+                }
                 if read_only {
                     ui.label("read-only");
                 }
@@ -3469,6 +3813,12 @@ impl App {
         if toggle_outline {
             self.layout.outline_visible = !self.layout.outline_visible;
             self.remember_layout();
+        }
+        if do_export_html {
+            self.begin_export_html();
+        }
+        if do_copy_html {
+            self.copy_as_html(&ctx);
         }
     }
 
@@ -5565,6 +5915,7 @@ impl App {
         self.note_session(&ctx);
         self.handle_shortcuts(&ctx);
         self.poll_dialog(&ctx);
+        self.poll_export(&ctx);
         self.check_disk(&ctx);
         self.guard_close(&ctx);
         // Dialogs take the keyboard before the panes see it.
@@ -14812,5 +15163,197 @@ mod tests {
         let err = run.app.open_tab_checked(nul_file, true).unwrap_err();
         assert!(matches!(err, OpenError::Binary { offset: 5 }));
         assert_eq!(run.app.tabs.len(), 2);
+    }
+
+    #[test]
+    fn parse_args_handles_export_html_and_errors() {
+        let parse = |args: &[&str]| parse_args(args.iter().map(std::ffi::OsString::from));
+
+        assert_eq!(
+            parse(&["--export-html", "doc.md"]),
+            Ok(Command::ExportHtml {
+                input: PathBuf::from("doc.md"),
+                output: None,
+            })
+        );
+        assert_eq!(
+            parse(&["--export-html=doc.md", "-o", "out.html"]),
+            Ok(Command::ExportHtml {
+                input: PathBuf::from("doc.md"),
+                output: Some(PathBuf::from("out.html")),
+            })
+        );
+        assert_eq!(
+            parse(&["--export-html", "-", "--output=-"]),
+            Ok(Command::ExportHtml {
+                input: PathBuf::from("-"),
+                output: Some(PathBuf::from("-")),
+            })
+        );
+        assert!(parse(&["-o", "out.html"]).is_err());
+        assert!(parse(&["--export-html"]).is_err());
+        assert!(parse(&["--export-html", "-o", "out.html"]).is_err());
+        assert!(parse(&["--export-html", "a.md", "b.md"]).is_err());
+        assert!(parse(&["--export-html", "a.md", "-o"]).is_err());
+        assert!(parse(&["--export-html", "a.md", "-o", "--help"]).is_err());
+    }
+
+    #[test]
+    fn cli_export_html_writes_standalone_file_and_rejects_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("dot.png");
+        // Valid 1x1 RGBA PNG.
+        const ONE_BY_ONE_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fs::write(&png_path, ONE_BY_ONE_PNG).unwrap();
+
+        let md_path = dir.path().join("note.md");
+        fs::write(
+            &md_path,
+            "# Report\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n$x^2$\n\n![dot](dot.png)\n",
+        )
+        .unwrap();
+        let out_path = dir.path().join("note.html");
+
+        run_cli_export_html(&md_path, Some(&out_path)).unwrap();
+        let html = fs::read_to_string(&out_path).unwrap();
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("<title>Report</title>"));
+        assert!(html.contains("<table>"));
+        assert!(html.contains("<svg"));
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(html.contains("@media print"));
+
+        // Refuses to overwrite the input file in place.
+        let err = run_cli_export_html(&md_path, Some(&md_path)).unwrap_err();
+        assert!(err.contains("refusing to overwrite input"), "{err}");
+
+        // Rejects non-regular files such as /dev/zero.
+        let err = run_cli_export_html(Path::new("/dev/zero"), Some(&out_path)).unwrap_err();
+        assert!(!err.is_empty());
+
+        // Preserves 0o600 permissions and follows symlinks via write_atomic.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let priv_path = dir.path().join("priv.html");
+            fs::write(&priv_path, "old").unwrap();
+            fs::set_permissions(&priv_path, fs::Permissions::from_mode(0o600)).unwrap();
+            run_cli_export_html(&md_path, Some(&priv_path)).unwrap();
+            let mode = fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let real_path = dir.path().join("real.html");
+            let link_path = dir.path().join("link.html");
+            fs::write(&real_path, "old").unwrap();
+            std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+            run_cli_export_html(&md_path, Some(&link_path)).unwrap();
+            assert!(
+                fs::symlink_metadata(&link_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(
+                fs::read_to_string(&real_path)
+                    .unwrap()
+                    .starts_with("<!DOCTYPE html>")
+            );
+        }
+
+        let bad = dir.path().join("bad.md");
+        fs::write(&bad, [0xff, 0xfe, 0x00]).unwrap();
+        let err = run_cli_export_html(&bad, Some(&out_path)).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn gui_copy_as_html_and_export_html_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("hello.md");
+        let txt_path = dir.path().join("plain.txt");
+        fs::write(&md_path, "# Hello\n\nSome **bold** text.\n").unwrap();
+        fs::write(&txt_path, "plain text\n").unwrap();
+
+        let mut run = Run::new(dir.path(), vec![md_path.clone(), txt_path.clone()]);
+        let (kinds_tx, kinds_rx) = mpsc::channel();
+        run.app.dialog_hook = Some(kinds_tx);
+
+        let ctx = run.ctx.clone();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            run.app.run_app_action(ui.ctx(), Action::CopyHtml);
+        });
+        let copied: Vec<String> = out
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied.len(), 1);
+        assert!(copied[0].contains("<h1 id=\"hello\">Hello</h1>"));
+        assert!(copied[0].contains("<strong>bold</strong>"));
+        assert!(!copied[0].contains("<!DOCTYPE"));
+        assert_eq!(hint(&run.app), "Copied HTML");
+
+        let md_tab_id = run.app.tab().id;
+        run.app.run_app_action(&ctx, Action::ExportHtml);
+        assert_eq!(
+            kinds_rx.try_recv().unwrap(),
+            DialogKind::ExportHtml {
+                tab_id: md_tab_id,
+                default_name: "hello.html".to_owned(),
+            }
+        );
+
+        let dest = dir.path().join("exported.html");
+        run.app.finish_export_html(md_tab_id, dest.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while run.app.export_task.is_some() {
+            assert!(Instant::now() < deadline, "background export timed out");
+            run.app.poll_export(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let written = fs::read_to_string(&dest).unwrap();
+        assert!(written.starts_with("<!DOCTYPE html>"));
+        assert!(written.contains("<h1 id=\"hello\">Hello</h1>"));
+        assert_eq!(hint(&run.app), "Exported exported.html");
+
+        run.app.activate(1);
+        run.app.run_app_action(&ctx, Action::CopyHtml);
+        assert_eq!(hint(&run.app), "HTML export is for Markdown files");
+        run.app.run_app_action(&ctx, Action::ExportHtml);
+        assert!(kinds_rx.try_recv().is_err());
+        assert_eq!(hint(&run.app), "HTML export is for Markdown files");
+    }
+
+    #[test]
+    fn status_bar_export_menu_only_shows_on_markdown_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("doc.md");
+        let txt_path = dir.path().join("notes.txt");
+        fs::write(&md_path, "# Doc\n").unwrap();
+        fs::write(&txt_path, "just text\n").unwrap();
+
+        let mut run = Run::new(dir.path(), vec![md_path, txt_path]);
+        run.frame(vec![]);
+        assert!(
+            run.text_rect("Export").is_some(),
+            "Export menu should show on Markdown tab"
+        );
+
+        run.app.activate(1);
+        run.frame(vec![]);
+        assert!(
+            run.text_rect("Export").is_none(),
+            "Export menu should be hidden on plain-text tab"
+        );
     }
 }

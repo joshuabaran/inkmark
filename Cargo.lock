@@ -1952,6 +1952,7 @@ dependencies = [
  "eframe",
  "inkmark-bench",
  "inkmark-buffer",
+ "inkmark-export",
  "inkmark-files",
  "inkmark-minimap",
  "inkmark-parse",
@@ -1984,6 +1985,20 @@ dependencies = [
  "proptest",
  "regex-cursor",
  "ropey",
+ "rustix 1.1.6",
+ "tempfile",
+]
+
+[[package]]
+name = "inkmark-export"
+version = "0.5.0"
+dependencies = [
+ "flate2",
+ "image",
+ "inkmark-parse",
+ "latex-rust",
+ "pulldown-cmark",
+ "resvg",
  "rustix 1.1.6",
  "tempfile",
 ]
