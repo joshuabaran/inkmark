@@ -199,6 +199,7 @@ inkmark               # browses the current directory and shows recent files
 | Alt+9 | Switch to tab 9 (`tab_9`) |
 | Ctrl+Shift+T | Reopen the closed tab (`reopen_tab`) |
 | Ctrl+Shift+/ | Show or hide the Markdown syntax cheatsheet (`show_syntax`) |
+| Ctrl+, | Open config.toml (`open_config`) |
 
 Ctrl+Shift+/ opens this list of Markdown syntax. Each row shows the source in the code font and the same text rendered as in the live pane. Escape closes it, and clicking a row inserts that snippet at the caret.
 
@@ -239,11 +240,13 @@ The sidebar sits to the left of the panes. Its buttons are ↑ up to the
 parent folder, ↗ to open a folder, ↻ to re-read the folders that are
 expanded, + for a new note, ⊞ for a new folder, and ∗ to search. Each one
 has a tooltip. **All files** stays words. Checking it lists names that start
-with a dot and files that are not Markdown. Plain-text data and config files
-(`.json`, `.jsonc`, `.yaml`, `.yml`, `.xml`, `.toml`, `.txt`, `.csv`, `.tsv`,
-`.ini`, `.conf`, `.cfg`, `.log`) open in a read-only code tab. Editing, Save,
-Save As, and Replace are disabled in a read-only tab, and opening a missing
-previewable path reports an error instead of creating a new file. Binaries,
+with a dot and files that are not Markdown. Structured text and config files
+(`.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, `.mdx`) open in an editable
+single-pane code tab with Save, Save As, Replace, `[editor] reload`, and crash
+recovery, without changing your Markdown split/live mode. Other plain-text data
+files (`.xml`, `.txt`, `.csv`, `.tsv`, `.ini`, `.conf`, `.cfg`, `.log`) open in
+a read-only code tab where editing, Save, Save As, and Replace are disabled and
+opening a missing path reports an error instead of creating a new file. Binaries,
 images, and scripts are shown and not opened. While a file open in a tab has
 unsaved edits, its row shows ●, the same mark as the status bar. A file
 changed on disk shows ↻, and a missing file shows ✕. Arrow keys move through
@@ -269,7 +272,10 @@ to set those widths. Ctrl+/ or F1 lists the keys in effect.
 ### Settings
 
 inkmark reads `~/.config/inkmark/config.toml` (or `$XDG_CONFIG_HOME/inkmark`)
-and applies changes to it while running:
+and applies changes to it while running. Press **Ctrl+,** (`open_config`) to
+open `config.toml` in an editable tab; if the file does not exist yet, inkmark
+creates it with a commented template, and saving applies your changes
+immediately:
 
 ```toml
 [font]
@@ -302,8 +308,10 @@ uses an Omarchy-style palette file instead.
 
 Ctrl+click follows a link in either pane. Links to other Markdown files
 open in a tab beside this one, resolved relative to the open file. Links to
-previewable plain-text files (UTF-8, up to 64 MiB) open in a read-only tab
-inside inkmark; `.txt`, `.log`, `.csv`, and `.tsv` links that are not UTF-8 or
+supported plain-text files (UTF-8, up to 64 MiB) open in a code tab inside
+inkmark (editable for `.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, and `.mdx`;
+read-only for `.xml`, `.txt`, `.csv`, `.tsv`, `.ini`, `.conf`, `.cfg`, and
+`.log`); `.txt`, `.log`, `.csv`, and `.tsv` links that are not UTF-8 or
 exceed 64 MiB fall back to your default app if not executable.
 `#heading` jumps by GitHub's anchor rules, and a footnote reference jumps
 to its note. `http`, `https`, and `mailto` links open in your default app,
@@ -314,7 +322,7 @@ isn't opened, and the status bar says why.
 inkmark keeps your line endings (LF/CRLF) and byte-order mark, saves
 atomically, and never overwrites changes made by other programs on save
 without asking. When another program edits an existing file on disk, a
-clean open Markdown tab reloads silently (up to 4 MiB), keeping its
+clean open Markdown or editable plain-text tab reloads silently (up to 4 MiB), keeping its
 caret and scroll line; larger changes, unsaved edits, a previously
 deleted file, or `[editor] reload = "ask"` show a **Reload** / **Keep
 mine** banner instead (background tabs are marked ↻ and show the banner

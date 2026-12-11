@@ -14,8 +14,9 @@ mod tree;
 mod watch;
 
 pub use list::{
-    Entry, FileKind, Kind, MARKDOWN_EXTENSIONS, PREVIEW_TEXT_EXTENSIONS, file_kind,
-    is_markdown_name, is_preview_text_name, list_dir,
+    EDITABLE_TEXT_EXTENSIONS, Entry, FileKind, Kind, MARKDOWN_EXTENSIONS,
+    READ_ONLY_TEXT_EXTENSIONS, file_kind, is_editable_text_name, is_markdown_name,
+    is_read_only_text_name, list_dir,
 };
 pub use new_file::{NewFileError, create_new_file};
 pub use new_folder::{NewFolderError, create_new_folder};

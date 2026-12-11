@@ -11,17 +11,34 @@ use crate::sort::natural_cmp;
 /// Extensions listed without "show all".
 pub const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd"];
 
-/// Plain-text and data extensions that open in a read-only preview tab when
+/// Plain-text and data extensions that open in an editable single-pane tab when
+/// "show all" is enabled (or via Open / CLI / `Ctrl+,`).
+pub const EDITABLE_TEXT_EXTENSIONS: &[&str] = &["json", "jsonc", "yaml", "yml", "toml", "mdx"];
+
+/// Plain-text and data extensions that open in a read-only single-pane tab when
 /// "show all" is enabled (or via Open / CLI).
-pub const PREVIEW_TEXT_EXTENSIONS: &[&str] = &[
-    "json", "jsonc", "yaml", "yml", "xml", "toml", "txt", "csv", "tsv", "ini", "conf", "cfg", "log",
-];
+pub const READ_ONLY_TEXT_EXTENSIONS: &[&str] =
+    &["xml", "txt", "csv", "tsv", "ini", "conf", "cfg", "log"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
     Markdown,
-    PreviewText,
+    PlainText { read_only: bool },
     Other,
+}
+
+impl FileKind {
+    pub fn is_plain_text(self) -> bool {
+        matches!(self, Self::PlainText { .. })
+    }
+
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Self::PlainText { read_only: true })
+    }
+
+    pub fn is_openable(self) -> bool {
+        matches!(self, Self::Markdown | Self::PlainText { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,18 +87,26 @@ pub fn is_markdown_name(name: &str) -> bool {
     has_extension(name, MARKDOWN_EXTENSIONS)
 }
 
-/// Whether a file name has a previewable plain-text extension
-/// (`PREVIEW_TEXT_EXTENSIONS`).
-pub fn is_preview_text_name(name: &str) -> bool {
-    has_extension(name, PREVIEW_TEXT_EXTENSIONS)
+/// Whether a file name has an editable plain-text extension
+/// (`EDITABLE_TEXT_EXTENSIONS`).
+pub fn is_editable_text_name(name: &str) -> bool {
+    has_extension(name, EDITABLE_TEXT_EXTENSIONS)
 }
 
-/// Classifies a file name for browser visibility and read-only preview.
+/// Whether a file name has a read-only plain-text extension
+/// (`READ_ONLY_TEXT_EXTENSIONS`).
+pub fn is_read_only_text_name(name: &str) -> bool {
+    has_extension(name, READ_ONLY_TEXT_EXTENSIONS)
+}
+
+/// Classifies a file name for browser visibility and plain-text tab handling.
 pub fn file_kind(name: &str) -> FileKind {
     if is_markdown_name(name) {
         FileKind::Markdown
-    } else if is_preview_text_name(name) {
-        FileKind::PreviewText
+    } else if is_editable_text_name(name) {
+        FileKind::PlainText { read_only: false }
+    } else if is_read_only_text_name(name) {
+        FileKind::PlainText { read_only: true }
     } else {
         FileKind::Other
     }
@@ -222,7 +247,7 @@ fn file_entry(name: String, path: PathBuf, dotted: bool, show_all: bool) -> Opti
     if !show_all && (dotted || kind != FileKind::Markdown) {
         return None;
     }
-    let openable = matches!(kind, FileKind::Markdown | FileKind::PreviewText);
+    let openable = kind.is_openable();
     Some(Entry {
         name,
         path,
@@ -252,22 +277,41 @@ mod tests {
     }
 
     #[test]
-    fn file_kind_and_preview_text_matching_are_case_insensitive() {
+    fn file_kind_and_plain_text_matching_are_case_insensitive() {
         for ext in MARKDOWN_EXTENSIONS {
             let lower = format!("note.{ext}");
             let upper = format!("NOTE.{}", ext.to_ascii_uppercase());
             assert_eq!(file_kind(&lower), FileKind::Markdown);
             assert_eq!(file_kind(&upper), FileKind::Markdown);
-            assert!(!is_preview_text_name(&lower));
-            assert!(!is_preview_text_name(&upper));
+            assert!(file_kind(&lower).is_openable());
+            assert!(!file_kind(&lower).is_plain_text());
+            assert!(!file_kind(&lower).is_read_only());
+            assert!(!is_editable_text_name(&lower));
+            assert!(!is_read_only_text_name(&lower));
         }
-        for ext in PREVIEW_TEXT_EXTENSIONS {
+        for ext in EDITABLE_TEXT_EXTENSIONS {
             let lower = format!("data.{ext}");
             let upper = format!("DATA.{}", ext.to_ascii_uppercase());
-            assert!(is_preview_text_name(&lower));
-            assert!(is_preview_text_name(&upper));
-            assert_eq!(file_kind(&lower), FileKind::PreviewText);
-            assert_eq!(file_kind(&upper), FileKind::PreviewText);
+            assert!(is_editable_text_name(&lower));
+            assert!(is_editable_text_name(&upper));
+            assert!(!is_read_only_text_name(&lower));
+            assert_eq!(file_kind(&lower), FileKind::PlainText { read_only: false });
+            assert_eq!(file_kind(&upper), FileKind::PlainText { read_only: false });
+            assert!(file_kind(&lower).is_plain_text());
+            assert!(!file_kind(&lower).is_read_only());
+            assert!(file_kind(&lower).is_openable());
+        }
+        for ext in READ_ONLY_TEXT_EXTENSIONS {
+            let lower = format!("data.{ext}");
+            let upper = format!("DATA.{}", ext.to_ascii_uppercase());
+            assert!(is_read_only_text_name(&lower));
+            assert!(is_read_only_text_name(&upper));
+            assert!(!is_editable_text_name(&lower));
+            assert_eq!(file_kind(&lower), FileKind::PlainText { read_only: true });
+            assert_eq!(file_kind(&upper), FileKind::PlainText { read_only: true });
+            assert!(file_kind(&lower).is_plain_text());
+            assert!(file_kind(&lower).is_read_only());
+            assert!(file_kind(&lower).is_openable());
         }
         for other in [
             "photo.png",
@@ -279,10 +323,17 @@ mod tests {
             ".env",
             ".gitignore",
         ] {
-            assert!(!is_preview_text_name(other));
+            assert!(!is_editable_text_name(other));
+            assert!(!is_read_only_text_name(other));
             assert_eq!(file_kind(other), FileKind::Other);
+            assert!(!file_kind(other).is_plain_text());
+            assert!(!file_kind(other).is_read_only());
+            assert!(!file_kind(other).is_openable());
         }
-        assert!(is_preview_text_name(".eslintrc.json"));
-        assert_eq!(file_kind(".eslintrc.json"), FileKind::PreviewText);
+        assert!(is_editable_text_name(".eslintrc.json"));
+        assert_eq!(
+            file_kind(".eslintrc.json"),
+            FileKind::PlainText { read_only: false }
+        );
     }
 }
