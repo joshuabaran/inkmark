@@ -19,9 +19,30 @@ pub const VISIBLE_DOT_DIRS: &[&str] = &[".claude", ".cursor", ".github"];
 pub const EDITABLE_TEXT_EXTENSIONS: &[&str] = &["json", "jsonc", "yaml", "yml", "toml", "mdx"];
 
 /// Plain-text and data extensions that open in a read-only single-pane tab when
-/// "show all" is enabled (or via Open / CLI).
+/// "show all" is enabled (or via Open / CLI). Other non-binary UTF-8 text and
+/// source files also open read-only; this list stays for file-dialog filters.
 pub const READ_ONLY_TEXT_EXTENSIONS: &[&str] =
     &["xml", "txt", "csv", "tsv", "ini", "conf", "cfg", "log"];
+
+/// Extensions known to be binary or non-text formats. These stay non-openable
+/// in the sidebar (`FileKind::Other`) and are routed to the system opener only
+/// when allowed by link safety rules.
+pub const KNOWN_BINARY_EXTENSIONS: &[&str] = &[
+    // Images
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "heic", "psd",
+    // Documents and ebooks
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "epub", "rtf",
+    // Archives and compressed streams
+    "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "lz4", "br",
+    // Executables, libraries, and compiled objects
+    "exe", "dll", "so", "dylib", "a", "o", "obj", "wasm", "class", "pyc", "pyo", "rlib", "rmeta",
+    "bin", "elf", "deb", "rpm", "appimage", "iso", "img", "dmg", "msi",
+    // Audio and video
+    "mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus", "mp4", "mkv", "webm", "avi", "mov",
+    // Fonts
+    "ttf", "otf", "woff", "woff2", "eot", // Databases
+    "db", "sqlite", "sqlite3",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
@@ -108,16 +129,26 @@ pub fn is_read_only_text_name(name: &str) -> bool {
     has_extension(name, READ_ONLY_TEXT_EXTENSIONS)
 }
 
+/// Whether a file name has a known binary extension (`KNOWN_BINARY_EXTENSIONS`).
+pub fn is_known_binary_name(name: &str) -> bool {
+    has_extension(name, KNOWN_BINARY_EXTENSIONS)
+}
+
 /// Classifies a file name for browser visibility and plain-text tab handling.
+///
+/// Markdown and editable plain-text extensions keep their explicit categories;
+/// known binary formats stay `Other`; any other file name is treated as a
+/// read-only plain-text/source preview candidate (validated as non-binary UTF-8
+/// within the size cap when opened).
 pub fn file_kind(name: &str) -> FileKind {
     if is_markdown_name(name) {
         FileKind::Markdown
     } else if is_editable_text_name(name) {
         FileKind::PlainText { read_only: false }
-    } else if is_read_only_text_name(name) {
-        FileKind::PlainText { read_only: true }
-    } else {
+    } else if is_known_binary_name(name) {
         FileKind::Other
+    } else {
+        FileKind::PlainText { read_only: true }
     }
 }
 
@@ -323,9 +354,9 @@ mod tests {
             assert!(file_kind(&lower).is_read_only());
             assert!(file_kind(&lower).is_openable());
         }
-        for other in [
-            "photo.png",
-            "app.exe",
+        for source in [
+            "main.rs",
+            "app.tsx",
             "script.sh",
             "Makefile",
             "LICENSE",
@@ -333,12 +364,28 @@ mod tests {
             ".env",
             ".gitignore",
         ] {
-            assert!(!is_editable_text_name(other));
-            assert!(!is_read_only_text_name(other));
-            assert_eq!(file_kind(other), FileKind::Other);
-            assert!(!file_kind(other).is_plain_text());
-            assert!(!file_kind(other).is_read_only());
-            assert!(!file_kind(other).is_openable());
+            assert!(!is_editable_text_name(source));
+            assert!(!is_read_only_text_name(source));
+            assert!(!is_known_binary_name(source));
+            assert_eq!(file_kind(source), FileKind::PlainText { read_only: true });
+            assert!(file_kind(source).is_plain_text());
+            assert!(file_kind(source).is_read_only());
+            assert!(file_kind(source).is_openable());
+        }
+        for binary in [
+            "photo.png",
+            "PHOTO.PNG",
+            "app.exe",
+            "report.pdf",
+            "archive.zip",
+        ] {
+            assert!(!is_editable_text_name(binary));
+            assert!(!is_read_only_text_name(binary));
+            assert!(is_known_binary_name(binary));
+            assert_eq!(file_kind(binary), FileKind::Other);
+            assert!(!file_kind(binary).is_plain_text());
+            assert!(!file_kind(binary).is_read_only());
+            assert!(!file_kind(binary).is_openable());
         }
         assert!(is_editable_text_name(".eslintrc.json"));
         assert_eq!(

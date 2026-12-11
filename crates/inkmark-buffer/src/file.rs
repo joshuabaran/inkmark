@@ -43,6 +43,10 @@ pub enum OpenError {
     InvalidUtf8 {
         offset: usize,
     },
+    /// The file contains a NUL byte (`0x00`), so it looks like binary data.
+    Binary {
+        offset: usize,
+    },
 }
 
 impl fmt::Display for OpenError {
@@ -52,6 +56,12 @@ impl fmt::Display for OpenError {
             Self::InvalidUtf8 { offset } => {
                 write!(f, "not valid UTF-8 (first bad byte at offset {offset})")
             }
+            Self::Binary { offset } => {
+                write!(
+                    f,
+                    "appears to be a binary file (NUL byte at offset {offset})"
+                )
+            }
         }
     }
 }
@@ -60,7 +70,7 @@ impl std::error::Error for OpenError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
-            Self::InvalidUtf8 { .. } => None,
+            Self::InvalidUtf8 { .. } | Self::Binary { .. } => None,
         }
     }
 }
@@ -83,6 +93,9 @@ pub fn decode(mut bytes: Vec<u8>) -> Result<(String, Encoding), OpenError> {
     let text = String::from_utf8(bytes).map_err(|e| OpenError::InvalidUtf8 {
         offset: e.utf8_error().valid_up_to(),
     })?;
+    if let Some(offset) = text.as_bytes().iter().position(|&b| b == 0) {
+        return Err(OpenError::Binary { offset });
+    }
     let crlf = text.matches("\r\n").count();
     let lf = text.matches('\n').count() - crlf;
     let line_ending = if crlf > lf {
@@ -485,6 +498,12 @@ mod tests {
     fn invalid_utf8_reports_offset() {
         let err = decode(b"\xEF\xBB\xBFok \xFF".to_vec()).unwrap_err();
         assert!(matches!(err, OpenError::InvalidUtf8 { offset: 3 }));
+    }
+
+    #[test]
+    fn binary_nul_byte_reports_offset() {
+        let err = decode(b"\xEF\xBB\xBFok\0rest".to_vec()).unwrap_err();
+        assert!(matches!(err, OpenError::Binary { offset: 2 }));
     }
 
     #[test]

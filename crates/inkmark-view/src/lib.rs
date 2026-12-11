@@ -15,6 +15,7 @@ mod long_line;
 mod math;
 pub mod motion;
 mod structure;
+pub mod syntax;
 mod tables;
 pub mod theme;
 

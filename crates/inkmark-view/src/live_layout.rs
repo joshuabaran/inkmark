@@ -9,6 +9,7 @@ use inkmark_buffer::Document;
 use inkmark_parse::{BlockKind, Leaf, SourceMap, Span, SpanKind, Style, Syntax};
 use inkmark_text::FontStyle;
 
+use crate::syntax;
 use crate::theme::Theme;
 
 /// A run of display text and the source bytes it shows.
@@ -149,6 +150,64 @@ impl Builder<'_> {
             }
             if !part.is_empty() {
                 self.push(part, at..at + part.len(), true, font, color);
+            }
+            at += part.len();
+        }
+    }
+
+    /// Like [`Self::exact`], but colors tokens using the local syntax
+    /// highlighter while preserving exact 1:1 byte mappings for live editing.
+    fn exact_highlighted(
+        &mut self,
+        range: Range<usize>,
+        font: FontStyle,
+        lang: syntax::Language,
+        state: &mut syntax::LineState,
+        theme: &Theme,
+    ) {
+        let text = self.src.slice(range.clone()).into_owned();
+        let mut at = range.start;
+        let mut tokens = Vec::new();
+        for (i, part) in text.split('\n').enumerate() {
+            if i > 0 {
+                at += 1;
+                self.segments.push(Segment {
+                    source_start: at,
+                    ..Segment::default()
+                });
+            }
+            if !part.is_empty() {
+                tokens.clear();
+                *state = syntax::highlight_line_into(lang, part, *state, &mut tokens);
+                let mut cursor = 0;
+                for (tok, kind) in &tokens {
+                    if tok.start > cursor {
+                        self.push(
+                            &part[cursor..tok.start],
+                            at + cursor..at + tok.start,
+                            true,
+                            font,
+                            None,
+                        );
+                    }
+                    self.push(
+                        &part[tok.clone()],
+                        at + tok.start..at + tok.end,
+                        true,
+                        font,
+                        Some(kind.color(theme)),
+                    );
+                    cursor = tok.end;
+                }
+                if cursor < part.len() {
+                    self.push(
+                        &part[cursor..],
+                        at + cursor..at + part.len(),
+                        true,
+                        font,
+                        None,
+                    );
+                }
             }
             at += part.len();
         }
@@ -352,6 +411,10 @@ pub(crate) fn build(
         strike: false,
     };
     let spans = map.spans_in(range.clone());
+    let code_lang = matches!(leaf.block.kind, BlockKind::CodeBlock { fenced: true })
+        .then(|| fenced_code_language(doc, &spans))
+        .flatten();
+    let mut code_line_state = syntax::LineState::Normal;
     let elements = reveal
         .as_ref()
         .map_or_else(Vec::new, |v| elements_at(&spans, v.caret));
@@ -432,7 +495,13 @@ pub(crate) fn build(
             _ => on_line(&r),
         };
         match &span.kind {
-            SpanKind::Text => b.exact(r, font, theme.live_color(&span)),
+            SpanKind::Text => {
+                if let Some(lang) = code_lang {
+                    b.exact_highlighted(r, font, lang, &mut code_line_state, theme);
+                } else {
+                    b.exact(r, font, theme.live_color(&span));
+                }
+            }
             SpanKind::Replaced(text) if !raw && r == span.range => {
                 b.push(text, r, false, font, theme.live_color(&span))
             }
@@ -501,22 +570,40 @@ fn frontmatter_raw(
         mono: true,
         ..FontStyle::default()
     };
+    let mut yaml_state = syntax::LineState::Normal;
     for span in map.spans_in(range.clone()) {
         let r = span.range.start.max(range.start)..span.range.end.min(range.end);
         if r.is_empty() {
             continue;
         }
-        let color = match span.kind {
-            SpanKind::Syntax(_) => Some(theme.syntax_color(&span)),
-            SpanKind::Text | SpanKind::Replaced(_) => theme.live_color(&span),
-            SpanKind::Whitespace | SpanKind::SoftBreak => None,
-        };
-        b.exact(r, mono, color);
+        match span.kind {
+            SpanKind::Syntax(_) => b.exact(r, mono, Some(theme.syntax_color(&span))),
+            SpanKind::Text | SpanKind::Replaced(_) => {
+                b.exact_highlighted(r, mono, syntax::Language::Yaml, &mut yaml_state, theme);
+            }
+            SpanKind::Whitespace | SpanKind::SoftBreak => b.exact(r, mono, None),
+        }
     }
     LeafLayout {
         style: LeafStyle::Frontmatter { revealed: true },
         segments: b.segments,
     }
+}
+
+fn fenced_code_language(doc: &Document, spans: &[Span]) -> Option<syntax::Language> {
+    let fence = spans
+        .iter()
+        .find(|s| matches!(s.kind, SpanKind::Syntax(Syntax::Fence)))?;
+    let raw = doc.slice(fence.range.clone());
+    let trimmed = raw.trim_start();
+    let info = if trimmed.starts_with('`') {
+        trimmed.trim_start_matches('`')
+    } else if trimmed.starts_with('~') {
+        trimmed.trim_start_matches('~')
+    } else {
+        return None;
+    };
+    syntax::Language::from_info(info)
 }
 
 fn frontmatter_card(doc: &Document, range: Range<usize>, theme: &Theme) -> LeafLayout {
@@ -841,11 +928,9 @@ mod tests {
 
     #[test]
     fn a_footnote_reference_shows_its_label_until_the_caret_touches_it() {
-        use inkmark_parse::GfmParser;
-
         let src = "Text[^1] more.\n\n[^1]: Note.\n";
         let doc = Document::from_text(src);
-        let out = GfmParser.parse(src);
+        let out = inkmark_parse::GfmParser.parse(src);
         let leaf = out.blocks.leaves_from(0).next().unwrap();
         let at = |caret: usize| {
             let line = doc.line_range(doc.byte_to_line(caret));
@@ -886,10 +971,8 @@ mod tests {
     }
 
     fn gfm_layout(src: &str, caret: Option<usize>) -> LeafLayout {
-        use inkmark_parse::GfmParser;
-
         let doc = Document::from_text(src);
-        let out = GfmParser.parse(src);
+        let out = inkmark_parse::GfmParser.parse(src);
         let leaf = out.blocks.leaves_from(0).next().unwrap();
         let reveal = caret.map(|caret| Reveal {
             line: doc.line_range(doc.byte_to_line(caret)),
@@ -1118,5 +1201,45 @@ mod tests {
             None,
         );
         assert_eq!(dragged.style, LeafStyle::Frontmatter { revealed: true });
+    }
+
+    #[test]
+    fn fenced_code_block_applies_syntax_colors_with_exact_byte_mapping() {
+        let src = "```rust\nlet x = \"hi\"; // note\n```\n";
+        let doc = Document::from_text(src);
+        let out = inkmark_parse::GfmParser.parse(src);
+        let leaf = out.blocks.leaves_from(0).next().unwrap();
+        let theme = Theme::dark();
+        let layout = build(&doc, &out.map, &leaf, None, &theme, &[], None);
+        assert_eq!(layout.style, LeafStyle::Code);
+
+        let code_seg = layout
+            .segments
+            .iter()
+            .find(|s| s.text.contains("let x"))
+            .expect("code line segment");
+        assert!(
+            code_seg.colors.iter().any(|(_, c)| *c == theme.syn_keyword),
+            "expected keyword color in {:?}",
+            code_seg.colors
+        );
+        assert!(
+            code_seg.colors.iter().any(|(_, c)| *c == theme.syn_string),
+            "expected string color in {:?}",
+            code_seg.colors
+        );
+        assert!(
+            code_seg.colors.iter().any(|(_, c)| *c == theme.syn_comment),
+            "expected comment color in {:?}",
+            code_seg.colors
+        );
+        // Every piece stays byte-exact so live editing offsets remain 1:1.
+        for piece in &code_seg.pieces {
+            assert!(piece.exact);
+            assert_eq!(
+                &code_seg.text[piece.display.clone()],
+                doc.slice(piece.source.clone()).as_ref()
+            );
+        }
     }
 }

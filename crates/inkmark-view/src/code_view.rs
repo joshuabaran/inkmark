@@ -24,8 +24,14 @@ use crate::lines::{LineIndex, ScrollPos, Synced};
 use crate::long_line::{LONG_LINE, LongGeometry, Rows};
 use crate::motion;
 use crate::structure;
+use crate::syntax::{self, Language, LineState};
 use crate::tables;
 use crate::theme::{self, Theme};
+
+/// Maximum number of lines to pre-scan for multi-line syntax state (block
+/// comments / triple-quoted strings). Lines beyond this still highlight using
+/// `LineState::Normal` so giant files stay responsive.
+const MAX_SYNTAX_STATE_LINES: usize = 20_000;
 
 const PADDING: f32 = 12.0;
 const CARET_WIDTH: f32 = 2.0;
@@ -71,6 +77,13 @@ pub struct CodeView {
     pub read_only: bool,
     /// Enables Markdown formatting, heading, and table shortcuts.
     pub markdown_shortcuts: bool,
+    /// Syntax language for plain-text and source tabs (when no Markdown parse
+    /// is supplied).
+    pub syntax_language: Option<Language>,
+    /// Cached incoming [`LineState`] per line for [`Self::syntax_language`].
+    syntax_cache_epoch: u64,
+    syntax_cache_lang: Option<Language>,
+    syntax_states: Vec<LineState>,
     /// The selection was set from outside in current offsets: don't map it
     /// through edits on the next sync.
     selection_current: bool,
@@ -273,6 +286,10 @@ impl CodeView {
             show_minimap: true,
             read_only: false,
             markdown_shortcuts: true,
+            syntax_language: None,
+            syntax_cache_epoch: u64::MAX,
+            syntax_cache_lang: None,
+            syntax_states: Vec::new(),
             selection_current: false,
             pending_scroll: None,
             follow: None,
@@ -444,6 +461,9 @@ impl CodeView {
         self.regions.clear();
         self.region_revision = None;
         self.long.clear();
+        self.syntax_states.clear();
+        self.syntax_cache_epoch = u64::MAX;
+        self.syntax_cache_lang = None;
     }
 
     /// Whether an IME composition (preedit) is currently active in this view.
@@ -1829,6 +1849,7 @@ impl CodeView {
                     .collect(),
                 _ => vec![(range.clone(), 0.0)],
             };
+            let mut syntax_tokens = Vec::new();
             for (piece, dy) in pieces {
                 colors.clear();
                 if let Some(parse) = parse
@@ -1842,6 +1863,23 @@ impl CodeView {
                         {
                             colors.push((local, color));
                         }
+                    }
+                } else if let Some(lang) = self.syntax_language {
+                    syntax_tokens.clear();
+                    if long.is_some() {
+                        let row_text = doc.slice(piece.clone());
+                        syntax::highlight_line_into(
+                            lang,
+                            &row_text,
+                            LineState::Normal,
+                            &mut syntax_tokens,
+                        );
+                    } else {
+                        let incoming = self.syntax_state_for_line(doc, lang, line);
+                        syntax::highlight_line_into(lang, &text, incoming, &mut syntax_tokens);
+                    }
+                    for (tok, kind) in &syntax_tokens {
+                        colors.push((tok.clone(), kind.color(&self.theme)));
                     }
                 }
                 if long.is_some() {
@@ -1947,10 +1985,32 @@ impl CodeView {
             }
             if len > indent {
                 let start = doc.line_to_byte(line) + indent_bytes;
-                let color = parse
-                    .and_then(|p| p.map.spans_in(start..start + 1).into_iter().next())
-                    .and_then(|s| self.theme.code_color(&s))
-                    .map_or(self.theme.mini_text, |c| c.gamma_multiply(0.55));
+                let color = if let Some(p) = parse {
+                    p.map
+                        .spans_in(start..start + 1)
+                        .into_iter()
+                        .next()
+                        .and_then(|s| self.theme.code_color(&s))
+                        .map_or(self.theme.mini_text, |c| c.gamma_multiply(0.55))
+                } else if let Some(lang) = self.syntax_language {
+                    let line_range = doc.line_range(line);
+                    let end = line_range
+                        .end
+                        .min(doc.floor_char_boundary(line_range.start.saturating_add(256)));
+                    let sample = doc.slice(line_range.start..end);
+                    let state = self
+                        .syntax_states
+                        .get(line)
+                        .copied()
+                        .unwrap_or(LineState::Normal);
+                    let (tokens, _) = syntax::highlight_line(lang, &sample, state);
+                    tokens
+                        .first()
+                        .map(|(_, k)| k.color(&self.theme).gamma_multiply(0.55))
+                        .unwrap_or(self.theme.mini_text)
+                } else {
+                    self.theme.mini_text
+                };
                 m.bar(
                     painter,
                     y + h * 0.2,
@@ -1968,6 +2028,37 @@ impl CodeView {
             self.theme.mini_viewport
         };
         m.paint_viewport(painter, fill, self.theme.mini_viewport_edge);
+    }
+
+    /// Returns the incoming multi-line syntax state at `line`, caching states
+    /// lazily up to `MAX_SYNTAX_STATE_LINES`.
+    fn syntax_state_for_line(&mut self, doc: &Document, lang: Language, line: usize) -> LineState {
+        if line > MAX_SYNTAX_STATE_LINES {
+            return LineState::Normal;
+        }
+        if self.syntax_cache_epoch != doc.epoch() || self.syntax_cache_lang != Some(lang) {
+            self.syntax_states.clear();
+            self.syntax_cache_epoch = doc.epoch();
+            self.syntax_cache_lang = Some(lang);
+        }
+        if self.syntax_states.is_empty() {
+            self.syntax_states.push(LineState::Normal);
+        }
+        let mut scratch = Vec::new();
+        while self.syntax_states.len() <= line {
+            let prev_line = self.syntax_states.len() - 1;
+            let state = self.syntax_states[prev_line];
+            let range = doc.line_range(prev_line);
+            let next = if range.len() > LONG_LINE {
+                LineState::Normal
+            } else {
+                let text = doc.slice(range);
+                scratch.clear();
+                syntax::highlight_line_into(lang, &text, state, &mut scratch)
+            };
+            self.syntax_states.push(next);
+        }
+        self.syntax_states[line]
     }
 }
 
