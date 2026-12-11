@@ -199,6 +199,7 @@ inkmark               # browses the current directory and shows recent files
 | Alt+9 | Switch to tab 9 (`tab_9`) |
 | Ctrl+Shift+T | Reopen the closed tab (`reopen_tab`) |
 | Ctrl+Shift+/ | Show or hide the Markdown syntax cheatsheet (`show_syntax`) |
+| Ctrl+, | Open config.toml (`open_config`) |
 
 Ctrl+Shift+/ opens this list of Markdown syntax. Each row shows the source in the code font and the same text rendered as in the live pane. Escape closes it, and clicking a row inserts that snippet at the caret.
 

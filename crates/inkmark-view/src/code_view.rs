@@ -1409,7 +1409,8 @@ impl CodeView {
                 | Action::Tab8
                 | Action::Tab9
                 | Action::ReopenTab
-                | Action::ShowSyntax => return false,
+                | Action::ShowSyntax
+                | Action::OpenConfig => return false,
             }
         }
         if let Some(command) = tables::command(action) {

@@ -291,9 +291,11 @@ pub enum Action {
     /// Markdown syntax cheatsheet. Ctrl+Shift+/ so it does not take Ctrl+/,
     /// which shows this table.
     ShowSyntax = 77,
+    /// Open `config.toml` in an editable tab, creating a commented template if absent.
+    OpenConfig = 78,
 }
 
-const COUNT: usize = 78;
+const COUNT: usize = 79;
 
 impl Action {
     pub const ALL: [Action; COUNT] = [
@@ -375,6 +377,7 @@ impl Action {
         Action::Tab9,
         Action::ReopenTab,
         Action::ShowSyntax,
+        Action::OpenConfig,
     ];
 
     pub const fn index(self) -> usize {
@@ -500,6 +503,7 @@ impl Chord {
         }
         let key = match self.key {
             Key::Slash => "/",
+            Key::Comma => ",",
             other => other.name(),
         };
         if mods.is_empty() {
@@ -664,6 +668,7 @@ fn parse_key(part: &str) -> Option<Key> {
         "arrowdown" | "arrow-down" => return Some(Key::ArrowDown),
         "esc" => return Some(Key::Escape),
         "del" => return Some(Key::Delete),
+        "," => return Some(Key::Comma),
         _ => {}
     }
     if let Some(key) = Key::from_name(part) {
@@ -1752,6 +1757,14 @@ const TABLE: &[Builtin] = &[
         description: "Show or hide the Markdown syntax cheatsheet",
         chords: &[chord(CTRL_SHIFT, Key::Slash)],
     },
+    Builtin {
+        action: Action::OpenConfig,
+        id: "open_config",
+        group: Group::File,
+        scope: Scope::App,
+        description: "Open config.toml",
+        chords: &[chord(CTRL, Key::Comma)],
+    },
 ];
 
 impl Listed {
@@ -1862,6 +1875,8 @@ mod tests {
         assert_eq!(map.shortcut_text(Action::NewFolder), "Ctrl+Shift+N");
         assert_eq!(map.shortcut_text(Action::ShowKeys), "Ctrl+/, F1");
         assert_eq!(map.shortcut_text(Action::ShowSyntax), "Ctrl+Shift+/");
+        assert_eq!(map.shortcut_text(Action::OpenConfig), "Ctrl+,");
+        assert_eq!(Action::from_id("open_config"), Some(Action::OpenConfig));
         assert_eq!(map.shortcut_text(Action::PinSearchResult), "Ctrl+Enter");
         assert_eq!(map.shortcut_text(Action::CloseTab), "Ctrl+W");
         assert_eq!(map.shortcut_text(Action::ReopenTab), "Ctrl+Shift+T");
@@ -2348,6 +2363,9 @@ mod tests {
         assert!(hit("cheatsheet", Action::ShowSyntax));
         assert!(hit("show_syntax", Action::ShowSyntax));
         assert!(hit("ctrl+shift+/", Action::ShowSyntax));
+        assert!(hit("open_config", Action::OpenConfig));
+        assert!(hit("config.toml", Action::OpenConfig));
+        assert!(hit("ctrl+,", Action::OpenConfig));
         assert!(!hit("cheatsheet", Action::ShowKeys));
         assert!(!hit("ctrl+/", Action::ShowSyntax));
         assert!(hit("", Action::Bold));
@@ -2370,6 +2388,8 @@ mod tests {
         assert_eq!(map.platform_text(linux, Action::ReopenTab), "Ctrl+Shift+T");
         assert_eq!(map.platform_text(linux, Action::ShowKeys), "Ctrl+/, F1");
         assert_eq!(map.platform_text(linux, Action::ShowSyntax), "Ctrl+Shift+/");
+        assert_eq!(map.platform_text(linux, Action::OpenConfig), "Ctrl+,");
+        assert_eq!(map.platform_text(mac, Action::OpenConfig), "Cmd+,");
         assert_eq!(map.platform_text(linux, Action::Back), "Alt+Left");
         assert_eq!(map.shortcut_text(Action::Bold), "Ctrl+B");
         assert_eq!(map.platform_text(mac, Action::Bold), "Cmd+B");
@@ -2379,5 +2399,7 @@ mod tests {
         assert_eq!(super_i.platform_label(linux), "Super+I");
         assert_eq!(super_i.platform_label(mac), "Cmd+I");
         assert_eq!(Chord::parse("Ctrl+/").unwrap().display(), "Ctrl+/");
+        assert_eq!(Chord::parse("Ctrl+,").unwrap().display(), "Ctrl+,");
+        assert_eq!(Chord::parse("Ctrl+Comma").unwrap().display(), "Ctrl+,");
     }
 }
