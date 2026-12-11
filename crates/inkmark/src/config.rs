@@ -466,7 +466,11 @@ mod tests {
     #[test]
     fn ensure_config_file_creates_once_and_preserves_existing() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("inkmark").join("config.toml");
+        let path = dir
+            .path()
+            .join("nested")
+            .join("inkmark")
+            .join("config.toml");
 
         ensure_config_file(&path).unwrap();
         assert_eq!(
