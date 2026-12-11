@@ -677,3 +677,218 @@ fn leaves_from_deep_inside_a_long_table_starts_with_the_table() {
     let intro = out.blocks.leaves_from(2).next().unwrap();
     assert_eq!(&src[intro.block.range.clone()], "Intro.\n");
 }
+
+fn assert_matches_full_parse(local: &inkmark_parse::ParseOutput, doc: &Document) {
+    assert_valid(local, doc);
+    let full = GfmParser.parse(&whole(doc));
+    assert_eq!(
+        local.blocks,
+        full.blocks,
+        "blocks diverged for:\n{}",
+        whole(doc)
+    );
+    assert_eq!(
+        local.definitions,
+        full.definitions,
+        "definitions diverged for:\n{}",
+        whole(doc)
+    );
+    assert_eq!(
+        local.link_defs,
+        full.link_defs,
+        "link_defs diverged for:\n{}",
+        whole(doc)
+    );
+    assert_eq!(
+        local.footnotes,
+        full.footnotes,
+        "footnotes diverged for:\n{}",
+        whole(doc)
+    );
+}
+
+#[test]
+fn editing_frontmatter_closer_matches_full_parse_with_later_delimiters() {
+    let cases = [
+        (
+            "---\nname: demo\n---\n\n# Title\n\nSetext\n---\n\nAfter\n",
+            // Shorten the closing `---` to `--`.
+            15..18,
+            "--",
+        ),
+        (
+            "---\nname: demo\n---\n\n# Title\n\n---\n\nAfter\n",
+            // Delete the closing `---\n` line.
+            15..19,
+            "",
+        ),
+        (
+            "---\nname: demo\n---\n\n```\ncode\n---\nmore\n```\n\n# T\n",
+            // Delete the closing `---\n` so the `---` inside the fence closes it.
+            15..19,
+            "",
+        ),
+    ];
+
+    for (src, range, replacement) in cases {
+        let mut doc = Document::from_text(src);
+        let mut out = GfmParser.parse(src);
+        let since = doc.epoch();
+        let caret = range.start + replacement.len();
+        doc.apply(
+            vec![Edit::replace(range.clone(), replacement)],
+            Selection::caret(range.start),
+            Selection::caret(caret),
+            EditKind::Other,
+        )
+        .unwrap();
+        assert!(out.catch_up(&GfmParser, &doc, since));
+        assert_matches_full_parse(&out, &doc);
+    }
+}
+
+#[test]
+fn frontmatter_edits_across_document_match_full_parse() {
+    let fm_doc = "\
+---
+name: demo
+---
+
+# Hello
+
+- item
+  cont
+
+> q
+lazy
+
+    code
+
+Setext
+---
+
+See [ref] and [^n].
+
+[ref]: /url
+[^n]: note
+";
+    let edits: Vec<(usize, usize, &str)> = vec![
+        // Inside frontmatter
+        (
+            fm_doc.find("demo").unwrap(),
+            fm_doc.find("demo").unwrap() + 4,
+            "live",
+        ),
+        // On closer
+        (
+            fm_doc.find("---\n\n").unwrap(),
+            fm_doc.find("---\n\n").unwrap() + 3,
+            "...",
+        ),
+        // Blank line after closer
+        (
+            fm_doc.find("\n# Hello").unwrap(),
+            fm_doc.find("\n# Hello").unwrap(),
+            "x",
+        ),
+        // Indented code
+        (
+            fm_doc.find("code").unwrap(),
+            fm_doc.find("code").unwrap() + 4,
+            "rust",
+        ),
+        // List continuation
+        (
+            fm_doc.find("cont").unwrap(),
+            fm_doc.find("cont").unwrap() + 4,
+            "more",
+        ),
+        // Lazy blockquote line
+        (
+            fm_doc.find("lazy").unwrap(),
+            fm_doc.find("lazy").unwrap() + 4,
+            "line",
+        ),
+        // Setext underline
+        (
+            fm_doc.find("Setext\n---").unwrap() + 7,
+            fm_doc.find("Setext\n---").unwrap() + 10,
+            "===",
+        ),
+        // Byte 0 insert (emoji checks UTF-8 char-boundary safety too)
+        (0, 0, "😀"),
+    ];
+    for (start, end, text) in edits {
+        let mut doc = Document::from_text(fm_doc);
+        let mut out = GfmParser.parse(fm_doc);
+        let since = doc.epoch();
+        doc.apply(
+            vec![Edit::replace(start..end, text)],
+            Selection::caret(start),
+            Selection::caret(start + text.len()),
+            EditKind::Other,
+        )
+        .unwrap();
+        assert!(out.catch_up(&GfmParser, &doc, since));
+        assert_matches_full_parse(&out, &doc);
+    }
+
+    // Mid-document `---` in a document without frontmatter stays non-frontmatter.
+    let mid = "Intro\n\n---\nkey: val\n---\n\nOutro\n";
+    let mut doc = Document::from_text(mid);
+    let mut out = GfmParser.parse(mid);
+    let since = doc.epoch();
+    let at = mid.find("val").unwrap();
+    doc.apply(
+        vec![Edit::replace(at..at + 3, "new")],
+        Selection::caret(at),
+        Selection::caret(at + 3),
+        EditKind::Other,
+    )
+    .unwrap();
+    assert!(out.catch_up(&GfmParser, &doc, since));
+    assert_matches_full_parse(&out, &doc);
+    assert!(
+        out.blocks
+            .iter()
+            .all(|b| b.kind != inkmark_parse::BlockKind::Frontmatter)
+    );
+}
+
+#[test]
+fn frontmatter_over_64kib_and_link_def_inside_frontmatter() {
+    // A closed frontmatter whose closing newline sits past 64 KiB still parses
+    // as Frontmatter rather than a thematic break + giant setext heading.
+    let mut big = String::from("---\n");
+    while big.len() <= 66_000 {
+        big.push_str("key: value-padding-line\n");
+    }
+    big.push_str("---\n\n# Hi\n");
+    let out = GfmParser.parse(&big);
+    out.map.validate(big.len()).unwrap();
+    let mut top = out.blocks.top_level();
+    assert_eq!(
+        top.next().unwrap().kind,
+        inkmark_parse::BlockKind::Frontmatter
+    );
+    assert_eq!(
+        top.next().unwrap().kind,
+        inkmark_parse::BlockKind::Heading(1)
+    );
+
+    // A `[ref]: /url` line inside frontmatter is YAML, not a Markdown link def.
+    let inside = "---\n[ref]: /inside\n---\n\nSee [ref].\n";
+    let out = GfmParser.parse(inside);
+    out.map.validate(inside.len()).unwrap();
+    assert!(out.definitions.is_empty());
+    assert!(out.link_defs.is_empty());
+
+    // A definition outside frontmatter resolves as usual.
+    let both = "---\nname: demo\n[ref]: /inside\n---\n\n[ref]: /outside\n\nSee [ref].\n";
+    let out = GfmParser.parse(both);
+    out.map.validate(both.len()).unwrap();
+    assert_eq!(
+        out.link_defs.get("ref").map(String::as_str),
+        Some("/outside")
+    );
+}

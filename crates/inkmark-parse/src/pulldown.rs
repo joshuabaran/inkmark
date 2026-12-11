@@ -38,41 +38,37 @@ pub(crate) fn gfm_before_math(src: &str) -> ParseOutput {
     out
 }
 
-/// Maximum size of a leading YAML frontmatter block. Capped so an unclosed
-/// `---` at the start of a huge file never scans past 64 KiB.
-const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
-
 /// Byte offset immediately after a leading YAML frontmatter block (`---` on
 /// line 1 closed by `---` or `...`), including its trailing line ending if
 /// present. Returns `None` if `src` does not start with a closed frontmatter
-/// block within `MAX_FRONTMATTER_BYTES`.
-fn leading_frontmatter_end(src: &str) -> Option<usize> {
-    let bytes = src.as_bytes();
-    let first_nl = bytes.iter().position(|&b| b == b'\n')?;
-    let first_line = src[..first_nl].trim_end_matches('\r');
-    if first_line
-        .strip_prefix("---")?
-        .bytes()
-        .any(|b| b != b' ' && b != b'\t')
-    {
+/// block.
+pub(crate) fn leading_frontmatter_end(src: &str) -> Option<usize> {
+    if !src.starts_with("---") {
         return None;
     }
-    let mut pos = first_nl + 1;
-    let limit = src.len().min(MAX_FRONTMATTER_BYTES);
-    while pos < limit {
-        let next_nl = bytes[pos..limit]
+    let bytes = src.as_bytes();
+    let mut i = 3;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'\r' {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'\n') {
+        return None;
+    }
+    let mut pos = i + 1;
+    while pos < bytes.len() {
+        let next_nl = bytes[pos..]
             .iter()
             .position(|&b| b == b'\n')
-            .map(|i| pos + i);
-        let line_end = next_nl.unwrap_or(src.len());
-        if line_end > limit {
-            return None;
-        }
+            .map(|n| pos + n);
+        let line_end = next_nl.unwrap_or(bytes.len());
         let line = src[pos..line_end].trim_end_matches('\r');
-        if let Some(rest) = line
+        if let Some(after) = line
             .strip_prefix("---")
             .or_else(|| line.strip_prefix("..."))
-            && rest.bytes().all(|b| b == b' ' || b == b'\t')
+            && after.bytes().all(|b| b == b' ' || b == b'\t')
         {
             return Some(next_nl.map_or(line_end, |nl| nl + 1));
         }

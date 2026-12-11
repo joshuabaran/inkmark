@@ -90,6 +90,20 @@ impl ParseOutput {
             Some(r) => r.start.min(dirty.start)..r.end.max(dirty.end),
             None => 0..doc.len(),
         };
+        // If the edit touches byte 0 and the buffer starts with a YAML
+        // frontmatter opener (`---`), extend `region.end` through the new
+        // closer (plus one neighbour) so deleting or shortening the old closer
+        // matches a full parse when a later `---`/`...` exists.
+        if region.start == 0 && doc.slice(0..doc.floor_char_boundary(doc.len().min(3))) == "---" {
+            let cap = doc.floor_char_boundary(doc.len().min(LOCAL_REPARSE_LIMIT + 1));
+            let head = doc.slice(0..cap);
+            if let Some(fm_end) = crate::pulldown::leading_frontmatter_end(&head) {
+                region.end = region.end.max(fm_end);
+                if let Some(blocks) = self.blocks.top_level_span(0..fm_end, 1) {
+                    region.end = region.end.max(blocks.end);
+                }
+            }
+        }
         // Line-align, then widen to whole top-level blocks until stable.
         loop {
             let start = doc.line_to_byte(doc.byte_to_line(region.start));
