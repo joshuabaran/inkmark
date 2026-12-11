@@ -298,7 +298,14 @@ fn read_cli_export_input(input: &Path) -> Result<CliExportInput, String> {
 }
 
 fn run_cli_export(format: ExportFormat, input: &Path, output: Option<&Path>) -> Result<(), String> {
-    use std::io::Write;
+    use std::io::{IsTerminal, Write};
+
+    if format == ExportFormat::Pdf
+        && output.is_none_or(|o| o == Path::new("-"))
+        && std::io::stdout().is_terminal()
+    {
+        return Err("refusing to write binary PDF to a terminal; use -o".to_owned());
+    }
 
     if input != Path::new("-")
         && let Some(out) = output
@@ -2295,6 +2302,10 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
+        if self.export_task.is_some() {
+            self.show_hint("Export already running");
+            return;
+        }
         if self.tab().is_plain_text() {
             self.show_hint("HTML export is for Markdown files");
             return;
@@ -2314,11 +2325,29 @@ impl App {
         });
     }
 
+    fn export_path_conflicts_with_open_tab(&self, path: &Path) -> bool {
+        self.tabs
+            .iter()
+            .filter_map(|t| t.doc.path())
+            .any(|p| same_disk_file(path, p))
+    }
+
     fn finish_export_html(&mut self, id: u64, path: PathBuf) {
+        if self.export_task.is_some() {
+            self.show_hint("Export already running");
+            return;
+        }
         let Some(index) = self.index_of_tab(id) else {
             return;
         };
         if self.tabs[index].is_plain_text() {
+            return;
+        }
+        if self.export_path_conflicts_with_open_tab(&path) {
+            self.error = Some(format!(
+                "{}: refusing to overwrite an open file",
+                path.display()
+            ));
             return;
         }
         let doc = &self.tabs[index].doc;
@@ -2334,33 +2363,42 @@ impl App {
             .and_then(|s| s.to_str())
             .map(str::to_owned);
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::Write;
-            let export_opts = inkmark_export::ExportOptions {
-                base_dir: base_dir.as_deref(),
-                fallback_title: fallback_title.as_deref(),
-                ..Default::default()
-            };
-            let html = inkmark_export::export_html_document(
-                &src,
-                &export_opts,
-                &inkmark_export::HtmlOptions::default(),
-            );
-            let result =
-                inkmark_buffer::file::write_atomic(&path, |w| w.write_all(html.as_bytes())).map(
-                    |_| {
-                        path.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string())
-                    },
+        let spawned = std::thread::Builder::new()
+            .name("inkmark-export".into())
+            .stack_size(32 << 20)
+            .spawn(move || {
+                use std::io::Write;
+                let export_opts = inkmark_export::ExportOptions {
+                    base_dir: base_dir.as_deref(),
+                    fallback_title: fallback_title.as_deref(),
+                    ..Default::default()
+                };
+                let html = inkmark_export::export_html_document(
+                    &src,
+                    &export_opts,
+                    &inkmark_export::HtmlOptions::default(),
                 );
-            let _ = tx.send(result.map_err(|err| format!("Export HTML failed: {err}")));
-        });
-        self.export_task = Some(rx);
+                let result =
+                    inkmark_buffer::file::write_atomic(&path, |w| w.write_all(html.as_bytes()))
+                        .map(|_| {
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string())
+                        });
+                let _ = tx.send(result.map_err(|err| format!("Export HTML failed: {err}")));
+            });
+        match spawned {
+            Ok(_) => self.export_task = Some(rx),
+            Err(err) => self.error = Some(format!("Export HTML failed: {err}")),
+        }
     }
 
     fn begin_export_pdf(&mut self) {
         if self.tabs.is_empty() {
+            return;
+        }
+        if self.export_task.is_some() {
+            self.show_hint("Export already running");
             return;
         }
         if self.tab().is_plain_text() {
@@ -2383,10 +2421,21 @@ impl App {
     }
 
     fn finish_export_pdf(&mut self, id: u64, path: PathBuf) {
+        if self.export_task.is_some() {
+            self.show_hint("Export already running");
+            return;
+        }
         let Some(index) = self.index_of_tab(id) else {
             return;
         };
         if self.tabs[index].is_plain_text() {
+            return;
+        }
+        if self.export_path_conflicts_with_open_tab(&path) {
+            self.error = Some(format!(
+                "{}: refusing to overwrite an open file",
+                path.display()
+            ));
             return;
         }
         let doc = &self.tabs[index].doc;
@@ -2402,31 +2451,37 @@ impl App {
             .and_then(|s| s.to_str())
             .map(str::to_owned);
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::Write;
-            let export_opts = inkmark_export::ExportOptions {
-                base_dir: base_dir.as_deref(),
-                fallback_title: fallback_title.as_deref(),
-                ..Default::default()
-            };
-            let result = inkmark_export::export_pdf(
-                &src,
-                &export_opts,
-                &inkmark_export::PdfOptions::default(),
-            )
-            .map_err(|err| format!("Export PDF failed: {err}"))
-            .and_then(|pdf| {
-                inkmark_buffer::file::write_atomic(&path, |w| w.write_all(&pdf))
-                    .map(|_| {
-                        path.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string())
-                    })
-                    .map_err(|err| format!("Export PDF failed: {err}"))
+        let spawned = std::thread::Builder::new()
+            .name("inkmark-export".into())
+            .stack_size(32 << 20)
+            .spawn(move || {
+                use std::io::Write;
+                let export_opts = inkmark_export::ExportOptions {
+                    base_dir: base_dir.as_deref(),
+                    fallback_title: fallback_title.as_deref(),
+                    ..Default::default()
+                };
+                let result = inkmark_export::export_pdf(
+                    &src,
+                    &export_opts,
+                    &inkmark_export::PdfOptions::default(),
+                )
+                .map_err(|err| format!("Export PDF failed: {err}"))
+                .and_then(|pdf| {
+                    inkmark_buffer::file::write_atomic(&path, |w| w.write_all(&pdf))
+                        .map(|_| {
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string())
+                        })
+                        .map_err(|err| format!("Export PDF failed: {err}"))
+                });
+                let _ = tx.send(result);
             });
-            let _ = tx.send(result);
-        });
-        self.export_task = Some(rx);
+        match spawned {
+            Ok(_) => self.export_task = Some(rx),
+            Err(err) => self.error = Some(format!("Export PDF failed: {err}")),
+        }
     }
 
     fn poll_export(&mut self, ctx: &egui::Context) {
@@ -15502,6 +15557,19 @@ mod tests {
         let err = run_cli_export(ExportFormat::Pdf, &md_path, Some(&md_path)).unwrap_err();
         assert!(err.contains("refusing to overwrite input"), "{err}");
 
+        #[cfg(unix)]
+        {
+            let sym_path = dir.path().join("report-sym.md");
+            std::os::unix::fs::symlink(&md_path, &sym_path).unwrap();
+            let err = run_cli_export(ExportFormat::Pdf, &md_path, Some(&sym_path)).unwrap_err();
+            assert!(err.contains("refusing to overwrite input"), "{err}");
+
+            let hard_path = dir.path().join("report-hard.md");
+            fs::hard_link(&md_path, &hard_path).unwrap();
+            let err = run_cli_export(ExportFormat::Pdf, &md_path, Some(&hard_path)).unwrap_err();
+            assert!(err.contains("refusing to overwrite input"), "{err}");
+        }
+
         let err =
             run_cli_export(ExportFormat::Pdf, Path::new("/dev/zero"), Some(&out_path)).unwrap_err();
         assert!(!err.is_empty());
@@ -15597,6 +15665,71 @@ mod tests {
         run.app.run_app_action(&ctx, Action::ExportPdf);
         assert!(kinds_rx.try_recv().is_err());
         assert_eq!(hint(&run.app), "PDF export is for Markdown files");
+    }
+
+    #[test]
+    fn gui_export_refuses_open_tab_overwrite_and_concurrent_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("source.md");
+        let other_path = dir.path().join("other.txt");
+        let md_orig = "# Source\n\nKeep me safe.\n";
+        let other_orig = "other file contents\n";
+        fs::write(&md_path, md_orig).unwrap();
+        fs::write(&other_path, other_orig).unwrap();
+
+        let mut run = Run::new(dir.path(), vec![md_path.clone(), other_path.clone()]);
+        let md_tab_id = run.app.tab().id;
+
+        // Refuses overwriting the exporting tab's own source file.
+        run.app.finish_export_pdf(md_tab_id, md_path.clone());
+        assert!(run.app.export_task.is_none());
+        assert!(
+            run.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("refusing to overwrite")),
+            "expected overwrite error, got {:?}",
+            run.app.error
+        );
+        assert_eq!(fs::read_to_string(&md_path).unwrap(), md_orig);
+
+        // Refuses overwriting another open tab's file.
+        run.app.error = None;
+        run.app.finish_export_pdf(md_tab_id, other_path.clone());
+        assert!(run.app.export_task.is_none());
+        assert!(
+            run.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("refusing to overwrite")),
+            "expected overwrite error for other tab, got {:?}",
+            run.app.error
+        );
+        assert_eq!(fs::read_to_string(&other_path).unwrap(), other_orig);
+
+        // Same guard for HTML export.
+        run.app.error = None;
+        run.app.finish_export_html(md_tab_id, md_path.clone());
+        assert!(run.app.export_task.is_none());
+        assert!(
+            run.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("refusing to overwrite")),
+            "expected overwrite error for HTML export, got {:?}",
+            run.app.error
+        );
+        assert_eq!(fs::read_to_string(&md_path).unwrap(), md_orig);
+
+        // Refuses starting a second export while one is already running.
+        let (_tx, rx) = mpsc::channel();
+        run.app.export_task = Some(rx);
+        run.app.begin_export_pdf();
+        assert_eq!(hint(&run.app), "Export already running");
+        let dest = dir.path().join("second.pdf");
+        run.app.finish_export_pdf(md_tab_id, dest.clone());
+        assert_eq!(hint(&run.app), "Export already running");
+        assert!(!dest.exists());
     }
 
     #[test]

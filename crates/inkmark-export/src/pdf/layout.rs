@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::Arc;
 
 use image::{ImageFormat, ImageReader, Limits};
 
 use super::fonts::{FontStore, LinkTarget, ShapedLine, TextStyle};
-use super::svg::SvgGraphic;
+use super::svg::{SvgCache, SvgGraphic};
 use super::{
     COLOR_BORDER, COLOR_INK, COLOR_LINK, COLOR_MUTED, COLOR_QUOTE_BORDER, COLOR_SURFACE, PageSpec,
     PdfOptions, Rgb,
@@ -135,7 +136,7 @@ pub(crate) enum DrawItem {
         y: f32,
         width: f32,
         height: f32,
-        graphic: SvgGraphic,
+        graphic: Arc<SvgGraphic>,
     },
     Image {
         x: f32,
@@ -180,6 +181,7 @@ struct Paginator {
     anchors: HashMap<String, AnchorPos>,
     outline: Vec<OutlineEntry>,
     quote_bars: Vec<QuoteBar>,
+    svg_cache: SvgCache,
 }
 
 impl Paginator {
@@ -197,6 +199,7 @@ impl Paginator {
             anchors: HashMap::new(),
             outline: Vec::new(),
             quote_bars: Vec::new(),
+            svg_cache: SvgCache::new(),
         }
     }
 
@@ -336,6 +339,7 @@ pub(crate) fn layout_document(
     opts: &PdfOptions,
     fonts: &mut FontStore,
 ) -> LaidOutDocument {
+    fonts.set_max_inline_math_height((opts.page.content_height() * 0.5).max(40.0));
     let mut paginator = Paginator::new(opts.page);
     let ctx = LayoutContext {
         x: opts.page.margin_left_pt,
@@ -353,15 +357,26 @@ pub(crate) fn layout_document(
         layout_frontmatter(fm, ctx, &mut paginator, fonts);
     }
 
-    for block in &doc.blocks {
-        layout_block(block, ctx, &mut paginator, fonts, None);
-    }
+    layout_blocks(&doc.blocks, ctx, &mut paginator, fonts, None);
 
     if !doc.footnotes.is_empty() {
         layout_footnotes(&doc.footnotes, ctx, &mut paginator, fonts);
     }
 
     paginator.finish()
+}
+
+fn layout_blocks(
+    blocks: &[Block],
+    ctx: LayoutContext,
+    p: &mut Paginator,
+    fonts: &mut FontStore,
+    mut marker: Option<(f32, ListMarker)>,
+) {
+    for (idx, block) in blocks.iter().enumerate() {
+        let next = blocks.get(idx + 1);
+        layout_block(block, next, ctx, p, fonts, marker.take());
+    }
 }
 
 fn layout_frontmatter(
@@ -396,34 +411,93 @@ fn layout_frontmatter(
         struct FmRow {
             key_lines: Vec<ShapedLine>,
             val_lines: Vec<ShapedLine>,
-            height: f32,
         }
 
         let mut rows = Vec::with_capacity(fm.entries.len());
         for (k, v) in &fm.entries {
             let key_lines = fonts.shape_plain(k, &key_style, key_col_w);
             let val_lines = fonts.shape_plain(v, &val_style, val_col_w);
-            let kh: f32 = key_lines.iter().map(|l| l.height).sum();
-            let vh: f32 = val_lines.iter().map(|l| l.height).sum();
-            let height = kh.max(vh).max(SMALL_LINE_HEIGHT) + 3.0;
             rows.push(FmRow {
                 key_lines,
                 val_lines,
-                height,
             });
         }
 
-        let mut idx = 0;
-        while idx < rows.len() {
-            let min_needed = pad_y * 2.0 + rows[idx].height;
-            p.ensure_space(min_needed);
-            let avail = (p.remaining() - pad_y * 2.0).max(rows[idx].height);
-            let slice_start = idx;
+        struct FmSlice {
+            key_lines: Vec<ShapedLine>,
+            val_lines: Vec<ShapedLine>,
+            height: f32,
+        }
+
+        let mut row_idx = 0;
+        let mut key_off = 0;
+        let mut val_off = 0;
+        while row_idx < rows.len() {
+            let cur = &rows[row_idx];
+            let first_h = cur
+                .key_lines
+                .get(key_off)
+                .map_or(0.0, |l| l.height)
+                .max(cur.val_lines.get(val_off).map_or(0.0, |l| l.height))
+                .max(SMALL_LINE_HEIGHT);
+            p.ensure_space(pad_y * 2.0 + first_h);
+            let avail = (p.remaining() - pad_y * 2.0).max(first_h);
+
+            let mut page_slices: Vec<FmSlice> = Vec::new();
             let mut slice_h = 0.0;
-            while idx < rows.len() && (idx == slice_start || slice_h + rows[idx].height <= avail) {
-                slice_h += rows[idx].height;
-                idx += 1;
+
+            while row_idx < rows.len() {
+                let r = &rows[row_idx];
+                let min_step = r
+                    .key_lines
+                    .get(key_off)
+                    .map_or(0.0, |l| l.height)
+                    .max(r.val_lines.get(val_off).map_or(0.0, |l| l.height))
+                    .max(SMALL_LINE_HEIGHT);
+                if !page_slices.is_empty() && slice_h + min_step > avail {
+                    break;
+                }
+                let rem = (avail - slice_h).max(min_step);
+
+                let mut k_end = key_off;
+                let mut kh = 0.0;
+                while k_end < r.key_lines.len()
+                    && (k_end == key_off || kh + r.key_lines[k_end].height <= rem)
+                {
+                    kh += r.key_lines[k_end].height;
+                    k_end += 1;
+                }
+
+                let mut v_end = val_off;
+                let mut vh = 0.0;
+                while v_end < r.val_lines.len()
+                    && (v_end == val_off || vh + r.val_lines[v_end].height <= rem)
+                {
+                    vh += r.val_lines[v_end].height;
+                    v_end += 1;
+                }
+
+                let row_done = k_end >= r.key_lines.len() && v_end >= r.val_lines.len();
+                let gap = if row_done { 3.0 } else { 0.0 };
+                let chunk_h = kh.max(vh).max(SMALL_LINE_HEIGHT) + gap;
+                page_slices.push(FmSlice {
+                    key_lines: r.key_lines[key_off..k_end].to_vec(),
+                    val_lines: r.val_lines[val_off..v_end].to_vec(),
+                    height: chunk_h,
+                });
+                slice_h += chunk_h;
+
+                if row_done {
+                    row_idx += 1;
+                    key_off = 0;
+                    val_off = 0;
+                } else {
+                    key_off = k_end;
+                    val_off = v_end;
+                    break;
+                }
             }
+
             let box_y = p.cursor_y;
             let box_h = slice_h + pad_y * 2.0;
             p.push_item(DrawItem::Rect {
@@ -436,23 +510,23 @@ fn layout_frontmatter(
             });
 
             let mut row_y = box_y + pad_y;
-            for row in &rows[slice_start..idx] {
+            for slice in page_slices {
                 let mut ky = row_y;
-                for line in &row.key_lines {
+                for line in slice.key_lines {
                     let h = line.height;
-                    p.place_shaped_line(ctx.x + pad_x, ky, line.clone());
+                    p.place_shaped_line(ctx.x + pad_x, ky, line);
                     ky += h;
                 }
                 let mut vy = row_y;
-                for line in &row.val_lines {
+                for line in slice.val_lines {
                     let h = line.height;
-                    p.place_shaped_line(ctx.x + pad_x + key_col_w + col_gap, vy, line.clone());
+                    p.place_shaped_line(ctx.x + pad_x + key_col_w + col_gap, vy, line);
                     vy += h;
                 }
-                row_y += row.height;
+                row_y += slice.height;
             }
             p.cursor_y = box_y + box_h;
-            if idx < rows.len() {
+            if row_idx < rows.len() {
                 p.new_page();
             }
         }
@@ -471,6 +545,7 @@ enum ListMarker {
 
 fn layout_block(
     block: &Block,
+    next_block: Option<&Block>,
     ctx: LayoutContext,
     p: &mut Paginator,
     fonts: &mut FontStore,
@@ -478,7 +553,7 @@ fn layout_block(
 ) {
     match block {
         Block::Heading { level, id, content } => {
-            layout_heading(*level, id, content, ctx, p, fonts);
+            layout_heading(*level, id, content, next_block, ctx, p, fonts, marker);
         }
         Block::Paragraph(inlines) => {
             if let Some(images) = extract_standalone_images(inlines) {
@@ -503,9 +578,7 @@ fn layout_block(
                 muted: true,
                 ..ctx
             };
-            for child in children {
-                layout_block(child, child_ctx, p, fonts, marker.take());
-            }
+            layout_blocks(children, child_ctx, p, fonts, marker.take());
             p.pop_quote_bar();
             p.add_gap(BLOCK_GAP * 0.5);
         }
@@ -515,6 +588,10 @@ fn layout_block(
             tight,
             items,
         } => {
+            if let Some((mx, mk)) = marker.take() {
+                p.ensure_space(ctx.base_line_height);
+                draw_list_marker(mx, p.cursor_y, &mk, ctx, p, fonts);
+            }
             layout_list(*ordered, *start, *tight, items, ctx, p, fonts);
         }
         Block::CodeBlock { code, .. } => {
@@ -536,6 +613,10 @@ fn layout_block(
             p.ensure_space(16.0);
             p.add_gap(6.0);
             let y = p.cursor_y;
+            if let Some((mx, mk)) = marker.take() {
+                let marker_y = (y - ctx.base_line_height * 0.5).max(p.spec.margin_top_pt);
+                draw_list_marker(mx, marker_y, &mk, ctx, p, fonts);
+            }
             p.push_item(DrawItem::Line {
                 x1: ctx.x,
                 y1: y,
@@ -565,23 +646,150 @@ fn layout_block(
     }
 }
 
-fn layout_heading(
-    level: u8,
-    id: &str,
-    content: &[Inline],
+fn min_follow_height(
+    next_block: Option<&Block>,
     ctx: LayoutContext,
     p: &mut Paginator,
     fonts: &mut FontStore,
-) {
-    let lvl = level.clamp(1, 6);
-    let (font_size, line_height, top_gap, bottom_gap, has_rule) = match lvl {
+) -> f32 {
+    let Some(block) = next_block else {
+        return 0.0;
+    };
+    match block {
+        Block::Heading { level, content, .. } => {
+            let lvl = (*level).clamp(1, 6);
+            let (font_size, line_height, top_gap, bottom_gap, has_rule) = heading_metrics(lvl);
+            let style = TextStyle {
+                font_size,
+                line_height,
+                color: if lvl >= 6 || ctx.muted {
+                    COLOR_MUTED
+                } else {
+                    COLOR_INK
+                },
+                bold: true,
+                ..TextStyle::body()
+            };
+            let lines = fonts.shape_inlines(content, &style, ctx.width);
+            let text_h: f32 = lines.iter().map(|l| l.height).sum::<f32>().max(line_height);
+            let rule_extra = if has_rule { 5.0 } else { 0.0 };
+            top_gap + text_h + rule_extra + bottom_gap + MIN_HEADING_FOLLOW_PT
+        }
+        Block::Paragraph(inlines) => {
+            if let Some(images) = extract_standalone_images(inlines)
+                && let Some((_, _, asset)) = images.first()
+            {
+                return estimate_block_image_height(asset, ctx, p);
+            }
+            let style = ctx.text_style();
+            let lines = fonts.shape_inlines(inlines, &style, ctx.width);
+            if lines.len() >= 2 {
+                lines[0].height + lines[1].height
+            } else if let Some(first) = lines.first() {
+                first.height
+            } else {
+                0.0
+            }
+        }
+        Block::CodeBlock { .. } | Block::HtmlBlock(_) => CODE_LINE_HEIGHT + 14.0,
+        Block::ThematicBreak => 16.0,
+        Block::Table { head, rows, .. } => {
+            let pad_y = 4.5;
+            let cell_lh = 14.0;
+            let mut h: f32 = 0.0;
+            if !head.is_empty() {
+                h += cell_lh + pad_y * 2.0;
+            }
+            if !rows.is_empty() {
+                h += cell_lh + pad_y * 2.0;
+            }
+            h.max(MIN_HEADING_FOLLOW_PT)
+        }
+        Block::DisplayMath { tex } => {
+            let color = if ctx.muted { COLOR_MUTED } else { COLOR_INK };
+            if let Some(svg_str) = math::render_svg_with_color(tex, true, 16, color.as_tuple())
+                && let Some(graphic) = p.svg_cache.get_or_parse(svg_str.as_bytes())
+            {
+                let max_h = (p.spec.content_height() * 0.8).max(40.0);
+                let scale = (ctx.width / graphic.width)
+                    .min(max_h / graphic.height)
+                    .min(1.0);
+                (graphic.height * scale).max(1.0) + 6.0
+            } else {
+                CODE_LINE_HEIGHT + 14.0
+            }
+        }
+        Block::BlockQuote(children) => {
+            let child_ctx = LayoutContext {
+                x: ctx.x + 12.0,
+                width: (ctx.width - 12.0).max(20.0),
+                muted: true,
+                ..ctx
+            };
+            2.0 + min_follow_height(children.first(), child_ctx, p, fonts)
+        }
+        Block::List { tight, items, .. } => {
+            let indent = 18.0;
+            let item_ctx = LayoutContext {
+                x: ctx.x + indent,
+                width: (ctx.width - indent).max(20.0),
+                list_depth: ctx.list_depth + 1,
+                block_gap: if *tight { BLOCK_GAP * 0.4 } else { BLOCK_GAP },
+                ..ctx
+            };
+            match items.first().and_then(|it| it.blocks.first()) {
+                Some(first_block) => min_follow_height(Some(first_block), item_ctx, p, fonts),
+                None => ctx.base_line_height,
+            }
+        }
+    }
+}
+
+fn estimate_block_image_height(asset: &ImageAsset, ctx: LayoutContext, p: &mut Paginator) -> f32 {
+    let max_w = ctx.width;
+    let max_h = (p.spec.content_height() * 0.85).max(40.0);
+    match asset {
+        ImageAsset::Inline { mime, bytes } => {
+            if *mime == "image/svg+xml" {
+                if let Some(graphic) = p.svg_cache.get_or_parse(bytes) {
+                    return fit_dimensions(graphic.width, graphic.height, max_w, max_h).1;
+                }
+            } else if let Some(decoded) = decode_raster_image(mime, bytes) {
+                let (pw, ph) = decoded.px_dimensions();
+                let natural_w = (pw as f32 * CSS_PX_TO_PT).max(1.0);
+                let natural_h = (ph as f32 * CSS_PX_TO_PT).max(1.0);
+                return fit_dimensions(natural_w, natural_h, max_w, max_h).1;
+            }
+            SMALL_LINE_HEIGHT + 14.0
+        }
+        ImageAsset::Remote { .. } | ImageAsset::Missing { .. } => SMALL_LINE_HEIGHT + 14.0,
+    }
+}
+
+fn heading_metrics(lvl: u8) -> (f32, f32, f32, f32, bool) {
+    match lvl {
         1 => (21.0, 26.0, 14.0, 8.0, true),
         2 => (16.5, 21.0, 12.0, 7.0, true),
         3 => (13.5, 18.0, 10.0, 5.0, false),
         4 => (11.5, 16.0, 8.0, 4.0, false),
         5 => (10.5, 15.0, 7.0, 4.0, false),
         _ => (10.0, 14.5, 6.0, 4.0, false),
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_heading(
+    level: u8,
+    id: &str,
+    content: &[Inline],
+    next_block: Option<&Block>,
+    ctx: LayoutContext,
+    p: &mut Paginator,
+    fonts: &mut FontStore,
+    mut marker: Option<(f32, ListMarker)>,
+) {
+    let lvl = level.clamp(1, 6);
+    let (font_size, line_height, top_gap, bottom_gap, has_rule) = heading_metrics(lvl);
 
     let style = TextStyle {
         font_size,
@@ -599,15 +807,24 @@ fn layout_heading(
     let text_h: f32 = lines.iter().map(|l| l.height).sum::<f32>().max(line_height);
     let rule_extra = if has_rule { 5.0 } else { 0.0 };
     let heading_total_h = text_h + rule_extra + bottom_gap;
+    let follow_h = min_follow_height(next_block, ctx, p, fonts);
 
     let top_needed = if p.at_page_top() { 0.0 } else { top_gap };
-    if !p.at_page_top() && p.remaining() < top_needed + heading_total_h + MIN_HEADING_FOLLOW_PT {
+    let desired = if heading_total_h + follow_h <= p.spec.content_height() {
+        top_needed + heading_total_h + follow_h
+    } else {
+        top_needed + heading_total_h
+    };
+    if !p.at_page_top() && p.remaining() < desired {
         p.new_page();
     } else if !p.at_page_top() {
         p.add_gap(top_gap);
     }
 
     let start_y = p.cursor_y;
+    if let Some((mx, mk)) = marker.take() {
+        draw_list_marker(mx, start_y, &mk, ctx, p, fonts);
+    }
     let page_index = p.current_page_idx();
     if !id.is_empty() {
         p.register_anchor(id.to_owned(), ctx.x, start_y);
@@ -729,9 +946,7 @@ fn layout_list(
                 p.cursor_y += ctx.base_line_height;
             }
         } else {
-            for block in &item.blocks {
-                layout_block(block, item_ctx, p, fonts, pending_marker.take());
-            }
+            layout_blocks(&item.blocks, item_ctx, p, fonts, pending_marker.take());
         }
     }
 
@@ -978,7 +1193,12 @@ fn layout_table(
         .map(|r| shape_row(r, &body_style, fonts))
         .collect();
 
-    let draw_row = |row: &ShapedRow, is_header: bool, p: &mut Paginator| {
+    let draw_row_slice = |row: &ShapedRow,
+                          starts: &[usize],
+                          ends: &[usize],
+                          slice_h: f32,
+                          is_header: bool,
+                          p: &mut Paginator| {
         let row_y = p.cursor_y;
         let mut col_x = ctx.x;
         for &col_w in &col_widths {
@@ -986,7 +1206,7 @@ fn layout_table(
                 x: col_x,
                 y: row_y,
                 width: col_w,
-                height: row.height,
+                height: slice_h,
                 fill: if is_header { Some(COLOR_SURFACE) } else { None },
                 stroke: Some((COLOR_BORDER, 0.6)),
             });
@@ -998,7 +1218,7 @@ fn layout_table(
             let inner_w = (col_w - pad_x * 2.0).max(10.0);
             let align = alignments.get(c).copied().unwrap_or(Alignment::None);
             let mut ly = row_y + pad_y;
-            for line in lines {
+            for line in &lines[starts[c]..ends[c]] {
                 let dx = match align {
                     Alignment::Center => ((inner_w - line.width) * 0.5).max(0.0),
                     Alignment::Right => (inner_w - line.width).max(0.0),
@@ -1010,23 +1230,94 @@ fn layout_table(
             }
             col_x += col_w;
         }
-        p.cursor_y = row_y + row.height;
+        p.cursor_y = row_y + slice_h;
     };
 
+    let draw_row_whole = |row: &ShapedRow, is_header: bool, p: &mut Paginator| {
+        let starts = vec![0; num_cols];
+        let ends: Vec<usize> = row.cells.iter().map(Vec::len).collect();
+        draw_row_slice(row, &starts, &ends, row.height, is_header, p);
+    };
+
+    let draw_row_paginated =
+        |row: &ShapedRow, is_header: bool, repeat_hdr: Option<&ShapedRow>, p: &mut Paginator| {
+            let mut offsets = vec![0usize; num_cols];
+            let mut first_chunk = true;
+            while first_chunk || (0..num_cols).any(|c| offsets[c] < row.cells[c].len()) {
+                first_chunk = false;
+                let min_inner_h = (0..num_cols)
+                    .map(|c| row.cells[c].get(offsets[c]).map_or(0.0, |l| l.height))
+                    .fold(cell_line_height, f32::max);
+                let min_slice_h = min_inner_h + pad_y * 2.0;
+
+                if !p.at_page_top() && p.remaining() < min_slice_h {
+                    p.new_page();
+                    if let Some(hdr) = repeat_hdr {
+                        draw_row_whole(hdr, true, p);
+                    }
+                }
+
+                let avail_inner = (p.remaining() - pad_y * 2.0).max(min_inner_h);
+                let mut ends = offsets.clone();
+                let mut slice_inner_h = cell_line_height;
+                for c in 0..num_cols {
+                    let mut h = 0.0;
+                    while ends[c] < row.cells[c].len()
+                        && (ends[c] == offsets[c]
+                            || h + row.cells[c][ends[c]].height <= avail_inner)
+                    {
+                        h += row.cells[c][ends[c]].height;
+                        ends[c] += 1;
+                    }
+                    slice_inner_h = slice_inner_h.max(h);
+                }
+
+                let slice_h = slice_inner_h + pad_y * 2.0;
+                draw_row_slice(row, &offsets, &ends, slice_h, is_header, p);
+                offsets = ends;
+
+                if (0..num_cols).any(|c| offsets[c] < row.cells[c].len()) {
+                    p.new_page();
+                    if let Some(hdr) = repeat_hdr {
+                        draw_row_whole(hdr, true, p);
+                    }
+                }
+            }
+        };
+
+    let repeat_hdr = shaped_head
+        .as_ref()
+        .filter(|hdr| hdr.height <= p.spec.content_height() * 0.5);
+    let repeat_hdr_h = repeat_hdr.map_or(0.0, |h| h.height);
+
     if let Some(hdr) = &shaped_head {
-        let first_body_h = shaped_rows.first().map(|r| r.height).unwrap_or(0.0);
-        p.ensure_space(hdr.height + first_body_h);
-        draw_row(hdr, true, p);
+        let first_body_min = shaped_rows
+            .first()
+            .map(|r| {
+                let first_line = r
+                    .cells
+                    .iter()
+                    .filter_map(|c| c.first())
+                    .map(|l| l.height)
+                    .fold(cell_line_height, f32::max);
+                r.height.min(first_line + pad_y * 2.0)
+            })
+            .unwrap_or(0.0);
+        if hdr.height + first_body_min <= p.spec.content_height() {
+            p.ensure_space(hdr.height + first_body_min);
+        }
+        draw_row_paginated(hdr, true, None, p);
     }
 
     for row in &shaped_rows {
-        if !p.at_page_top() && p.remaining() < row.height {
+        let fits_single_page = row.height <= p.spec.content_height() - repeat_hdr_h;
+        if fits_single_page && !p.at_page_top() && p.remaining() < row.height {
             p.new_page();
-            if let Some(hdr) = &shaped_head {
-                draw_row(hdr, true, p);
+            if let Some(hdr) = repeat_hdr {
+                draw_row_whole(hdr, true, p);
             }
         }
-        draw_row(row, false, p);
+        draw_row_paginated(row, false, repeat_hdr, p);
     }
 
     p.add_gap(BLOCK_GAP);
@@ -1060,7 +1351,7 @@ fn distribute_column_widths(natural: &[f32], total_width: f32, min_col: f32) -> 
 fn layout_display_math(tex: &str, ctx: LayoutContext, p: &mut Paginator, fonts: &mut FontStore) {
     let color = if ctx.muted { COLOR_MUTED } else { COLOR_INK };
     if let Some(svg_str) = math::render_svg_with_color(tex, true, 16, color.as_tuple())
-        && let Some(graphic) = SvgGraphic::from_str(&svg_str)
+        && let Some(graphic) = p.svg_cache.get_or_parse(svg_str.as_bytes())
     {
         let max_h = (p.spec.content_height() * 0.8).max(40.0);
         let scale = (ctx.width / graphic.width)
@@ -1120,7 +1411,7 @@ fn layout_block_image(
     match asset {
         ImageAsset::Inline { mime, bytes } => {
             if *mime == "image/svg+xml" {
-                if let Some(graphic) = SvgGraphic::from_bytes(bytes) {
+                if let Some(graphic) = p.svg_cache.get_or_parse(bytes) {
                     let (draw_w, draw_h) =
                         fit_dimensions(graphic.width, graphic.height, max_w, max_h);
                     p.ensure_space(draw_h);
@@ -1323,8 +1614,9 @@ fn layout_footnotes(
         };
 
         if let Some((last, init)) = def.blocks.split_last() {
-            for b in init {
-                layout_block(b, fn_ctx, p, fonts, pending_marker.take());
+            for (idx, b) in init.iter().enumerate() {
+                let next = init.get(idx + 1).or(Some(last));
+                layout_block(b, next, fn_ctx, p, fonts, pending_marker.take());
             }
             match last {
                 Block::Paragraph(inlines) => {
@@ -1334,7 +1626,7 @@ fn layout_footnotes(
                     layout_paragraph(&extended, fn_ctx, p, fonts, pending_marker.take());
                 }
                 other => {
-                    layout_block(other, fn_ctx, p, fonts, pending_marker.take());
+                    layout_block(other, None, fn_ctx, p, fonts, pending_marker.take());
                     layout_paragraph(&[backref], fn_ctx, p, fonts, None);
                 }
             }

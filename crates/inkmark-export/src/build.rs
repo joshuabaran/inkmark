@@ -25,6 +25,7 @@ pub const MAX_TOTAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
 const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+const MAX_NESTING_DEPTH: usize = 64;
 
 /// Builds a self-contained [`ExportDoc`] from Markdown `src`.
 pub fn build_export_doc(src: &str, opts: &ExportOptions<'_>) -> ExportDoc {
@@ -154,6 +155,15 @@ struct Builder<'a> {
     total_inline_image_bytes: u64,
     blocks: Vec<BlockFrame>,
     inlines: Vec<InlineFrame>,
+    container_depth: usize,
+    skipped_blockquotes: usize,
+    skipped_lists: usize,
+    skipped_items: usize,
+    skipped_emphasis: usize,
+    skipped_strong: usize,
+    skipped_strikethrough: usize,
+    skipped_links: usize,
+    skipped_images: usize,
     used_ids: HashSet<String>,
     id_counters: HashMap<String, usize>,
     first_h1: Option<String>,
@@ -172,6 +182,15 @@ impl<'a> Builder<'a> {
             total_inline_image_bytes: 0,
             blocks: vec![BlockFrame::Root(Vec::new())],
             inlines: Vec::new(),
+            container_depth: 0,
+            skipped_blockquotes: 0,
+            skipped_lists: 0,
+            skipped_items: 0,
+            skipped_emphasis: 0,
+            skipped_strong: 0,
+            skipped_strikethrough: 0,
+            skipped_links: 0,
+            skipped_images: 0,
             used_ids: HashSet::new(),
             id_counters: HashMap::new(),
             first_h1: None,
@@ -334,7 +353,12 @@ impl<'a> Builder<'a> {
             }
             Tag::BlockQuote(_) => {
                 self.flush_item_inlines();
-                self.blocks.push(BlockFrame::BlockQuote(Vec::new()));
+                if self.container_depth >= MAX_NESTING_DEPTH {
+                    self.skipped_blockquotes += 1;
+                } else {
+                    self.container_depth += 1;
+                    self.blocks.push(BlockFrame::BlockQuote(Vec::new()));
+                }
             }
             Tag::CodeBlock(kind) => {
                 self.flush_item_inlines();
@@ -356,19 +380,28 @@ impl<'a> Builder<'a> {
             }
             Tag::List(start) => {
                 self.flush_item_inlines();
-                self.blocks.push(BlockFrame::List {
-                    ordered: start.is_some(),
-                    start: start.unwrap_or(1),
-                    tight: true,
-                    items: Vec::new(),
-                });
+                if self.container_depth >= MAX_NESTING_DEPTH {
+                    self.skipped_lists += 1;
+                } else {
+                    self.container_depth += 1;
+                    self.blocks.push(BlockFrame::List {
+                        ordered: start.is_some(),
+                        start: start.unwrap_or(1),
+                        tight: true,
+                        items: Vec::new(),
+                    });
+                }
             }
             Tag::Item => {
-                self.blocks.push(BlockFrame::Item {
-                    task: None,
-                    blocks: Vec::new(),
-                    pending_inlines: Vec::new(),
-                });
+                if self.skipped_lists > 0 {
+                    self.skipped_items += 1;
+                } else {
+                    self.blocks.push(BlockFrame::Item {
+                        task: None,
+                        blocks: Vec::new(),
+                        pending_inlines: Vec::new(),
+                    });
+                }
             }
             Tag::FootnoteDefinition(label) => {
                 self.blocks.push(BlockFrame::FootnoteDef {
@@ -402,36 +435,62 @@ impl<'a> Builder<'a> {
             Tag::TableCell => {
                 self.blocks.push(BlockFrame::TableCell(Vec::new()));
             }
-            Tag::Emphasis => self.inlines.push(InlineFrame::Emphasis(Vec::new())),
-            Tag::Strong => self.inlines.push(InlineFrame::Strong(Vec::new())),
-            Tag::Strikethrough => self.inlines.push(InlineFrame::Strikethrough(Vec::new())),
+            Tag::Emphasis => {
+                if self.inlines.len() >= MAX_NESTING_DEPTH {
+                    self.skipped_emphasis += 1;
+                } else {
+                    self.inlines.push(InlineFrame::Emphasis(Vec::new()));
+                }
+            }
+            Tag::Strong => {
+                if self.inlines.len() >= MAX_NESTING_DEPTH {
+                    self.skipped_strong += 1;
+                } else {
+                    self.inlines.push(InlineFrame::Strong(Vec::new()));
+                }
+            }
+            Tag::Strikethrough => {
+                if self.inlines.len() >= MAX_NESTING_DEPTH {
+                    self.skipped_strikethrough += 1;
+                } else {
+                    self.inlines.push(InlineFrame::Strikethrough(Vec::new()));
+                }
+            }
             Tag::Link {
                 link_type,
                 dest_url,
                 title,
                 ..
             } => {
-                let dest = if link_type == LinkType::Email
-                    && !has_scheme_ignore_case(&dest_url, "mailto:")
-                {
-                    format!("mailto:{dest_url}")
+                if self.inlines.len() >= MAX_NESTING_DEPTH {
+                    self.skipped_links += 1;
                 } else {
-                    dest_url.into_string()
-                };
-                self.inlines.push(InlineFrame::Link {
-                    dest,
-                    title: title.into_string(),
-                    content: Vec::new(),
-                });
+                    let dest = if link_type == LinkType::Email
+                        && !has_scheme_ignore_case(&dest_url, "mailto:")
+                    {
+                        format!("mailto:{dest_url}")
+                    } else {
+                        dest_url.into_string()
+                    };
+                    self.inlines.push(InlineFrame::Link {
+                        dest,
+                        title: title.into_string(),
+                        content: Vec::new(),
+                    });
+                }
             }
             Tag::Image {
                 dest_url, title, ..
             } => {
-                self.inlines.push(InlineFrame::Image {
-                    dest: dest_url.into_string(),
-                    title: title.into_string(),
-                    alt: String::new(),
-                });
+                if self.inlines.len() >= MAX_NESTING_DEPTH {
+                    self.skipped_images += 1;
+                } else {
+                    self.inlines.push(InlineFrame::Image {
+                        dest: dest_url.into_string(),
+                        title: title.into_string(),
+                        alt: String::new(),
+                    });
+                }
             }
             Tag::MetadataBlock(_)
             | Tag::DefinitionList
@@ -461,7 +520,10 @@ impl<'a> Builder<'a> {
                 }
             }
             TagEnd::BlockQuote(_) => {
-                if let Some(BlockFrame::BlockQuote(blocks)) = self.blocks.pop() {
+                if self.skipped_blockquotes > 0 {
+                    self.skipped_blockquotes -= 1;
+                } else if let Some(BlockFrame::BlockQuote(blocks)) = self.blocks.pop() {
+                    self.container_depth = self.container_depth.saturating_sub(1);
                     self.push_block(Block::BlockQuote(blocks));
                 }
             }
@@ -476,13 +538,16 @@ impl<'a> Builder<'a> {
                 }
             }
             TagEnd::List(_) => {
-                if let Some(BlockFrame::List {
+                if self.skipped_lists > 0 {
+                    self.skipped_lists -= 1;
+                } else if let Some(BlockFrame::List {
                     ordered,
                     start,
                     tight,
                     items,
                 }) = self.blocks.pop()
                 {
+                    self.container_depth = self.container_depth.saturating_sub(1);
                     self.push_block(Block::List {
                         ordered,
                         start,
@@ -492,11 +557,16 @@ impl<'a> Builder<'a> {
                 }
             }
             TagEnd::Item => {
-                self.flush_item_inlines();
-                if let Some(BlockFrame::Item { task, blocks, .. }) = self.blocks.pop()
-                    && let Some(BlockFrame::List { items, .. }) = self.blocks.last_mut()
-                {
-                    items.push(ListItem { task, blocks });
+                if self.skipped_items > 0 {
+                    self.skipped_items -= 1;
+                    self.flush_item_inlines();
+                } else {
+                    self.flush_item_inlines();
+                    if let Some(BlockFrame::Item { task, blocks, .. }) = self.blocks.pop()
+                        && let Some(BlockFrame::List { items, .. }) = self.blocks.last_mut()
+                    {
+                        items.push(ListItem { task, blocks });
+                    }
                 }
             }
             TagEnd::FootnoteDefinition => {
@@ -544,22 +614,30 @@ impl<'a> Builder<'a> {
                 }
             }
             TagEnd::Emphasis => {
-                if let Some(InlineFrame::Emphasis(content)) = self.inlines.pop() {
+                if self.skipped_emphasis > 0 {
+                    self.skipped_emphasis -= 1;
+                } else if let Some(InlineFrame::Emphasis(content)) = self.inlines.pop() {
                     self.push_inline(RawInline::Emphasis(content));
                 }
             }
             TagEnd::Strong => {
-                if let Some(InlineFrame::Strong(content)) = self.inlines.pop() {
+                if self.skipped_strong > 0 {
+                    self.skipped_strong -= 1;
+                } else if let Some(InlineFrame::Strong(content)) = self.inlines.pop() {
                     self.push_inline(RawInline::Strong(content));
                 }
             }
             TagEnd::Strikethrough => {
-                if let Some(InlineFrame::Strikethrough(content)) = self.inlines.pop() {
+                if self.skipped_strikethrough > 0 {
+                    self.skipped_strikethrough -= 1;
+                } else if let Some(InlineFrame::Strikethrough(content)) = self.inlines.pop() {
                     self.push_inline(RawInline::Strikethrough(content));
                 }
             }
             TagEnd::Link => {
-                if let Some(InlineFrame::Link {
+                if self.skipped_links > 0 {
+                    self.skipped_links -= 1;
+                } else if let Some(InlineFrame::Link {
                     dest,
                     title,
                     content,
@@ -573,7 +651,9 @@ impl<'a> Builder<'a> {
                 }
             }
             TagEnd::Image => {
-                if let Some(InlineFrame::Image { dest, title, alt }) = self.inlines.pop() {
+                if self.skipped_images > 0 {
+                    self.skipped_images -= 1;
+                } else if let Some(InlineFrame::Image { dest, title, alt }) = self.inlines.pop() {
                     let asset = self.resolve_image(&dest);
                     self.push_inline(RawInline::Image {
                         dest,
@@ -623,6 +703,16 @@ impl<'a> Builder<'a> {
                 pending_inlines: inlines,
                 ..
             }) => inlines.push(inline),
+            Some(BlockFrame::Root(blocks))
+            | Some(BlockFrame::BlockQuote(blocks))
+            | Some(BlockFrame::FootnoteDef { blocks, .. }) => {
+                let mut converted = transform_inlines(vec![inline], InlineExpansion::Autolinks);
+                if let Some(Block::Paragraph(prev)) = blocks.last_mut() {
+                    prev.append(&mut converted);
+                } else if !converted.is_empty() {
+                    blocks.push(Block::Paragraph(converted));
+                }
+            }
             _ => {}
         }
     }
@@ -1072,7 +1162,7 @@ fn has_scheme_ignore_case(s: &str, prefix: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

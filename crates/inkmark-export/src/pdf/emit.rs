@@ -78,7 +78,7 @@ pub(crate) fn emit_pdf(
                 }
                 LinkTarget::External(_) => continue,
                 LinkTarget::Internal(anchor_id) => {
-                    let Some(pos) = laid_out.anchors.get(anchor_id) else {
+                    let Some(pos) = resolve_internal_anchor(&laid_out.anchors, anchor_id) else {
                         continue;
                     };
                     Target::Destination(
@@ -102,6 +102,28 @@ pub(crate) fn emit_pdf(
     document
         .finish()
         .map_err(|err| PdfError::Render(format!("{err:?}")))
+}
+
+pub(super) fn resolve_internal_anchor<'a>(
+    anchors: &'a std::collections::HashMap<String, super::layout::AnchorPos>,
+    raw_id: &str,
+) -> Option<&'a super::layout::AnchorPos> {
+    if let Some(pos) = anchors.get(raw_id) {
+        return Some(pos);
+    }
+    let decoded = crate::build::percent_decode(raw_id);
+    if let Some(pos) = anchors.get(&decoded) {
+        return Some(pos);
+    }
+    let lower = decoded.to_lowercase();
+    if let Some(pos) = anchors.get(&lower) {
+        return Some(pos);
+    }
+    let slug = inkmark_parse::slug(&decoded);
+    if !slug.is_empty() {
+        return anchors.get(&slug);
+    }
+    None
 }
 
 fn draw_item(surface: &mut Surface<'_>, item: &DrawItem, fonts: &mut FontStore) {

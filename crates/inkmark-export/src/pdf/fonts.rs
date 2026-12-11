@@ -136,7 +136,7 @@ pub(crate) struct InlineSvgItem {
     pub y: f32,
     pub width: f32,
     pub height: f32,
-    pub graphic: SvgGraphic,
+    pub graphic: Arc<SvgGraphic>,
 }
 
 #[derive(Clone, Debug)]
@@ -158,16 +158,18 @@ pub(crate) struct ShapedLine {
     pub anchors: Vec<LineAnchor>,
 }
 
+#[derive(Clone)]
 struct InlineSpan {
     text: String,
     style: TextStyle,
-    inline_svg: Option<(SvgGraphic, f32, f32)>,
+    inline_svg: Option<(Arc<SvgGraphic>, f32, f32)>,
 }
 
 pub(crate) struct FontStore {
     font_system: FontSystem,
     cache: HashMap<fontdb::ID, Option<Font>>,
     nbsp_widths: HashMap<u32, f32>,
+    max_inline_math_height: f32,
 }
 
 impl FontStore {
@@ -176,7 +178,12 @@ impl FontStore {
             font_system: FontSystem::new(),
             cache: HashMap::new(),
             nbsp_widths: HashMap::new(),
+            max_inline_math_height: 360.0,
         }
+    }
+
+    pub(crate) fn set_max_inline_math_height(&mut self, max_h: f32) {
+        self.max_inline_math_height = max_h.max(24.0);
     }
 
     pub(crate) fn krilla_font(&mut self, id: fontdb::ID) -> Option<Font> {
@@ -361,19 +368,32 @@ impl FontStore {
                         math::render_svg_with_color(tex, *display, pt, style.color.as_tuple())
                         && let Some(graphic) = SvgGraphic::from_str(&svg_str)
                     {
-                        let scale = if graphic.width > max_width && max_width > 1.0 {
+                        let w_scale = if max_width > 1.0 {
                             max_width / graphic.width
                         } else {
                             1.0
                         };
-                        let draw_w = graphic.width * scale;
-                        let draw_h = graphic.height * scale;
+                        let h_scale = if self.max_inline_math_height > 1.0 {
+                            self.max_inline_math_height / graphic.height
+                        } else {
+                            1.0
+                        };
+                        let scale = w_scale.min(h_scale).min(1.0);
+                        let draw_w = (graphic.width * scale).max(1.0);
+                        let draw_h = (graphic.height * scale).max(1.0);
                         let nbsp_w = self.nbsp_width(style.font_size);
-                        let count = ((draw_w / nbsp_w).ceil() as usize).clamp(1, 512);
+                        let max_nbsps = if max_width > 1.0 {
+                            ((max_width / nbsp_w).floor() as usize).max(1)
+                        } else {
+                            512
+                        };
+                        let count = ((draw_w / nbsp_w).ceil() as usize)
+                            .min(max_nbsps)
+                            .clamp(1, 512);
                         out.push(InlineSpan {
                             text: "\u{00A0}".repeat(count),
                             style: style.clone(),
-                            inline_svg: Some((graphic, draw_w, draw_h)),
+                            inline_svg: Some((Arc::new(graphic), draw_w, draw_h)),
                         });
                     } else {
                         let delim = if *display { "$$" } else { "$" };
@@ -422,25 +442,78 @@ impl FontStore {
         base: &TextStyle,
         max_width: f32,
     ) -> Vec<ShapedLine> {
-        let metrics = Metrics::new(base.font_size, base.line_height);
-        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        let mut working: Vec<InlineSpan> = spans.to_vec();
+        let max_breaks = working.iter().filter(|s| s.inline_svg.is_some()).count();
+
+        let mut buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(base.font_size, base.line_height),
+        );
         buffer.set_wrap(Wrap::WordOrGlyph);
         buffer.set_size(Some(max_width.max(1.0)), None);
 
-        let default_attrs = attrs_for_style(base, 0);
-        let rich: Vec<(&str, Attrs<'_>)> = spans
-            .iter()
-            .enumerate()
-            .map(|(idx, span)| (span.text.as_str(), attrs_for_style(&span.style, idx)))
-            .collect();
+        for _ in 0..=max_breaks {
+            let default_attrs = attrs_for_style(base, 0);
+            let rich: Vec<(&str, Attrs<'_>)> = working
+                .iter()
+                .enumerate()
+                .map(|(idx, span)| (span.text.as_str(), attrs_for_style(&span.style, idx)))
+                .collect();
 
-        buffer.set_rich_text(rich, &default_attrs, Shaping::Advanced, None);
-        buffer.shape_until_scroll(&mut self.font_system, false);
+            buffer.set_rich_text(rich, &default_attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(&mut self.font_system, false);
 
+            let mut break_before: Option<usize> = None;
+            let mut seen_svg_spans: Vec<usize> = Vec::new();
+            'find_overrun: for run in buffer.layout_runs() {
+                for g in run.glyphs {
+                    let span_idx = g.metadata;
+                    if seen_svg_spans.contains(&span_idx) {
+                        continue;
+                    }
+                    if let Some(sp) = working.get(span_idx)
+                        && let Some((_, draw_w, _)) = &sp.inline_svg
+                    {
+                        seen_svg_spans.push(span_idx);
+                        if g.x > 0.5 && g.x + *draw_w > max_width + 1.0 {
+                            break_before = Some(span_idx);
+                            break 'find_overrun;
+                        }
+                    }
+                }
+            }
+
+            if let Some(span_idx) = break_before {
+                let already_newline = span_idx > 0 && working[span_idx - 1].text.ends_with('\n');
+                if !already_newline {
+                    working.insert(
+                        span_idx,
+                        InlineSpan {
+                            text: "\n".to_owned(),
+                            style: base.clone(),
+                            inline_svg: None,
+                        },
+                    );
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let spans = working.as_slice();
         let mut lines = Vec::new();
+        let mut placed_svgs: Vec<usize> = Vec::new();
         for run in buffer.layout_runs() {
             let mut line_height = run.line_height.max(base.line_height);
             let baseline_in_line = run.line_y - run.line_top;
+
+            let (slice_start, slice_end) = run_text_slice_bounds(run.text, run.glyphs);
+            let line_text = run
+                .text
+                .get(slice_start..slice_end)
+                .unwrap_or("")
+                .to_owned();
+            let line_text_len = line_text.len();
 
             let mut glyph_runs: Vec<GlyphRun> = Vec::new();
             let mut code_pills: Vec<CodePill> = Vec::new();
@@ -449,7 +522,6 @@ impl FontStore {
             let mut inline_svgs: Vec<InlineSvgItem> = Vec::new();
             let mut anchors: Vec<LineAnchor> = Vec::new();
             let mut seen_anchors: Vec<usize> = Vec::new();
-            let mut placed_svgs: Vec<usize> = Vec::new();
 
             let mut i = 0;
             while i < run.glyphs.len() {
@@ -471,7 +543,7 @@ impl FontStore {
                             y: y_pos,
                             width: *draw_w,
                             height: *draw_h,
-                            graphic: graphic.clone(),
+                            graphic: Arc::clone(graphic),
                         });
                     }
                     i += 1;
@@ -510,13 +582,18 @@ impl FontStore {
                     {
                         break;
                     }
+                    let start = g.start.saturating_sub(slice_start).min(line_text_len);
+                    let end = g
+                        .end
+                        .saturating_sub(slice_start)
+                        .clamp(start, line_text_len);
                     // CRITICAL krilla invariant: normalize advances and offsets by font_size.
                     batch.push(ShapedGlyph {
                         glyph_id: g.glyph_id,
                         x_advance: g.w * inv_size,
                         x_offset: g.x_offset * inv_size,
                         y_offset: g.y_offset * inv_size,
-                        range: g.start..g.end,
+                        range: start..end,
                     });
                     i += 1;
                 }
@@ -634,7 +711,7 @@ impl FontStore {
             lines.push(ShapedLine {
                 width: run.line_w,
                 height: line_height,
-                text: run.text.to_owned(),
+                text: line_text,
                 glyph_runs,
                 code_pills,
                 decorations,
@@ -646,6 +723,28 @@ impl FontStore {
 
         lines
     }
+}
+
+fn run_text_slice_bounds(text: &str, glyphs: &[cosmic_text::LayoutGlyph]) -> (usize, usize) {
+    let mut min_start = usize::MAX;
+    let mut max_end = 0;
+    let len = text.len();
+    for g in glyphs {
+        if g.start <= g.end && g.end <= len {
+            min_start = min_start.min(g.start);
+            max_end = max_end.max(g.end);
+        }
+    }
+    if min_start >= max_end {
+        return (0, 0);
+    }
+    while min_start > 0 && !text.is_char_boundary(min_start) {
+        min_start -= 1;
+    }
+    while max_end < len && !text.is_char_boundary(max_end) {
+        max_end += 1;
+    }
+    (min_start, max_end)
 }
 
 fn attrs_for_style(style: &TextStyle, metadata: usize) -> Attrs<'static> {

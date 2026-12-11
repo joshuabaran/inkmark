@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+use std::fmt;
 use std::io::Read;
+use std::sync::{Arc, OnceLock};
 
 use flate2::read::GzDecoder;
 use krilla::color::rgb;
@@ -9,9 +12,87 @@ use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Paint, Stroke};
 use krilla::surface::Surface;
 use resvg::{tiny_skia, usvg};
 
-const MAX_SVG_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_RASTER_SIDE_PX: u32 = 2048;
+pub(crate) const MAX_SVG_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_RASTER_SIDE_PX: u32 = 2048;
+pub(crate) const MAX_DOCUMENT_SVG_RASTER_PIXELS: u64 = 64 * 1024 * 1024;
 const RASTER_SCALE: f32 = 3.0;
+
+struct SharedSvgFonts {
+    db: Arc<usvg::fontdb::Database>,
+    default_family: String,
+}
+
+fn shared_svg_fonts() -> &'static SharedSvgFonts {
+    static FONTS: OnceLock<SharedSvgFonts> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        let preferred = [
+            "Liberation Sans",
+            "DejaVu Sans",
+            "Noto Sans",
+            "Cantarell",
+            "Inter",
+            "Ubuntu",
+        ];
+        let mut default_family = None;
+        for name in preferred {
+            if db
+                .faces()
+                .any(|f| f.families.iter().any(|(fam, _)| fam == name))
+            {
+                default_family = Some(name.to_owned());
+                break;
+            }
+        }
+        let default_family = default_family
+            .or_else(|| {
+                db.faces()
+                    .find_map(|f| f.families.first().map(|(fam, _)| fam.clone()))
+            })
+            .unwrap_or_else(|| "sans-serif".to_owned());
+        db.set_sans_serif_family(default_family.clone());
+        db.set_serif_family(default_family.clone());
+        SharedSvgFonts {
+            db: Arc::new(db),
+            default_family,
+        }
+    })
+}
+
+pub(crate) struct SvgCache {
+    entries: HashMap<Vec<u8>, Option<Arc<SvgGraphic>>>,
+    raster_pixels_used: u64,
+    raster_pixel_budget: u64,
+}
+
+impl SvgCache {
+    pub(crate) fn new() -> Self {
+        Self::with_budget(MAX_DOCUMENT_SVG_RASTER_PIXELS)
+    }
+
+    pub(crate) fn with_budget(raster_pixel_budget: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            raster_pixels_used: 0,
+            raster_pixel_budget,
+        }
+    }
+
+    pub(crate) fn get_or_parse(&mut self, bytes: &[u8]) -> Option<Arc<SvgGraphic>> {
+        if let Some(cached) = self.entries.get(bytes) {
+            return cached.clone();
+        }
+        let parsed = SvgGraphic::from_bytes_with_budget(
+            bytes,
+            &mut self.raster_pixels_used,
+            self.raster_pixel_budget,
+        )
+        .map(Arc::new);
+        self.entries.insert(bytes.to_vec(), parsed.clone());
+        parsed
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct SvgGraphic {
@@ -20,14 +101,31 @@ pub(crate) struct SvgGraphic {
     content: SvgContent,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum SvgContent {
     Vector(Vec<VectorNode>),
     Raster {
-        rgba: Vec<u8>,
+        image: Image,
         px_width: u32,
         px_height: u32,
     },
+}
+
+impl fmt::Debug for SvgContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Vector(nodes) => f.debug_tuple("Vector").field(&nodes.len()).finish(),
+            Self::Raster {
+                px_width,
+                px_height,
+                ..
+            } => f
+                .debug_struct("Raster")
+                .field("px_width", px_width)
+                .field("px_height", px_height)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +184,15 @@ enum VectorLineJoin {
 
 impl SvgGraphic {
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut used = 0;
+        Self::from_bytes_with_budget(bytes, &mut used, MAX_DOCUMENT_SVG_RASTER_PIXELS)
+    }
+
+    pub(crate) fn from_bytes_with_budget(
+        bytes: &[u8],
+        raster_pixels_used: &mut u64,
+        raster_pixel_budget: u64,
+    ) -> Option<Self> {
         let inflated;
         let xml_bytes = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
             let mut decoder = GzDecoder::new(bytes).take(MAX_SVG_UNCOMPRESSED_BYTES + 1);
@@ -103,7 +210,12 @@ impl SvgGraphic {
             bytes
         };
 
-        let mut opts = usvg::Options::default();
+        let shared_fonts = shared_svg_fonts();
+        let mut opts = usvg::Options {
+            fontdb: Arc::clone(&shared_fonts.db),
+            font_family: shared_fonts.default_family.clone(),
+            ..Default::default()
+        };
         opts.image_href_resolver.resolve_string = Box::new(|_, _| None);
 
         let tree = usvg::Tree::from_data(xml_bytes, &opts).ok()?;
@@ -122,12 +234,19 @@ impl SvgGraphic {
             });
         }
 
-        let (rgba, px_width, px_height) = rasterize_tree(&tree, width, height)?;
+        let (px_width, px_height) = raster_dimensions(width, height);
+        let needed_pixels = u64::from(px_width) * u64::from(px_height);
+        if raster_pixels_used.saturating_add(needed_pixels) > raster_pixel_budget {
+            return None;
+        }
+        let rgba = rasterize_tree(&tree, width, height, px_width, px_height)?;
+        *raster_pixels_used = raster_pixels_used.saturating_add(needed_pixels);
+        let image = Image::from_rgba8(rgba, px_width, px_height);
         Some(Self {
             width,
             height,
             content: SvgContent::Raster {
-                rgba,
+                image,
                 px_width,
                 px_height,
             },
@@ -141,6 +260,30 @@ impl SvgGraphic {
     #[cfg(test)]
     pub(crate) fn is_vector(&self) -> bool {
         matches!(self.content, SvgContent::Vector(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_content(&self) -> bool {
+        match &self.content {
+            SvgContent::Vector(nodes) => !nodes.is_empty(),
+            SvgContent::Raster {
+                px_width,
+                px_height,
+                ..
+            } => *px_width > 0 && *px_height > 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raster_dimensions_px(&self) -> Option<(u32, u32)> {
+        match &self.content {
+            SvgContent::Vector(_) => None,
+            SvgContent::Raster {
+                px_width,
+                px_height,
+                ..
+            } => Some((*px_width, *px_height)),
+        }
     }
 
     pub(crate) fn draw(
@@ -163,17 +306,12 @@ impl SvgGraphic {
                 draw_vector_nodes(surface, nodes);
                 surface.pop();
             }
-            SvgContent::Raster {
-                rgba,
-                px_width,
-                px_height,
-            } => {
+            SvgContent::Raster { image, .. } => {
                 let Some(size) = Size::from_wh(target_w, target_h) else {
                     return;
                 };
-                let image = Image::from_rgba8(rgba.clone(), *px_width, *px_height);
                 surface.push_transform(&Transform::from_translate(x, y));
-                surface.draw_image(image, size);
+                surface.draw_image(image.clone(), size);
                 surface.pop();
             }
         }
@@ -274,7 +412,11 @@ fn extract_vector_group(group: &usvg::Group) -> Option<Vec<VectorNode>> {
                     });
                 }
             }
-            usvg::Node::Image(_) | usvg::Node::Text(_) => return None,
+            usvg::Node::Text(t) => {
+                let children = extract_vector_group(t.flattened())?;
+                nodes.extend(children);
+            }
+            usvg::Node::Image(_) => return None,
         }
     }
     Some(nodes)
@@ -367,12 +509,21 @@ fn draw_vector_nodes(surface: &mut Surface<'_>, nodes: &[VectorNode]) {
     }
 }
 
-fn rasterize_tree(tree: &usvg::Tree, width: f32, height: f32) -> Option<(Vec<u8>, u32, u32)> {
+fn raster_dimensions(width: f32, height: f32) -> (u32, u32) {
     let max_side = width.max(height);
-    let scale = (RASTER_SCALE).min(MAX_RASTER_SIDE_PX as f32 / max_side);
+    let scale = RASTER_SCALE.min(MAX_RASTER_SIDE_PX as f32 / max_side);
     let px_w = ((width * scale).ceil() as u32).clamp(1, MAX_RASTER_SIDE_PX);
     let px_h = ((height * scale).ceil() as u32).clamp(1, MAX_RASTER_SIDE_PX);
+    (px_w, px_h)
+}
 
+fn rasterize_tree(
+    tree: &usvg::Tree,
+    width: f32,
+    height: f32,
+    px_w: u32,
+    px_h: u32,
+) -> Option<Vec<u8>> {
     let mut pixmap = tiny_skia::Pixmap::new(px_w, px_h)?;
     let sx = px_w as f32 / width;
     let sy = px_h as f32 / height;
@@ -389,5 +540,5 @@ fn rasterize_tree(tree: &usvg::Tree, width: f32, height: f32) -> Option<(Vec<u8>
         rgba.push(c.blue());
         rgba.push(c.alpha());
     }
-    Some((rgba, px_w, px_h))
+    Some(rgba)
 }

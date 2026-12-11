@@ -37,6 +37,8 @@ resvg = { version = "0.50.0", default-features = false, features = ["text", "sys
 # Live-pane formulas. SVG only: the egui feature is a separate renderer.
 latex-rust = { version = "3.0.3", default-features = false, features = ["std"] }
 # PDF export (M7); uses cosmic-text glyph runs directly (no duplicate rustybuzz).
+# Note: krilla 0.8.2 currently pulls duplicate `base64 0.22.1`, `imagesize 0.14.0`,
+# and `skrifa`/`read-fonts` (0.42.1/0.39.2); deduplicate when bumping krilla.
 krilla = { version = "0.8.2", default-features = false, features = ["raster-images"] }
 # Renames that never overwrite (renameat2 RENAME_NOREPLACE).
 rustix = { version = "1.1.6", features = ["fs"] }
