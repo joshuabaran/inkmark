@@ -589,12 +589,12 @@ Source: the board at https://inkmark-1-0-punch-list-quuy.pages.grok.bot/, writte
 | **M6** | HTML export and Copy as HTML | Single self-contained file: tables as `<table>`, math from `latex-rust` SVG, inlined images, print CSS, no network. Builds the shared export model that M7 reuses. |
 | **M7** | PDF export | Written by `krilla`, using the `cosmic-text` shaping the repo already does (`krilla` defaults to its own `rustybuzz` text path, so feeding it this repo's glyph runs is untraced). Includes a CLI PDF export beside S6's HTML export. This is the L item and the biggest schedule risk. Time-box it. If it slips, cut Should items. Do not ship 1.0 without PDF. |
 | **M8** | Native print (Ctrl+P) | Call `PreparePrint` on the xdg-desktop-portal Print portal, lay the PDF out to the chosen paper size, margins and orientation, then call `Print` with the file descriptor and the `token` that `PreparePrint` returned. Without the token the portal shows the dialog a second time. With no portal backend running, say so and offer Export PDF, then open the file in the default viewer. |
-| **M9** | Open config key | Ctrl+, opens `config.toml` in an editable inkmark tab, creating a commented template if missing. Pulls editable plain-text tabs (S3) into 1.0. |
+| **M9** | Open config key | Implemented. Ctrl+, (`open_config`) opens `config.toml` in an editable single-pane tab, creating a commented template if missing, focusing the existing tab if already open, working when no tabs are open, and applying settings immediately on save. Shipped together with editable plain-text tabs (S3). |
 | **M10** | AUR packages | Versioned `inkmark` and `inkmark-bin`. |
 | **M11** | Font-dependent test | Done (PR #92, `650ab4b`). `latin_only_fonts` and `page_index_finds_face_outside_script_and_common_lists` now load egui's embedded `Hack` font instead of scraping host fonts. |
 | **M12** | 1.0 stability contract | State what stays stable: config keys, CLI flags, session and state files. |
 
-**Should ship, named on the board.** S1 opt-in autosave (off by default; `[editor] autosave = false`, names are a guess; pauses while the tab is in the `DiskChanged` or `DiskMissing` state, including a background tab with no banner on screen). S2 several files on one command line. S3 editable text tabs for YAML, JSON, TOML, and `.mdx` (pulled into 1.0 with M9). S4 `.mdc` as Markdown and dot-folders (`.claude`, `.cursor`, `.github`). S5 change marks (kept in 1.0 as a Should; cut before Musts if M7 slips). S6 CLI export for HTML. S7 command palette on Ctrl+Shift+P (moving `select_paragraph` off it). S8 zoom. S9 perf backlog. S11 bug path, issue forms, CONTRIBUTING.md and SECURITY.md. S12 glibc. S13 themes. Vim-lite (S10) is a Should after the Musts, or the promised 1.1 headline.
+**Should ship, named on the board.** S1 opt-in autosave (off by default; `[editor] autosave = false`, names are a guess; pauses while the tab is in the `DiskChanged` or `DiskMissing` state, including a background tab with no banner on screen). S2 several files on one command line. S3 editable text tabs for YAML, JSON, TOML, and `.mdx` (implemented with M9; `.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, and `.mdx` open in full-width editable `CodeView` tabs with save, replace, `[editor] reload`, and crash recovery, while `.xml`, `.txt`, `.csv`, `.tsv`, `.ini`, `.conf`, `.cfg`, and `.log` remain read-only). S4 `.mdc` as Markdown and dot-folders (`.claude`, `.cursor`, `.github`). S5 change marks (kept in 1.0 as a Should; cut before Musts if M7 slips). S6 CLI export for HTML. S7 command palette on Ctrl+Shift+P (moving `select_paragraph` off it). S8 zoom. S9 perf backlog. S11 bug path, issue forms, CONTRIBUTING.md and SECURITY.md. S12 glibc. S13 themes. Vim-lite (S10) is a Should after the Musts, or the promised 1.1 headline.
 
 **Cut:** macOS (CI and experimental builds dropped; strictly Linux-only), Helix, backlinks, graph, tags and LSP. The board's Post-1.0 list and its other Cut items are on the board and not copied here.
 
@@ -602,8 +602,8 @@ Source: the board at https://inkmark-1-0-punch-list-quuy.pages.grok.bot/, writte
 
 | Release | Theme | Items |
 |---|---|---|
-| 0.4 | Safe and faithful | M1, M2, M3, M11. Start M9 with the editable code tab. |
-| 0.5 | Reads agent files properly | M4, M5, M9, S2, S3, S4. |
+| 0.4 | Safe and faithful | M1, M2, M3, M9, M11, S3 (all implemented). |
+| 0.5 | Reads agent files properly | M4, M5, S2, S4. |
 | 0.6 | HTML out | M6, S6. |
 | 0.7 | Paper | M7 (with CLI PDF), M8. |
 | 0.8 | Launch polish | S1, S5, S7, S8, S13. |
