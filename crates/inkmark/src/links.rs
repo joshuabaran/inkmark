@@ -94,7 +94,7 @@ fn local(dest: &str, base: &Path) -> Target {
         .unwrap_or(inkmark_files::FileKind::Other);
     match kind {
         inkmark_files::FileKind::Markdown => Target::File { path, anchor },
-        inkmark_files::FileKind::PreviewText => {
+        inkmark_files::FileKind::PlainText { .. } => {
             let canon = match std::fs::canonicalize(&path) {
                 Ok(canon) => canon,
                 Err(_) => return Target::Refused(format!("{name} doesn't exist")),
@@ -104,7 +104,7 @@ fn local(dest: &str, base: &Path) -> Target {
                 .and_then(|n| n.to_str())
                 .map(inkmark_files::file_kind)
                 .unwrap_or(inkmark_files::FileKind::Other);
-            if canon_kind != inkmark_files::FileKind::PreviewText {
+            if !canon_kind.is_plain_text() {
                 return refused_target_type(&name, &canon);
             }
             match std::fs::metadata(&canon) {

@@ -336,7 +336,7 @@ enum TabKind {
 fn is_preview_text_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(inkmark_files::is_preview_text_name)
+        .is_some_and(|name| inkmark_files::file_kind(name).is_plain_text())
 }
 
 fn is_read_only_doc(doc: &Document) -> bool {
@@ -1811,10 +1811,8 @@ impl App {
                 DialogKind::Open => DialogResult::Open(
                     dialog
                         .add_filter("Markdown", inkmark_files::MARKDOWN_EXTENSIONS)
-                        .add_filter(
-                            "Text & Data (read-only)",
-                            inkmark_files::PREVIEW_TEXT_EXTENSIONS,
-                        )
+                        .add_filter("Editable Text", inkmark_files::EDITABLE_TEXT_EXTENSIONS)
+                        .add_filter("Read-Only Text", inkmark_files::READ_ONLY_TEXT_EXTENSIONS)
                         .pick_file(),
                 ),
                 DialogKind::SaveAs(id) => DialogResult::SaveAs(
