@@ -14166,19 +14166,16 @@ mod tests {
             assert!(run.app.outline.rows().is_empty(), "{name}");
             assert!(run.text_rect("No headings").is_some(), "{name}");
 
-            // Mode keys do not change global Mode on plain-text tabs.
             run.key(egui::Key::E, cmd);
             run.key(egui::Key::Num1, cmd);
             run.key(egui::Key::Num2, cmd);
             assert_eq!(run.app.mode, Mode::Split, "{name}");
 
-            // Markdown cheatsheet snippet copies instead of inserting into plain-text tabs.
             let ctx = run.ctx.clone();
             run.app.insert_snippet(&ctx, "**bold**");
             assert_eq!(text(&run.app), *body, "{name}");
             assert!(!run.app.tab().doc.is_dirty(), "{name}");
 
-            // Typing edits the buffer and Ctrl+S saves it to disk.
             run.frame(vec![egui::Event::Text("// ".into())]);
             assert!(run.app.tab().doc.is_dirty(), "{name}");
             let expected_after_type = format!("// {body}");
@@ -14188,7 +14185,6 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), expected_after_type);
         }
 
-        // Ctrl+H opens Replace on an editable plain-text tab and replaces text.
         run.key(egui::Key::H, cmd);
         run.frame(vec![]);
         assert!(run.app.find_open);
@@ -14207,13 +14203,11 @@ mod tests {
         run.key(egui::Key::S, cmd);
         assert!(!run.app.tab().doc.is_dirty());
 
-        // Switching back to the Markdown tab preserves global Mode.
         run.click_tab("note.md");
         run.settle();
         assert!(!run.app.tab().is_plain_text());
         assert_eq!(run.app.mode, Mode::Split);
 
-        // Missing editable plain-text file opens an empty buffer with that path.
         let missing_json = dir.path().join("new.json");
         run.app.open_tab(missing_json.clone(), true);
         run.frame(vec![]);
@@ -14239,7 +14233,6 @@ mod tests {
             TabKind::PlainText { read_only: false }
         ));
 
-        // reload = "auto" silently reloads clean editable plain-text tab.
         run.app.settings.reload = config::ReloadMode::Auto;
         fs::write(&yaml, "version: 2\n").unwrap();
         run.app.poll_tabs_on_disk();
@@ -14247,7 +14240,6 @@ mod tests {
         assert_eq!(text(&run.app), "version: 2\n");
         assert!(run.app.tab().banner.is_none());
 
-        // reload = "ask" prompts with "Keep mine" instead of silent reload.
         run.app.settings.reload = config::ReloadMode::Ask;
         fs::write(&yaml, "version: 3\n").unwrap();
         run.app.poll_tabs_on_disk();
@@ -14257,7 +14249,6 @@ mod tests {
         assert!(run.text_rect("Keep mine").is_some());
         assert!(run.text_rect("Keep this view").is_none());
 
-        // Crash recovery writes swap for unsaved editable plain-text edits and restores on relaunch.
         run.click_text("Reload");
         run.frame(vec![]);
         assert_eq!(text(&run.app), "version: 3\n");
@@ -14292,7 +14283,6 @@ mod tests {
         fs::write(&note, "# Note\n").unwrap();
         let cfg = dir.path().join("xdg").join("inkmark").join("config.toml");
 
-        // Works with no tabs open and creates commented template when missing.
         let mut run = Run::new(dir.path(), None);
         run.app.font_files = vec![Some(cfg.clone())];
         run.app.tabs.clear();
@@ -14317,7 +14307,6 @@ mod tests {
         assert!(!run.app.tab().code.read_only);
         assert!(run.app.error.is_none());
 
-        // Opening another tab and pressing Ctrl+, focuses the existing config tab without duplicating.
         run.app.open_tab(note.clone(), true);
         run.frame(vec![]);
         assert_eq!(run.app.tabs.len(), 2);
@@ -14328,7 +14317,6 @@ mod tests {
         assert_eq!(run.app.tabs.len(), 2);
         assert!(same_file(run.app.tab().doc.path().unwrap(), &cfg));
 
-        // Saving config.toml immediately applies settings ([editor] and [keys]).
         let len = run.app.tab().doc.len();
         let valid_cfg = "[editor]\nreload = \"ask\"\n\n[keys]\nbold = \"Ctrl+L\"\n";
         run.app
@@ -14351,7 +14339,6 @@ mod tests {
         );
         assert!(run.app.error.is_none());
 
-        // Closing and re-pressing Ctrl+, preserves the existing config.toml.
         run.key(egui::Key::W, cmd);
         run.frame(vec![]);
         assert_eq!(run.app.tabs.len(), 1);
@@ -14360,7 +14347,6 @@ mod tests {
         assert_eq!(run.app.tabs.len(), 2);
         assert_eq!(text(&run.app), valid_cfg);
 
-        // Saving invalid TOML surfaces a parse error immediately.
         let len = run.app.tab().doc.len();
         let bad_cfg = "[editor\nreload = \"ask\"\n";
         run.app
