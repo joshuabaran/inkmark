@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "ab_glyph"
-version = "0.2.32"
+version = "0.2.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01c0457472c38ea5bd1c3b5ada5e368271cb550be7a4ca4a0b4634e9913f6cc2"
+checksum = "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9"
 dependencies = [
  "ab_glyph_rasterizer",
  "owned_ttf_parser",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "eframe",
  "inkmark-bench",
@@ -1969,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark-bench"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "image",
  "serde_json",
@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark-buffer"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "criterion",
  "inkmark-bench",
@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark-files"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "notify",
  "rustix 1.1.6",
@@ -2000,14 +2000,14 @@ dependencies = [
 
 [[package]]
 name = "inkmark-minimap"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "inkmark-parse"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "criterion",
  "inkmark-bench",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark-text"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cosmic-text",
  "criterion",
@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark-view"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "flate2",
@@ -2954,9 +2954,9 @@ dependencies = [
 
 [[package]]
 name = "owned_ttf_parser"
-version = "0.25.1"
+version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
+checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
 ]
