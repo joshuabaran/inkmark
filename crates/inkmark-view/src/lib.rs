@@ -5,6 +5,7 @@ mod cheatsheet;
 mod code_view;
 mod commands;
 mod folds;
+mod frontmatter;
 mod images;
 pub mod keys;
 mod lines;

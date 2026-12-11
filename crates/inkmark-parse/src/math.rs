@@ -55,6 +55,7 @@ fn allowed(span: &Span) -> bool {
     !span.style.contains(Style::CODE)
         && !span.style.contains(Style::CODE_BLOCK)
         && !span.style.contains(Style::HTML)
+        && !span.style.contains(Style::FRONTMATTER)
 }
 
 /// The `$` at `i` is the character an escape produced, so it is not an opener.

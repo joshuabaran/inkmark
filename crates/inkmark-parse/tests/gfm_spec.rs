@@ -35,7 +35,8 @@ fn rendered_text(src: &str) -> String {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES;
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     Parser::new_ext(src, options)
         .filter_map(|e| match e {
             Event::Text(t) | Event::Code(t) | Event::Html(t) | Event::InlineHtml(t) => {
@@ -128,6 +129,7 @@ fn gfm_spec_examples() {
                         | BlockKind::CodeBlock { .. }
                         | BlockKind::HtmlBlock
                         | BlockKind::TableCell
+                        | BlockKind::Frontmatter
                 )
             })
             .map(|b| b.range)

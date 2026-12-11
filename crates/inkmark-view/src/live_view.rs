@@ -1364,7 +1364,11 @@ impl LiveView {
 
     /// What raw syntax to show: around the caret, while focused.
     fn reveal(&self, doc: &Document) -> Option<Reveal> {
-        self.focused.then(|| reveal_at(doc, self.selection.head))
+        self.focused.then(|| Reveal {
+            line: doc.line_range(doc.byte_to_line(self.selection.head)),
+            caret: self.selection.head,
+            selection: self.selection.range(),
+        })
     }
 
     /// `[label]`, or as much of the label as fits in `width` followed by
@@ -1612,6 +1616,7 @@ impl LiveView {
             BlockKind::CodeBlock { .. } => LeafStyle::Code,
             BlockKind::HtmlBlock => LeafStyle::Html,
             BlockKind::ThematicBreak => LeafStyle::Rule,
+            BlockKind::Frontmatter => LeafStyle::Frontmatter { revealed: false },
             _ => LeafStyle::Paragraph,
         };
         let (pad_top, pad_bottom, inner) = match style {
@@ -1619,6 +1624,7 @@ impl LiveView {
                 (row * if level <= 2 { 0.7 } else { 0.45 }, row * 0.25, 0.0)
             }
             LeafStyle::Code | LeafStyle::Html => (CODE_PAD, CODE_PAD, CODE_PAD),
+            LeafStyle::Frontmatter { .. } => (CODE_PAD, CODE_PAD, CODE_PAD + 4.0),
             LeafStyle::Paragraph | LeafStyle::Rule => (0.0, 0.0, 0.0),
         };
 
@@ -2963,13 +2969,13 @@ impl LiveView {
         )
     }
 
-    /// Whether the caret is in a code or HTML block, where Enter keeps
-    /// indentation instead of starting a paragraph.
+    /// Whether the caret is in a code, HTML, or frontmatter block, where Enter
+    /// keeps indentation instead of starting a paragraph.
     fn in_code(&self, doc: &Document, parse: &ParseOutput) -> bool {
         leaf_at_line(doc, parse, doc.byte_to_line(self.selection.head)).is_some_and(|l| {
             matches!(
                 l.block.kind,
-                BlockKind::CodeBlock { .. } | BlockKind::HtmlBlock
+                BlockKind::CodeBlock { .. } | BlockKind::HtmlBlock | BlockKind::Frontmatter
             )
         })
     }
@@ -3438,7 +3444,7 @@ impl LiveView {
                         self.theme.mini_heading,
                     );
                 }
-                BlockKind::CodeBlock { .. } | BlockKind::HtmlBlock => {
+                BlockKind::CodeBlock { .. } | BlockKind::HtmlBlock | BlockKind::Frontmatter => {
                     m.bar(
                         painter,
                         y,
@@ -3673,6 +3679,23 @@ impl LiveView {
             LeafStyle::Code | LeafStyle::Html => {
                 let bg = Rect::from_min_max(pos2(x, top + 2.0), pos2(right, top + p.height - 2.0));
                 painter.rect_filled(bg, 4.0, self.theme.code_background);
+            }
+            LeafStyle::Frontmatter { revealed } => {
+                let bg = Rect::from_min_max(pos2(x, top + 2.0), pos2(right, top + p.height - 2.0));
+                painter.rect_filled(bg, 4.0, self.theme.code_background);
+                let border = if revealed {
+                    self.theme.quote_bar
+                } else {
+                    self.theme.divider
+                };
+                painter.rect_stroke(bg, 4.0, Stroke::new(1.0, border), StrokeKind::Inside);
+                if !revealed {
+                    let stripe = Rect::from_min_max(
+                        pos2(bg.left(), bg.top()),
+                        pos2(bg.left() + 3.0, bg.bottom()),
+                    );
+                    painter.rect_filled(stripe, 2.0, self.theme.link_markup);
+                }
             }
             LeafStyle::Rule if p.body.layout.segments.iter().all(|s| s.text.is_empty()) => {
                 let y = top + p.height / 2.0;
@@ -4125,6 +4148,7 @@ fn reveal_at(doc: &Document, caret: usize) -> Reveal {
     Reveal {
         line: doc.line_range(doc.byte_to_line(caret)),
         caret,
+        selection: caret..caret,
     }
 }
 
@@ -6264,6 +6288,69 @@ mod tests {
         assert!(
             view.preedit.is_empty(),
             "clicking in LiveView must clear active preedit"
+        );
+    }
+
+    #[test]
+    fn frontmatter_enter_keeps_indentation_and_reveals_at_cursor() {
+        use inkmark_parse::GfmParser;
+        use std::sync::Arc;
+
+        let src = "---\nname: demo\nglobs:\n  - \"*.rs\"\n---\n\n# Title\n";
+        let ctx = egui::Context::default();
+        let mut view = LiveView::new(&ctx, Id::unique("live-frontmatter"));
+        let mut doc = Document::from_text(src);
+        let mut state = ParseState::new(Arc::new(GfmParser), &doc, || {});
+        settle_parse(&mut state, &doc);
+
+        // Place caret on `# Title` and paint: frontmatter renders as a card.
+        let title_at = src.find("# Title").unwrap();
+        view.set_selection(Selection::caret(title_at));
+        view.request_focus(&ctx);
+        let _ = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(600.0, 300.0),
+        );
+        let parse = state.output();
+        let fm_leaf = parse.blocks.leaves_from(0).next().unwrap();
+        assert_eq!(fm_leaf.block.kind, BlockKind::Frontmatter);
+        let card = view.place(&doc, parse, fm_leaf.clone(), 500.0);
+        assert_eq!(
+            card.body.layout.style,
+            LeafStyle::Frontmatter { revealed: false }
+        );
+
+        // Move caret to the end of `  - "*.rs"` and press Enter: raw YAML is
+        // revealed and Enter keeps the 2-space indentation without adding `\n\n`.
+        let glob_end = src.find("*.rs\"").unwrap() + 5;
+        view.set_selection(Selection::caret(glob_end));
+        let revealed = view.place(&doc, parse, fm_leaf, 500.0);
+        assert_eq!(
+            revealed.body.layout.style,
+            LeafStyle::Frontmatter { revealed: true }
+        );
+
+        let _ = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            vec2(600.0, 300.0),
+        );
+        assert_eq!(
+            doc.slice(0..doc.len()).as_ref(),
+            "---\nname: demo\nglobs:\n  - \"*.rs\"\n  \n---\n\n# Title\n"
         );
     }
 }

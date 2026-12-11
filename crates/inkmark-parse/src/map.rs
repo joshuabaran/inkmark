@@ -28,6 +28,8 @@ impl Style {
     /// A math formula. The delimiters are syntax; the body is the source
     /// the live pane typesets. The bytes themselves are unchanged.
     pub const MATH: Self = Self(1 << 13);
+    /// Leading YAML frontmatter (`---` ... `---` or `...`).
+    pub const FRONTMATTER: Self = Self(1 << 14);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -70,6 +72,8 @@ pub enum Syntax {
     /// container prefix on the same line). Drawn in the margin like a list
     /// marker.
     FootnoteLabel,
+    /// Opening or closing YAML frontmatter delimiter (`---` or `...`).
+    FrontmatterDelimiter,
     /// Anything else the parser consumed without output, e.g. link reference
     /// definitions.
     Other,

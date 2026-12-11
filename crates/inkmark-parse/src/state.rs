@@ -128,7 +128,15 @@ impl ParseOutput {
         region: Range<usize>,
         update_defs: bool,
     ) -> Vec<DefinitionLabel> {
-        let mut text = doc.slice(region.clone()).into_owned();
+        // YAML frontmatter is only valid at byte 0 of the document. When
+        // reparsing a region that starts later, prepend a newline so a
+        // mid-document `---` block cannot be misread as frontmatter.
+        let prefix = usize::from(region.start > 0);
+        let mut text = String::with_capacity(prefix + region.len());
+        if prefix > 0 {
+            text.push('\n');
+        }
+        text.push_str(&doc.slice(region.clone()));
         let len = text.len();
         self.append_standins(&mut text, &region);
         let mut local = parser.parse(&text);
@@ -136,22 +144,29 @@ impl ParseOutput {
         let spans = local
             .map
             .iter()
-            .filter(|s| s.range.start < len)
+            .filter(|s| s.range.end > prefix && s.range.start < len)
             .map(|mut s| {
-                s.range = s.range.start + offset..s.range.end.min(len) + offset;
+                let start = s.range.start.max(prefix) - prefix + offset;
+                let end = s.range.end.min(len) - prefix + offset;
+                s.range = start..end;
                 s
             })
             .collect();
         let blocks = std::mem::take(&mut local.blocks)
             .iter()
-            .filter(|b| b.range.start < len || (b.range.is_empty() && b.range.start == len))
+            .filter(|b| {
+                (b.range.end > prefix && b.range.start < len)
+                    || (b.range.is_empty() && b.range.start >= prefix && b.range.start <= len)
+            })
             .map(|mut b| {
-                b.range = b.range.start + offset..b.range.end.min(len) + offset;
+                let start = b.range.start.max(prefix) - prefix + offset;
+                let end = b.range.end.min(len) - prefix + offset;
+                b.range = start..end;
                 b
             })
             .collect();
         let changed = if update_defs {
-            self.replace_definitions(&region, len, &mut local)
+            self.replace_definitions(&region, prefix, len, &mut local)
         } else {
             Vec::new()
         };
@@ -353,6 +368,7 @@ impl ParseOutput {
     fn replace_definitions(
         &mut self,
         region: &Range<usize>,
+        prefix: usize,
         len: usize,
         local: &mut ParseOutput,
     ) -> Vec<DefinitionLabel> {
@@ -367,9 +383,11 @@ impl ParseOutput {
         });
         let added = std::mem::take(&mut local.definitions)
             .into_iter()
-            .filter(|d| d.range.start < len)
+            .filter(|d| d.range.end > prefix && d.range.start < len)
             .map(|mut d| {
-                d.range = d.range.start + region.start..d.range.end.min(len) + region.start;
+                let start = d.range.start.max(prefix) - prefix + region.start;
+                let end = d.range.end.min(len) - prefix + region.start;
+                d.range = start..end;
                 d
             });
         for d in added {

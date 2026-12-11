@@ -17,14 +17,14 @@ impl MarkdownParser for PulldownParser {
 }
 
 /// GitHub Flavored Markdown: CommonMark plus tables, strikethrough, task
-/// lists, footnotes (pulldown-cmark's extensions) and autolink literals
-/// (ours).
+/// lists, footnotes (pulldown-cmark's extensions), leading YAML frontmatter,
+/// and autolink literals (ours).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GfmParser;
 
 impl MarkdownParser for GfmParser {
     fn parse(&self, src: &str) -> ParseOutput {
-        let mut out = Builder::new(src, GFM_OPTIONS).run();
+        let mut out = parse_gfm(src);
         crate::autolinks::mark(src, &mut out.map);
         crate::math::mark(src, &mut out.map);
         out
@@ -33,9 +33,95 @@ impl MarkdownParser for GfmParser {
 
 #[cfg(test)]
 pub(crate) fn gfm_before_math(src: &str) -> ParseOutput {
-    let mut out = Builder::new(src, GFM_OPTIONS).run();
+    let mut out = parse_gfm(src);
     crate::autolinks::mark(src, &mut out.map);
     out
+}
+
+/// Maximum size of a leading YAML frontmatter block. Capped so an unclosed
+/// `---` at the start of a huge file never scans past 64 KiB.
+const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
+
+/// Byte offset immediately after a leading YAML frontmatter block (`---` on
+/// line 1 closed by `---` or `...`), including its trailing line ending if
+/// present. Returns `None` if `src` does not start with a closed frontmatter
+/// block within `MAX_FRONTMATTER_BYTES`.
+fn leading_frontmatter_end(src: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let first_nl = bytes.iter().position(|&b| b == b'\n')?;
+    let first_line = src[..first_nl].trim_end_matches('\r');
+    if first_line
+        .strip_prefix("---")?
+        .bytes()
+        .any(|b| b != b' ' && b != b'\t')
+    {
+        return None;
+    }
+    let mut pos = first_nl + 1;
+    let limit = src.len().min(MAX_FRONTMATTER_BYTES);
+    while pos < limit {
+        let next_nl = bytes[pos..limit]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i);
+        let line_end = next_nl.unwrap_or(src.len());
+        if line_end > limit {
+            return None;
+        }
+        let line = src[pos..line_end].trim_end_matches('\r');
+        if let Some(rest) = line
+            .strip_prefix("---")
+            .or_else(|| line.strip_prefix("..."))
+            && rest.bytes().all(|b| b == b' ' || b == b'\t')
+        {
+            return Some(next_nl.map_or(line_end, |nl| nl + 1));
+        }
+        pos = next_nl? + 1;
+    }
+    None
+}
+
+fn parse_gfm(src: &str) -> ParseOutput {
+    let Some(fm_end) = leading_frontmatter_end(src) else {
+        return Builder::new(src, GFM_OPTIONS).run();
+    };
+    let fm = Builder::new(
+        &src[..fm_end],
+        GFM_OPTIONS | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,
+    )
+    .run();
+    if !fm.blocks.iter().any(|b| b.kind == BlockKind::Frontmatter) {
+        return Builder::new(src, GFM_OPTIONS).run();
+    }
+    if fm_end == src.len() {
+        return fm;
+    }
+    let body = Builder::new(&src[fm_end..], GFM_OPTIONS).run();
+    let mut blocks: Vec<Block> = fm.blocks.iter().collect();
+    blocks.extend(body.blocks.iter().map(|mut b| {
+        b.range = b.range.start + fm_end..b.range.end + fm_end;
+        b
+    }));
+    let mut spans: Vec<Span> = fm.map.iter().collect();
+    spans.extend(body.map.iter().map(|mut s| {
+        s.range = s.range.start + fm_end..s.range.end + fm_end;
+        s
+    }));
+    let definitions = body
+        .definitions
+        .into_iter()
+        .map(|mut d| {
+            d.range = d.range.start + fm_end..d.range.end + fm_end;
+            d
+        })
+        .collect();
+    ParseOutput {
+        blocks: BlockTree::from_blocks(blocks),
+        map: SourceMap::from_spans(spans),
+        link_defs: body.link_defs,
+        footnotes: body.footnotes,
+        definitions,
+    }
 }
 
 /// pulldown-cmark's extensions that make up GFM (autolinks are ours).
@@ -73,6 +159,7 @@ enum OpenTag {
     TableRow,
     TableCell,
     FootnoteDefinition,
+    Frontmatter,
     /// Extension tags we don't enable; kept so the stack stays balanced.
     Other,
 }
@@ -341,6 +428,7 @@ impl<'a> Builder<'a> {
                     Some(BlockKind::FootnoteDefinition),
                 )
             }
+            Tag::MetadataBlock(_) => (OpenTag::Frontmatter, Some(BlockKind::Frontmatter)),
             _ => (OpenTag::Other, None),
         };
         let block = block.map(|kind| {
@@ -378,6 +466,7 @@ impl<'a> Builder<'a> {
                 OpenTag::Strikethrough => style.insert(Style::STRIKE),
                 OpenTag::TableHead => style.insert(Style::TABLE_HEAD),
                 OpenTag::FootnoteReference => style.insert(Style::FOOTNOTE),
+                OpenTag::Frontmatter => style.insert(Style::FRONTMATTER),
                 OpenTag::Paragraph
                 | OpenTag::FootnoteDefinition
                 | OpenTag::Other
@@ -570,6 +659,7 @@ impl<'a> Builder<'a> {
                 return Syntax::HeadingMarker;
             }
             Some(OpenTag::FencedCode) => return Syntax::Fence,
+            Some(OpenTag::Frontmatter) => return Syntax::FrontmatterDelimiter,
             Some(OpenTag::Table | OpenTag::TableHead | OpenTag::TableRow | OpenTag::TableCell)
                 if innermost_inline.is_none() =>
             {
@@ -943,5 +1033,81 @@ mod tests {
             out.link_defs.get("a").map(String::as_str),
             Some("https://one.example")
         );
+    }
+
+    #[test]
+    fn yaml_frontmatter_parses_at_document_start_without_autolinks_or_math() {
+        let src = "---\nname: demo\nurl: https://example.com\nprice: $10 + $20\n---\n\n# Body\n";
+        let out = GfmParser.parse(src);
+        out.map.validate(src.len()).unwrap();
+
+        let first = out.blocks.iter().next().unwrap();
+        assert_eq!(first.kind, BlockKind::Frontmatter);
+        assert_eq!(
+            &src[first.range.clone()],
+            "---\nname: demo\nurl: https://example.com\nprice: $10 + $20\n---"
+        );
+
+        let fm_spans = out.map.spans_in(first.range.clone());
+        let delims: Vec<&str> = fm_spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::Syntax(Syntax::FrontmatterDelimiter))
+            .map(|s| &src[s.range.clone()])
+            .collect();
+        assert_eq!(delims, vec!["---\n", "---"]);
+        assert!(
+            fm_spans
+                .iter()
+                .all(|s| s.style.contains(Style::FRONTMATTER))
+        );
+        assert!(
+            fm_spans
+                .iter()
+                .all(|s| !s.style.contains(Style::LINK) && !s.style.contains(Style::MATH))
+        );
+
+        // Dots closer also parses as frontmatter.
+        let dots = GfmParser.parse("---\nkey: val\n...\n");
+        dots.map.validate("---\nkey: val\n...\n".len()).unwrap();
+        assert_eq!(
+            dots.blocks.iter().next().unwrap().kind,
+            BlockKind::Frontmatter
+        );
+
+        // Empty `---\n---\n` stays thematic breaks (pulldown-cmark requires a body).
+        let empty = GfmParser.parse("---\n---\n");
+        empty.map.validate("---\n---\n".len()).unwrap();
+        assert!(
+            empty
+                .blocks
+                .iter()
+                .all(|b| b.kind != BlockKind::Frontmatter)
+        );
+
+        // Plain CommonMark keeps `---` as thematic breaks / setext headings.
+        let cm = PulldownParser.parse(src);
+        assert!(cm.blocks.iter().all(|b| b.kind != BlockKind::Frontmatter));
+    }
+
+    #[test]
+    fn local_reparse_does_not_turn_mid_document_dashes_into_frontmatter() {
+        use inkmark_buffer::{Document, Edit, EditKind, Selection};
+
+        let src = "Intro\n\n---\nkey: val\n---\n\nOutro\n";
+        let mut doc = Document::from_text(src);
+        let mut out = GfmParser.parse(src);
+        assert!(out.blocks.iter().all(|b| b.kind != BlockKind::Frontmatter));
+
+        let since = doc.epoch();
+        let at = src.find("val").unwrap();
+        let _ = doc.apply(
+            vec![Edit::replace(at..at + 3, "new")],
+            Selection::caret(at),
+            Selection::caret(at + 3),
+            EditKind::Other,
+        );
+        assert!(out.catch_up(&GfmParser, &doc, since));
+        out.map.validate(doc.len()).unwrap();
+        assert!(out.blocks.iter().all(|b| b.kind != BlockKind::Frontmatter));
     }
 }
