@@ -26,6 +26,11 @@ disk are the only source of truth: no accounts, sync or plugins.
   `.mdx`), and read-only previewed text/source files are highlighted locally
   using the active Omarchy or built-in theme palette, with a one-click **Copy**
   button on fenced code blocks in the live pane.
+- **HTML export and Copy as HTML**: export any Markdown note to a single
+  self-contained HTML file (tables as `<table>`, math rendered to inline SVG,
+  local images base64-inlined, print CSS, zero network requests) from the
+  status bar **Export** menu or headlessly via `inkmark --export-html`, or
+  copy the inner HTML fragment to the clipboard with **Copy as HTML**.
 - **Per-pane minimaps**, images (PNG, JPEG, GIF, WebP, BMP, SVG), recent files.
 - **Your desktop's look**: on [Omarchy](https://omarchy.org) it uses the
   current theme's colors and follows `omarchy theme set` live; elsewhere it
@@ -120,13 +125,14 @@ with `INKMARK_RENDERER=glow` to use OpenGL.
 ## Use
 
 ```sh
-inkmark --help             # usage; inkmark --version prints the version
-inkmark --list-keys        # the key bindings below, as config.toml
-inkmark notes.md           # browses that file's folder; a missing path is a new file there
-inkmark a.md b.md cfg.json # opens all files as pinned tabs in order, browsing a.md's folder
-inkmark ~/notes a.md b.md  # browses ~/notes and opens a.md and b.md
-inkmark ~/notes            # browses the folder, with nothing open
-inkmark                    # browses the current directory and shows recent files
+inkmark --help                         # usage; inkmark --version prints the version
+inkmark --list-keys                    # the key bindings below, as config.toml
+inkmark --export-html note.md -o note.html  # export standalone HTML headlessly (- for stdin/stdout)
+inkmark notes.md                       # browses that file's folder; a missing path is a new file there
+inkmark a.md b.md cfg.json             # opens all files as pinned tabs in order, browsing a.md's folder
+inkmark ~/notes a.md b.md              # browses ~/notes and opens a.md and b.md
+inkmark ~/notes                        # browses the folder, with nothing open
+inkmark                                # browses the current directory and shows recent files
 ```
 
 | Keys | Action |
@@ -210,6 +216,8 @@ inkmark                    # browses the current directory and shows recent file
 | Ctrl+Shift+T | Reopen the closed tab (`reopen_tab`) |
 | Ctrl+Shift+/ | Show or hide the Markdown syntax cheatsheet (`show_syntax`) |
 | Ctrl+, | Open config.toml (`open_config`) |
+| — | Export as standalone HTML (`export_html`) |
+| — | Copy as HTML (`copy_html`) |
 
 Ctrl+Shift+/ opens this list of Markdown syntax. Each row shows the source in the code font and the same text rendered as in the live pane. Escape closes it, and clicking a row inserts that snippet at the caret.
 

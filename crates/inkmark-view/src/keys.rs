@@ -293,9 +293,13 @@ pub enum Action {
     ShowSyntax = 77,
     /// Open `config.toml` in an editable tab, creating a commented template if absent.
     OpenConfig = 78,
+    /// Export the active Markdown tab as a standalone HTML file.
+    ExportHtml = 79,
+    /// Copy the active Markdown tab as an HTML fragment.
+    CopyHtml = 80,
 }
 
-const COUNT: usize = 79;
+const COUNT: usize = 81;
 
 impl Action {
     pub const ALL: [Action; COUNT] = [
@@ -378,6 +382,8 @@ impl Action {
         Action::ReopenTab,
         Action::ShowSyntax,
         Action::OpenConfig,
+        Action::ExportHtml,
+        Action::CopyHtml,
     ];
 
     pub const fn index(self) -> usize {
@@ -1091,9 +1097,7 @@ impl KeyMap {
         let mut out = String::from("| Keys | Action |\n|---|---|\n");
         for action in Action::ALL {
             let keys = map.shortcut_text(action);
-            if keys.is_empty() {
-                continue;
-            }
+            let keys = if keys.is_empty() { "—" } else { &keys };
             out.push_str(&format!(
                 "| {keys} | {} (`{}`) |\n",
                 action.description(),
@@ -1765,6 +1769,22 @@ const TABLE: &[Builtin] = &[
         description: "Open config.toml",
         chords: &[chord(CTRL, Key::Comma)],
     },
+    Builtin {
+        action: Action::ExportHtml,
+        id: "export_html",
+        group: Group::File,
+        scope: Scope::App,
+        description: "Export as standalone HTML",
+        chords: &[],
+    },
+    Builtin {
+        action: Action::CopyHtml,
+        id: "copy_html",
+        group: Group::Edit,
+        scope: Scope::App,
+        description: "Copy as HTML",
+        chords: &[],
+    },
 ];
 
 impl Listed {
@@ -1851,11 +1871,19 @@ mod tests {
             map.chords(Action::PinSearchResult)
         );
         for action in Action::ALL {
-            assert!(
-                !map.chords(action).is_empty(),
-                "{} has no default",
-                action.id()
-            );
+            if matches!(action, Action::ExportHtml | Action::CopyHtml) {
+                assert!(
+                    map.chords(action).is_empty(),
+                    "{} should be unbound by default",
+                    action.id()
+                );
+            } else {
+                assert!(
+                    !map.chords(action).is_empty(),
+                    "{} has no default",
+                    action.id()
+                );
+            }
         }
         assert_eq!(map.shortcut_text(Action::Bold), "Ctrl+B");
         assert_eq!(map.shortcut_text(Action::Redo), "Ctrl+Shift+Z, Ctrl+Y");
@@ -2182,7 +2210,9 @@ mod tests {
             assert_eq!(Action::ALL[i], spec.action, "{}", spec.id);
             assert_eq!(spec.action.id(), spec.id);
             assert!(!spec.description.is_empty(), "{}", spec.id);
-            assert!(!spec.chords.is_empty(), "{} has no chord", spec.id);
+            if !matches!(spec.action, Action::ExportHtml | Action::CopyHtml) {
+                assert!(!spec.chords.is_empty(), "{} has no chord", spec.id);
+            }
             let row = &map.bindings()[i];
             assert!(!seen[spec.action.index()], "twice: {}", spec.id);
             seen[spec.action.index()] = true;
