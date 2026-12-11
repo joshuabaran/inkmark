@@ -69,6 +69,8 @@ pub struct CodeView {
     pub show_minimap: bool,
     /// Prevents editing, IME input, and heading fold toggles.
     pub read_only: bool,
+    /// Enables Markdown formatting, heading, and table shortcuts.
+    pub markdown_shortcuts: bool,
     /// The selection was set from outside in current offsets: don't map it
     /// through edits on the next sync.
     selection_current: bool,
@@ -270,6 +272,7 @@ impl CodeView {
             viewport: 0.0,
             show_minimap: true,
             read_only: false,
+            markdown_shortcuts: true,
             selection_current: false,
             pending_scroll: None,
             follow: None,
@@ -1414,6 +1417,10 @@ impl CodeView {
             }
         }
         if let Some(command) = tables::command(action) {
+            if !self.markdown_shortcuts {
+                *from_table = true;
+                return false;
+            }
             let Some(parse) = parse else {
                 *from_table = true;
                 return false;
@@ -1434,12 +1441,25 @@ impl CodeView {
         let range = sel.range();
         let head = sel.head;
         if let Some(level) = action.heading_level() {
+            if !self.markdown_shortcuts {
+                return false;
+            }
             self.apply_plan(doc, commands::set_heading(doc, sel, level));
             return true;
         }
         match action {
             Action::Undo => self.undo(doc),
             Action::Redo => self.redo(doc),
+            Action::Bold
+            | Action::Italic
+            | Action::Code
+            | Action::Strikethrough
+            | Action::Link
+            | Action::ToggleTask
+                if !self.markdown_shortcuts =>
+            {
+                return false;
+            }
             Action::Bold => self.apply_plan(doc, commands::toggle_wrap(doc, sel, "**", &["__"])),
             Action::Italic => self.apply_plan(doc, commands::toggle_wrap(doc, sel, "*", &["_"])),
             Action::Code => self.apply_plan(doc, commands::toggle_wrap(doc, sel, "`", &[])),

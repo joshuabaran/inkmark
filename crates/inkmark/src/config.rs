@@ -51,7 +51,19 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# inkmark configuration
 ///
 /// An existing file or symlink is left untouched.
 pub fn ensure_config_file(path: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(path).is_ok() {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            match std::fs::metadata(path) {
+                Ok(_) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "config.toml is a broken symlink",
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
         return Ok(());
     }
     if let Some(parent) = path.parent()
@@ -64,7 +76,14 @@ pub fn ensure_config_file(path: &Path) -> std::io::Result<()> {
         .create_new(true)
         .open(path)
     {
-        Ok(mut file) => file.write_all(DEFAULT_CONFIG_TEMPLATE.as_bytes()),
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(DEFAULT_CONFIG_TEMPLATE.as_bytes()) {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Err(err);
+            }
+            Ok(())
+        }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(err) => Err(err),
     }
@@ -482,5 +501,19 @@ mod tests {
         std::fs::write(&path, custom).unwrap();
         ensure_config_file(&path).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), custom);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_config_file_rejects_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("missing.toml");
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = ensure_config_file(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!target.exists());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
     }
 }

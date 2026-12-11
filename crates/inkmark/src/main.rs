@@ -919,22 +919,24 @@ impl App {
         self.open_tab(path, true);
     }
 
-    fn open_config(&mut self) {
-        let Some(path) = self
-            .font_files
+    fn active_config_path(&self) -> Option<PathBuf> {
+        self.font_files
             .first()
             .and_then(|p| p.as_deref())
             .map(Path::to_path_buf)
             .or_else(config::config_path)
-        else {
+    }
+
+    fn open_config(&mut self) {
+        let Some(path) = self.active_config_path() else {
             self.error = Some("Couldn't determine config.toml location".to_owned());
             return;
         };
         if let Err(err) = config::ensure_config_file(&path) {
-            self.error = Some(format!("Couldn't create {}: {err}", path.display()));
+            self.error = Some(format!("Couldn't open {}: {err}", path.display()));
             return;
         }
-        let _ = self.open_tab_now(&path, true);
+        self.open_tab(path, true);
     }
 
     /// `pin` keeps the tab. Otherwise the file goes in the one preview tab
@@ -1590,6 +1592,7 @@ impl App {
         code.line_height = code_height;
         code.show_minimap = code_minimap;
         code.read_only = read_only;
+        code.markdown_shortcuts = plain_text.is_none();
         code.set_keys(self.keys.clone());
         let (kind, focus) = match plain_text {
             Some(read_only) => (TabKind::PlainText { read_only }, Pane::Code),
@@ -1634,7 +1637,12 @@ impl App {
     }
 
     fn sync_tab_kind(&mut self, index: usize) {
-        let target = plain_text_read_only_for_doc(&self.tabs[index].doc);
+        let mut target = plain_text_read_only_for_doc(&self.tabs[index].doc);
+        if target == Some(true)
+            && (self.tabs[index].doc.is_dirty() || self.tabs[index].recovery.is_some())
+        {
+            target = Some(false);
+        }
         let current = match self.tabs[index].kind {
             TabKind::Markdown { .. } => None,
             TabKind::PlainText { read_only } => Some(read_only),
@@ -1642,6 +1650,7 @@ impl App {
         let id = self.tabs[index].id;
         if target == current {
             self.tabs[index].code.read_only = target == Some(true);
+            self.tabs[index].code.markdown_shortcuts = target.is_none();
             return;
         }
         match target {
@@ -1651,6 +1660,7 @@ impl App {
                 }
                 let tab = &mut self.tabs[index];
                 tab.code.read_only = read_only;
+                tab.code.markdown_shortcuts = false;
                 tab.kind = TabKind::PlainText { read_only };
                 tab.focus = Pane::Code;
             }
@@ -1663,9 +1673,13 @@ impl App {
                 };
                 let tab = &mut self.tabs[index];
                 tab.code.read_only = false;
+                tab.code.markdown_shortcuts = true;
                 tab.kind = kind;
                 tab.focus = default_focus;
             }
+        }
+        if index == self.active {
+            self.focus_active();
         }
     }
 
@@ -1795,10 +1809,10 @@ impl App {
             self.tab_mut().banner = None;
             self.tab_mut().disk = None;
             self.tab_mut().clear_recovery(true);
-            self.font_files
-                .first()
-                .and_then(|p| p.as_deref())
-                .is_some_and(|cfg| self.tab().doc.path().is_some_and(|p| same_file(p, cfg)))
+            let active = self.active;
+            self.sync_tab_kind(active);
+            self.active_config_path()
+                .is_some_and(|cfg| self.tab().doc.path().is_some_and(|p| same_file(p, &cfg)))
         } else {
             false
         };
@@ -2326,9 +2340,6 @@ impl App {
             match &entry.target {
                 recovery::SwapTarget::File(path) => {
                     let path = path.clone();
-                    if plain_text_read_only_for_path(&path) == Some(true) {
-                        continue;
-                    }
                     if recovery::disk_matches_swap(&path, &entry.body)
                         == recovery::DiskComparison::Matches
                     {
@@ -2425,7 +2436,7 @@ impl App {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        if tab.is_read_only() || tab.recovery.is_some() {
+        if tab.recovery.is_some() {
             return;
         }
         let Some(path) = tab.doc.path().map(Path::to_path_buf) else {
@@ -2462,6 +2473,7 @@ impl App {
         tab.recovery_seen_epoch = epoch;
         tab.recovery_due = None;
         tab.recovery_first_dirty = None;
+        self.sync_tab_kind(index);
     }
 
     fn restore_active_recovery(&mut self) {
@@ -2505,6 +2517,8 @@ impl App {
         }
         self.tab_mut().clear_recovery(true);
         self.tab_mut().banner = None;
+        let active = self.active;
+        self.sync_tab_kind(active);
         self.reveal_disk();
     }
 
@@ -5334,6 +5348,14 @@ impl App {
                 tab.focus = Pane::Code;
             }
             let _ = tab.code.take_scrolled();
+            if !tab.is_read_only()
+                && !tab.doc.is_dirty()
+                && tab.recovery.is_none()
+                && plain_text_read_only_for_doc(&tab.doc) == Some(true)
+            {
+                let active = self.active;
+                self.sync_tab_kind(active);
+            }
             return;
         }
         match self.mode {
@@ -14367,5 +14389,133 @@ mod tests {
             err.contains("config.toml"),
             "expected config parse error, got: {err:?}"
         );
+        assert_eq!(run.app.settings.reload, config::ReloadMode::Ask);
+        assert_eq!(
+            run.app.keys.shortcut_text(inkmark_view::keys::Action::Bold),
+            "Ctrl+L"
+        );
+    }
+
+    #[test]
+    fn dirty_editable_plain_text_skips_auto_reload_and_ignores_markdown_formatting_chords() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("data.json");
+        fs::write(&json, "{\"a\": 1}\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(json.clone()));
+        let cmd = egui::Modifiers::COMMAND;
+        let ctx = run.ctx.clone();
+        run.app.focus_pane(&ctx, Pane::Code);
+        run.frame(vec![]);
+
+        run.key(egui::Key::B, cmd);
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), "{\"a\": 1}\n");
+        assert!(!run.app.tab().doc.is_dirty());
+
+        run.frame(vec![egui::Event::Text(" ".into())]);
+        assert!(run.app.tab().doc.is_dirty());
+        let local_edit = text(&run.app);
+
+        run.app.settings.reload = config::ReloadMode::Auto;
+        fs::write(&json, "{\"a\": 2}\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        assert_eq!(text(&run.app), local_edit);
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskChanged)));
+    }
+
+    #[test]
+    fn dirty_rename_to_read_only_stays_saveable_recovers_and_locks_when_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recovery");
+        let json = dir.path().join("draft.json");
+        let txt = dir.path().join("draft.txt");
+        fs::write(&json, "{\"k\": 1}\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(json.clone()));
+        let cmd = egui::Modifiers::COMMAND;
+        let ctx = run.ctx.clone();
+        run.app.focus_pane(&ctx, Pane::Code);
+        run.frame(vec![]);
+        run.frame(vec![egui::Event::Text("// ".into())]);
+        assert!(run.app.tab().doc.is_dirty());
+
+        let snapshot = run.app.snapshot_move(&json);
+        fs::rename(&json, &txt).unwrap();
+        run.app.moved(&json, &txt, &snapshot);
+        run.frame(vec![]);
+
+        assert!(matches!(
+            run.app.tab().kind,
+            TabKind::PlainText { read_only: false }
+        ));
+        assert!(!run.app.tab().code.read_only);
+        assert_eq!(recovery::scan_recovery_dir(&rec_dir).entries.len(), 1);
+        drop(run);
+
+        let mut relaunched = Run::new(dir.path(), Some(txt.clone()));
+        assert!(matches!(
+            relaunched.app.tab().banner,
+            Some(Banner::Recovery)
+        ));
+        relaunched.click_text("Restore");
+        relaunched.frame(vec![]);
+        assert_eq!(text(&relaunched.app), "// {\"k\": 1}\n");
+        assert!(relaunched.app.tab().doc.is_dirty());
+        assert!(!relaunched.app.tab().is_read_only());
+
+        relaunched.key(egui::Key::S, cmd);
+        relaunched.frame(vec![]);
+        assert!(!relaunched.app.tab().doc.is_dirty());
+        assert_eq!(fs::read_to_string(&txt).unwrap(), "// {\"k\": 1}\n");
+        assert!(matches!(
+            relaunched.app.tab().kind,
+            TabKind::PlainText { read_only: true }
+        ));
+        assert!(relaunched.app.tab().code.read_only);
+    }
+
+    #[test]
+    fn save_as_across_markdown_editable_and_read_only_moves_keyboard_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path().join("note.md");
+        let json = dir.path().join("note.json");
+        let txt = dir.path().join("note.txt");
+        let md2 = dir.path().join("note2.md");
+        fs::write(&md, "# Hello\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(md.clone()));
+        run.app.mode = Mode::Live;
+        let ctx = run.ctx.clone();
+        run.app.focus_pane(&ctx, Pane::Live);
+        run.frame(vec![]);
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
+
+        run.app.save_as(json.clone());
+        run.frame(vec![]);
+        run.frame(vec![]);
+        assert!(matches!(
+            run.app.tab().kind,
+            TabKind::PlainText { read_only: false }
+        ));
+        assert!(run.app.tab().code.has_focus(&run.ctx));
+        assert_eq!(run.app.mode, Mode::Live);
+
+        run.app.save_as(txt.clone());
+        run.frame(vec![]);
+        assert!(matches!(
+            run.app.tab().kind,
+            TabKind::PlainText { read_only: true }
+        ));
+        assert!(run.app.tab().code.read_only);
+
+        let snapshot = run.app.snapshot_move(&txt);
+        fs::rename(&txt, &md2).unwrap();
+        run.app.moved(&txt, &md2, &snapshot);
+        run.frame(vec![]);
+        run.frame(vec![]);
+        assert!(matches!(run.app.tab().kind, TabKind::Markdown { .. }));
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
     }
 }

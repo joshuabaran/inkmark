@@ -569,7 +569,7 @@ Tracked in [CRO-289](https://linear.app/cronch/issue/CRO-289/read-only-preview-f
 | **R2** | [CRO-291](https://linear.app/cronch/issue/CRO-291/read-only-preview-r2-filekind-classification-and-tabkindreadonlytext) | `FileKind` and `TabKind::ReadOnlyText` | `inkmark-files` classifies `Markdown`, `PreviewText`, and `Other`. `Tab` splits into `TabKind::Markdown` and `TabKind::ReadOnlyText`. Previewable files open full-width in `CodeView` with no `ParseWorker`, a footer `read-only` badge, and Save/Replace/mode-switch disabled. |
 | **R3** | [CRO-292](https://linear.app/cronch/issue/CRO-292/read-only-preview-r3-links-disk-reload-session-restore-and-docs) | Links, disk reload, session restore, and docs | Markdown links to previewable files open in a read-only tab with symlink and regular-file guards intact. Silent disk reload, missing-file `✕`, **Ctrl+Shift+T**, and session restore pass tests, and `README.md` is updated. |
 
-**As built.** R1, R2, and R3 are complete. Previewable plain-text files, including `.txt`, open in a read-only tab inside inkmark instead of launching the desktop default app.
+**As built.** R1, R2, and R3 shipped read-only text preview, and S3 (M9/S3) later promoted `.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, and `.mdx` to editable `TabKind::PlainText { read_only: false }` tabs with save, replace, `[editor] reload`, and crash recovery. `.xml`, `.txt`, `.csv`, `.tsv`, `.ini`, `.conf`, `.cfg`, and `.log` remain read-only (`TabKind::PlainText { read_only: true }`).
 
 ### 1.0 punch-list (2026-12-08)
 
@@ -582,7 +582,7 @@ Source: the board at https://inkmark-1-0-punch-list-quuy.pages.grok.bot/, writte
 | # | Item | Notes |
 |---|------|-------|
 | **M1** | Crash recovery | Implemented. A swap copy of each dirty buffer in `$XDG_STATE_HOME/inkmark/recovery/`, written 3 seconds after the last edit (`0o700` dir, `0o600` atomic swap files). Never touches your file. On restart or file open, compares swap bytes against disk (never mtime alone): if they match, deletes the swap silently; if they differ or the file is missing, keeps the swap and shows a recovery banner (**Restore** / **Keep disk** or **Discard**; **Keep** / **Discard** for untitled drafts). Deletes the swap on save, reload, discard, or undo back to clean. Always on. |
-| **M2** | Reload on external change | Clean open Markdown tabs (active and background) reload silently up to `SILENT_RELOAD_MAX_BYTES` (4 MiB) keeping caret and scroll, configurable via `[editor] reload = "auto" \| "ask"` (default `"auto"`). Dirty tabs, active IME compositions, oversize files, `ask`, and buffers without an on-disk baseline show the banner instead (PR #95). |
+| **M2** | Reload on external change | Clean open Markdown and editable plain-text tabs (active and background) reload silently up to `SILENT_RELOAD_MAX_BYTES` (4 MiB) keeping caret and scroll, configurable via `[editor] reload = "auto" \| "ask"` (default `"auto"`). Dirty tabs, active IME compositions, oversize files, `ask`, and buffers without an on-disk baseline show the banner instead (PR #95). |
 | **M3** | Byte-faithful guarantee | Open then save is byte-identical. Table re-padding on leaving an edited table is off by default and opt-in via `[editor] format_tables_on_leave = true` (PR #93). |
 | **M4** | YAML frontmatter card | Render SKILL.md and `.mdc` frontmatter as a key/value card in the live pane. Reveal the raw YAML when the caret enters it. |
 | **M5** | Syntax highlighting | In fenced code, with a copy button. Also colors read-only preview tabs. |
