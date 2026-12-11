@@ -6,11 +6,12 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use egui::output::IMEOutput;
 use egui::{
-    Color32, CursorIcon, Event, IMEPurpose, Id, ImeEvent, Key, Modifiers, Pos2, Rect, Response,
-    Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CursorIcon, Event, FontId, IMEPurpose, Id, ImeEvent, Key, Modifiers, Pos2,
+    Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use inkmark_buffer::{Bias, Document, Edit, EditKind, Selection};
 use inkmark_parse::{
@@ -330,6 +331,12 @@ pub struct LiveView {
     /// Task checkboxes drawn last frame: hit area, source offset of the
     /// `[ ]` marker, checked.
     checkboxes: Vec<(Rect, usize, bool)>,
+    /// Copy buttons on fenced code blocks drawn last frame: hit area and block
+    /// source range.
+    copy_buttons: Vec<(Rect, Range<usize>)>,
+    /// Most recently copied fenced code block and when it was copied, for brief
+    /// "Copied" feedback on the button.
+    copied_block: Option<(Range<usize>, Instant)>,
     /// Created on the first frame, when an egui context is at hand.
     images: Option<ImageCache>,
     /// Tab that owns the images this view has asked for.
@@ -379,6 +386,8 @@ impl LiveView {
             pending_scroll: None,
             remeasure: Vec::new(),
             checkboxes: Vec::new(),
+            copy_buttons: Vec::new(),
+            copied_block: None,
             images: None,
             image_user: 0,
             math: crate::math::MathCache::default(),
@@ -492,6 +501,8 @@ impl LiveView {
         self.lines.reset();
         self.remeasure.clear();
         self.checkboxes.clear();
+        self.copy_buttons.clear();
+        self.copied_block = None;
         self.table_visit = None;
         self.selection = Selection::default();
         self.preferred_x = None;
@@ -642,6 +653,7 @@ impl LiveView {
         width: f32,
     ) {
         self.checkboxes.clear();
+        self.copy_buttons.clear();
         if pos.line >= self.lines.heights.len() {
             return;
         }
@@ -708,6 +720,7 @@ impl LiveView {
         if rewrapped {
             self.lines.invalidate();
             self.checkboxes.clear();
+            self.copy_buttons.clear();
             self.clear_table_caches();
         }
         let painter = ui.painter_at(rect);
@@ -758,7 +771,17 @@ impl LiveView {
                 .find(|(r, ..)| r.contains(p))
                 .copied()
         });
-        if on_box.is_some() {
+        let on_copy = if on_box.is_none() {
+            pointer.and_then(|p| {
+                self.copy_buttons
+                    .iter()
+                    .find(|(r, _)| r.contains(p))
+                    .cloned()
+            })
+        } else {
+            None
+        };
+        if on_box.is_some() || on_copy.is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         let mut box_clicked = false;
@@ -792,6 +815,20 @@ impl LiveView {
                 }
                 box_clicked = true;
             }
+        }
+        if let Some((_, block_range)) = on_copy
+            && ui.input(|i| i.pointer.primary_pressed())
+        {
+            if block_range.end <= doc.len()
+                && doc.is_char_boundary(block_range.start)
+                && doc.is_char_boundary(block_range.end)
+            {
+                let body = fenced_code_body(doc, state.output(), block_range.clone());
+                ui.ctx().copy_text(body);
+                self.copied_block = Some((block_range, Instant::now()));
+                ui.ctx().request_repaint_after(Duration::from_millis(1500));
+            }
+            box_clicked = true;
         }
 
         if self.focused {
@@ -883,10 +920,12 @@ impl LiveView {
             Synced::Rebuilt => {
                 self.remeasure.clear();
                 self.checkboxes.clear();
+                self.copy_buttons.clear();
                 self.table_cache.clear();
             }
             Synced::Changed(changes) => {
                 self.checkboxes.clear();
+                self.copy_buttons.clear();
                 // A rebuild that still had edits to map clears every
                 // measurement and reports Changed: nothing to re-measure.
                 // A splice leaves the lines around the edit measured, so
@@ -3267,6 +3306,7 @@ impl LiveView {
     ) -> Option<Rect> {
         let rect = frame.rect;
         self.checkboxes.clear();
+        self.copy_buttons.clear();
         let heights_len = self.lines.heights.len();
         if heights_len == 0 {
             return None;
@@ -3679,6 +3719,58 @@ impl LiveView {
             LeafStyle::Code | LeafStyle::Html => {
                 let bg = Rect::from_min_max(pos2(x, top + 2.0), pos2(right, top + p.height - 2.0));
                 painter.rect_filled(bg, 4.0, self.theme.code_background);
+                if record_hits
+                    && matches!(p.leaf.block.kind, BlockKind::CodeBlock { fenced: true })
+                    && bg.width() >= 72.0
+                    && bg.height() >= 22.0
+                {
+                    let copied = self.copied_block.as_ref().is_some_and(|(r, at)| {
+                        *r == p.leaf.block.range && at.elapsed() < Duration::from_millis(1500)
+                    });
+                    let label = if copied { "Copied" } else { "Copy" };
+                    let btn_w = if copied { 50.0 } else { 40.0 };
+                    let btn_h = 18.0;
+                    let btn = Rect::from_min_size(
+                        pos2(bg.right() - btn_w - 6.0, bg.top() + 5.0),
+                        vec2(btn_w, btn_h),
+                    );
+                    if btn.intersects(frame.rect) {
+                        let hovered = self
+                            .ctx
+                            .as_ref()
+                            .and_then(|c| c.input(|i| i.pointer.hover_pos()))
+                            .is_some_and(|pos| btn.contains(pos));
+                        let stroke_color = if copied {
+                            self.theme.task_done
+                        } else if hovered {
+                            self.theme.markup
+                        } else {
+                            self.theme.divider
+                        };
+                        let text_color = if copied {
+                            self.theme.task_done
+                        } else if hovered {
+                            self.theme.text
+                        } else {
+                            self.theme.markup
+                        };
+                        painter.rect_filled(btn, 3.0, self.theme.background);
+                        painter.rect_stroke(
+                            btn,
+                            3.0,
+                            Stroke::new(1.0, stroke_color),
+                            StrokeKind::Inside,
+                        );
+                        painter.text(
+                            btn.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            FontId::proportional(11.0),
+                            text_color,
+                        );
+                        self.copy_buttons.push((btn, p.leaf.block.range.clone()));
+                    }
+                }
             }
             LeafStyle::Frontmatter { revealed } => {
                 let bg = Rect::from_min_max(pos2(x, top + 2.0), pos2(right, top + p.height - 2.0));
@@ -3826,6 +3918,7 @@ impl LiveView {
         if rewrapped {
             self.lines.invalidate();
             self.checkboxes.clear();
+            self.copy_buttons.clear();
             self.clear_table_caches();
         }
         if parse.map.len() != doc.len() {
@@ -4314,6 +4407,24 @@ fn fit_marker_with(label: &str, mut fits: impl FnMut(&str) -> bool) -> String {
     } else {
         format!("[{}…]", &label[..grapheme_ends[best - 1]])
     }
+}
+
+/// Extracts the code content inside a fenced code block (excluding fence lines
+/// and any outer blockquote/list prefixes), stripping a single trailing newline.
+fn fenced_code_body(doc: &Document, parse: &ParseOutput, range: Range<usize>) -> String {
+    let mut out = String::new();
+    for span in parse.map.spans_in(range.clone()) {
+        if matches!(span.kind, SpanKind::Text | SpanKind::Replaced(_)) {
+            let r = span.range.start.max(range.start)..span.range.end.min(range.end);
+            if !r.is_empty() {
+                out.push_str(&doc.slice(r));
+            }
+        }
+    }
+    if out.ends_with('\n') {
+        out.pop();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -6352,5 +6463,65 @@ mod tests {
             doc.slice(0..doc.len()).as_ref(),
             "---\nname: demo\nglobs:\n  - \"*.rs\"\n  \n---\n\n# Title\n"
         );
+    }
+
+    #[test]
+    fn fenced_code_copy_button_copies_body_without_moving_caret() {
+        let src = "Intro\n\n> ```rust\n> let a = 1;\n> println!(\"{a}\");\n> ```\n";
+        let mut doc = Document::from_text(src);
+        let mut state = ParseState::new(std::sync::Arc::new(inkmark_parse::GfmParser), &doc, || {});
+        settle_parse(&mut state, &doc);
+        let ctx = egui::Context::default();
+        let mut view = LiveView::new(&ctx, Id::unique("copy-btn"));
+        view.set_selection(Selection::caret(0));
+
+        // First frame draws the fenced code block and records its Copy button.
+        let _ = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![],
+            vec2(600.0, 300.0),
+        );
+        assert_eq!(view.copy_buttons.len(), 1);
+        let btn_pos = view.copy_buttons[0].0.center();
+        let block_range = view.copy_buttons[0].1.clone();
+
+        // Click the Copy button: copies the exact code body (no fences, no `> `),
+        // keeps the caret at 0, and records `copied_block`.
+        let out = run_live_frame(
+            &ctx,
+            &mut view,
+            &mut doc,
+            &mut state,
+            vec![
+                Event::PointerMoved(btn_pos),
+                Event::PointerButton {
+                    pos: btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec2(600.0, 300.0),
+        );
+        let copied: Vec<String> = out
+            .1
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied, vec!["let a = 1;\nprintln!(\"{a}\");".to_string()]);
+        assert_eq!(view.selection().head, 0);
+        assert_eq!(
+            view.copied_block.as_ref().map(|(r, _)| r.clone()),
+            Some(block_range)
+        );
+        assert_eq!(doc.slice(0..doc.len()).as_ref(), src);
     }
 }

@@ -21,6 +21,11 @@ disk are the only source of truth: no accounts, sync or plugins.
   reveals the raw YAML when the caret enters it. Parsed by
   [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) and
   checked against every example in the CommonMark and GFM specs.
+- **Syntax highlighting & code copy**: fenced code blocks in the live pane,
+  editable plain-text tabs (`.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`,
+  `.mdx`), and read-only previewed text/source files are highlighted locally
+  using the active Omarchy or built-in theme palette, with a one-click **Copy**
+  button on fenced code blocks in the live pane.
 - **Per-pane minimaps**, images (PNG, JPEG, GIF, WebP, BMP, SVG), recent files.
 - **Your desktop's look**: on [Omarchy](https://omarchy.org) it uses the
   current theme's colors and follows `omarchy theme set` live; elsewhere it
@@ -251,11 +256,12 @@ dot-entries such as `.git`. Checking it lists all dot-files, dot-folders,
 and non-Markdown files. Structured text and config files
 (`.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, `.mdx`) open in an editable
 single-pane code tab with Save, Save As, Replace, `[editor] reload`, and crash
-recovery, without changing your Markdown split/live mode. Other plain-text data
-files (`.xml`, `.txt`, `.csv`, `.tsv`, `.ini`, `.conf`, `.cfg`, `.log`) open in
-a read-only code tab where editing, Save, Save As, and Replace are disabled and
-opening a missing path reports an error instead of creating a new file. Binaries,
-images, and scripts are shown and not opened. While a file open in a tab has
+recovery, without changing your Markdown split/live mode. Any other non-binary
+UTF-8 text or source file (up to 64 MiB, rejecting NUL bytes and invalid UTF-8)
+opens in a syntax-highlighted read-only code tab where editing, Save, Save As,
+and Replace are disabled and opening a missing path reports an error instead of
+creating a new file. Known binary formats (images, archives, executables, PDFs,
+media, fonts, databases) are shown and not opened as text. While a file open in a tab has
 unsaved edits, its row shows ●, the same mark as the status bar. A file
 changed on disk shows ↻, and a missing file shows ✕. Arrow keys move through
 the tree, Left and Right collapse and expand a folder, and Enter opens a
@@ -315,17 +321,16 @@ otherwise inkmark's own dark or light theme. `INKMARK_THEME=path/to/colors.toml`
 uses an Omarchy-style palette file instead.
 
 Ctrl+click follows a link in either pane. Links to other Markdown files
-open in a tab beside this one, resolved relative to the open file. Links to
-supported plain-text files (UTF-8, up to 64 MiB) open in a code tab inside
-inkmark (editable for `.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, and `.mdx`;
-read-only for `.xml`, `.txt`, `.csv`, `.tsv`, `.ini`, `.conf`, `.cfg`, and
-`.log`); `.txt`, `.log`, `.csv`, and `.tsv` links that are not UTF-8 or
-exceed 64 MiB fall back to your default app if not executable.
+open in a tab beside this one, resolved relative to the open file. Links to non-binary UTF-8 text and source files (up to 64 MiB) open in a
+syntax-highlighted code tab inside inkmark (editable for `.json`, `.jsonc`,
+`.yaml`, `.yml`, `.toml`, and `.mdx`; read-only for other text and source
+files); `.txt`, `.log`, `.csv`, and `.tsv` links that are not UTF-8, contain
+NUL bytes, or exceed 64 MiB fall back to your default app if not executable.
 `#heading` jumps by GitHub's anchor rules, and a footnote reference jumps
 to its note. `http`, `https`, and `mailto` links open in your default app,
 and so do links to images, PDFs, audio, video, and office documents.
-Anything else (scripts, `.desktop` files, or any file marked executable)
-isn't opened, and the status bar says why.
+Known binary formats outside that safe-document list, or any external document
+marked executable, aren't opened, and the status bar says why.
 
 inkmark keeps your line endings (LF/CRLF) and byte-order mark, saves
 atomically, and never overwrites changes made by other programs on save

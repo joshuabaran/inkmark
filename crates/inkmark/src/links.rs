@@ -295,16 +295,68 @@ mod tests {
         assert!(
             matches!(resolve("missing.png", base), Target::Refused(r) if r.contains("doesn't exist"))
         );
-        std::fs::write(base.join("run.sh"), "").unwrap();
-        assert!(
-            matches!(resolve("run.sh", base), Target::Refused(r) if r.contains("isn't a type"))
+        // Source/text files open in-app as read-only preview (never via external
+        // opener); known binaries outside SAFE_DOCUMENTS and executable external
+        // documents are refused.
+        let run_sh = base.join("run.sh");
+        std::fs::write(&run_sh, "#!/bin/sh\necho hi\n").unwrap();
+        assert_eq!(
+            resolve("run.sh", base),
+            Target::File {
+                path: run_sh.canonicalize().unwrap(),
+                anchor: None,
+            }
         );
-        std::fs::write(base.join("app.desktop"), "").unwrap();
-        assert!(matches!(resolve("app.desktop", base), Target::Refused(_)));
-        std::fs::write(base.join("diagram.svg"), "").unwrap();
+        assert_eq!(external_fallback(&run_sh), None);
+        let diagram_svg = base.join("diagram.svg");
+        std::fs::write(&diagram_svg, "<svg/>").unwrap();
+        assert_eq!(
+            resolve("diagram.svg", base),
+            Target::File {
+                path: diagram_svg.canonicalize().unwrap(),
+                anchor: None,
+            }
+        );
+        assert_eq!(
+            external_fallback(&diagram_svg),
+            None,
+            "SVG must never fall back to external opener"
+        );
+        let page_html = base.join("page.html");
+        std::fs::write(&page_html, "<html></html>\n").unwrap();
+        assert_eq!(
+            resolve("page.html", base),
+            Target::File {
+                path: page_html.canonicalize().unwrap(),
+                anchor: None,
+            }
+        );
+        assert_eq!(external_fallback(&page_html), None);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let desktop = base.join("app.desktop");
+            std::fs::write(&desktop, "[Desktop Entry]\n").unwrap();
+            std::fs::set_permissions(&desktop, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                resolve("app.desktop", base),
+                Target::File {
+                    path: desktop.canonicalize().unwrap(),
+                    anchor: None,
+                }
+            );
+            assert_eq!(
+                external_fallback(&desktop),
+                None,
+                ".desktop must never fall back to external opener"
+            );
+        }
+        std::fs::write(base.join("app.exe"), "").unwrap();
         assert!(
-            matches!(resolve("diagram.svg", base), Target::Refused(_)),
-            "SVG can run script"
+            matches!(resolve("app.exe", base), Target::Refused(r) if r.contains("isn't a type"))
+        );
+        std::fs::write(base.join("archive.zip"), "").unwrap();
+        assert!(
+            matches!(resolve("archive.zip", base), Target::Refused(r) if r.contains("isn't a type"))
         );
         {
             use std::os::unix::fs::PermissionsExt;
@@ -327,14 +379,22 @@ mod tests {
 
         // Symlinks from allowed extensions to disallowed types must be refused.
         let svg = base.join("payload.svg");
-        let desktop = base.join("app.desktop");
+        let exe = base.join("app.exe");
         let html = base.join("exploit.html");
+        let desktop = base.join("app.desktop");
+        let photo = base.join("photo.png");
         std::fs::write(&svg, "<svg/>").unwrap();
-        std::fs::write(&desktop, "[Desktop Entry]\n").unwrap();
+        std::fs::write(&exe, "MZ").unwrap();
         std::fs::write(&html, "<script/>").unwrap();
+        std::fs::write(&desktop, "[Desktop Entry]\n").unwrap();
+        std::fs::write(&photo, "").unwrap();
         symlink(&svg, base.join("diagram.png")).unwrap();
-        symlink(&desktop, base.join("note.txt")).unwrap();
+        symlink(&exe, base.join("note.txt")).unwrap();
         symlink(&html, base.join("doc.pdf")).unwrap();
+        symlink(&desktop, base.join("photo_to_desktop.png")).unwrap();
+        symlink(&desktop, base.join("doc_to_desktop.pdf")).unwrap();
+        symlink(&photo, base.join("via.desktop")).unwrap();
+        symlink(&desktop, base.join("note_to_desktop.txt")).unwrap();
 
         assert!(matches!(
             resolve("diagram.png", base),
@@ -342,12 +402,32 @@ mod tests {
         ));
         assert!(matches!(
             resolve("note.txt", base),
-            Target::Refused(r) if r.contains("note.txt") && r.contains("app.desktop") && r.contains("isn't a type")
+            Target::Refused(r) if r.contains("note.txt") && r.contains("app.exe") && r.contains("isn't a type")
         ));
         assert!(matches!(
             resolve("doc.pdf", base),
             Target::Refused(r) if r.contains("doc.pdf") && r.contains("exploit.html") && r.contains("isn't a type")
         ));
+        assert!(matches!(
+            resolve("photo_to_desktop.png", base),
+            Target::Refused(r) if r.contains("photo_to_desktop.png") && r.contains("app.desktop") && r.contains("isn't a type")
+        ));
+        assert!(matches!(
+            resolve("doc_to_desktop.pdf", base),
+            Target::Refused(r) if r.contains("doc_to_desktop.pdf") && r.contains("app.desktop") && r.contains("isn't a type")
+        ));
+        assert!(matches!(
+            resolve("via.desktop", base),
+            Target::Refused(r) if r.contains("via.desktop") && r.contains("photo.png") && r.contains("isn't a type")
+        ));
+        assert_eq!(
+            resolve("note_to_desktop.txt", base),
+            Target::File {
+                path: desktop.canonicalize().unwrap(),
+                anchor: None,
+            }
+        );
+        assert_eq!(external_fallback(&base.join("note_to_desktop.txt")), None);
 
         // Dangling symlink with a safe extension is refused as missing.
         symlink(base.join("missing.png"), base.join("dangling.png")).unwrap();
@@ -456,19 +536,19 @@ mod tests {
             Target::Refused(r) if r.contains("dangling.json") && r.contains("doesn't exist")
         ));
 
-        let desktop = base.join("app.desktop");
-        let svg = base.join("payload.svg");
-        std::fs::write(&desktop, "[Desktop Entry]\n").unwrap();
-        std::fs::write(&svg, "<svg/>").unwrap();
-        symlink(&desktop, base.join("sneaky.json")).unwrap();
-        symlink(&svg, base.join("vector.json")).unwrap();
+        let exe = base.join("app.exe");
+        let archive = base.join("bundle.zip");
+        std::fs::write(&exe, "MZ").unwrap();
+        std::fs::write(&archive, "PK").unwrap();
+        symlink(&exe, base.join("sneaky.json")).unwrap();
+        symlink(&archive, base.join("archive.json")).unwrap();
         assert!(matches!(
             resolve("sneaky.json", base),
-            Target::Refused(r) if r.contains("sneaky.json") && r.contains("app.desktop") && r.contains("isn't a type")
+            Target::Refused(r) if r.contains("sneaky.json") && r.contains("app.exe") && r.contains("isn't a type")
         ));
         assert!(matches!(
-            resolve("vector.json", base),
-            Target::Refused(r) if r.contains("vector.json") && r.contains("payload.svg") && r.contains("isn't a type")
+            resolve("archive.json", base),
+            Target::Refused(r) if r.contains("archive.json") && r.contains("bundle.zip") && r.contains("isn't a type")
         ));
 
         symlink("/dev/zero", base.join("zero.json")).unwrap();

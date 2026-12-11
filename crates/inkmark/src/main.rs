@@ -368,8 +368,10 @@ fn plain_text_read_only_for_doc(doc: &Document) -> Option<bool> {
 }
 
 fn is_preview_fallback_error(err: &OpenError) -> bool {
-    matches!(err, OpenError::InvalidUtf8 { .. })
-        || matches!(err, OpenError::Io(e) if e.kind() == std::io::ErrorKind::FileTooLarge)
+    matches!(
+        err,
+        OpenError::InvalidUtf8 { .. } | OpenError::Binary { .. }
+    ) || matches!(err, OpenError::Io(e) if e.kind() == std::io::ErrorKind::FileTooLarge)
 }
 
 /// One open document: its text, its undo stack, and the view state that
@@ -1643,6 +1645,9 @@ impl App {
         code.show_minimap = code_minimap;
         code.read_only = read_only;
         code.markdown_shortcuts = plain_text.is_none();
+        code.syntax_language = plain_text
+            .and_then(|_| doc.path())
+            .and_then(inkmark_view::syntax::Language::from_path);
         code.set_keys(self.keys.clone());
         let (kind, focus) = match plain_text {
             Some(read_only) => (TabKind::PlainText { read_only }, Pane::Code),
@@ -1698,9 +1703,13 @@ impl App {
             TabKind::PlainText { read_only } => Some(read_only),
         };
         let id = self.tabs[index].id;
+        let syntax_language = target
+            .and_then(|_| self.tabs[index].doc.path())
+            .and_then(inkmark_view::syntax::Language::from_path);
         if target == current {
             self.tabs[index].code.read_only = target == Some(true);
             self.tabs[index].code.markdown_shortcuts = target.is_none();
+            self.tabs[index].code.syntax_language = syntax_language;
             return;
         }
         match target {
@@ -1711,6 +1720,7 @@ impl App {
                 let tab = &mut self.tabs[index];
                 tab.code.read_only = read_only;
                 tab.code.markdown_shortcuts = false;
+                tab.code.syntax_language = syntax_language;
                 tab.kind = TabKind::PlainText { read_only };
                 tab.focus = Pane::Code;
             }
@@ -1724,6 +1734,7 @@ impl App {
                 let tab = &mut self.tabs[index];
                 tab.code.read_only = false;
                 tab.code.markdown_shortcuts = true;
+                tab.code.syntax_language = None;
                 tab.kind = kind;
                 tab.focus = default_focus;
             }
@@ -1926,6 +1937,7 @@ impl App {
                         .add_filter("Markdown", inkmark_files::MARKDOWN_EXTENSIONS)
                         .add_filter("Editable Text", inkmark_files::EDITABLE_TEXT_EXTENSIONS)
                         .add_filter("Read-Only Text", inkmark_files::READ_ONLY_TEXT_EXTENSIONS)
+                        .add_filter("All Files", &["*"])
                         .pick_file(),
                 ),
                 DialogKind::SaveAs(id) => DialogResult::SaveAs(
@@ -9497,9 +9509,10 @@ mod tests {
     fn a_link_to_a_safe_document_opens_in_the_default_app() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.md");
-        fs::write(&a, "[chart](chart.pdf) [tool](tool.sh)\n").unwrap();
+        fs::write(&a, "[chart](chart.pdf) [tool](tool.sh) [bin](app.exe)\n").unwrap();
         fs::write(dir.path().join("chart.pdf"), "").unwrap();
-        fs::write(dir.path().join("tool.sh"), "").unwrap();
+        fs::write(dir.path().join("tool.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        fs::write(dir.path().join("app.exe"), "").unwrap();
         let ctx = egui::Context::default();
         let mut app = app(dir.path(), Some(a.clone()));
         let mut time = 0.0;
@@ -9509,10 +9522,21 @@ mod tests {
             app.opened_urls,
             vec![dir.path().join("chart.pdf").display().to_string()]
         );
-        app.follow(offset_of(&app, "tool"));
-        assert_eq!(app.opened_urls.len(), 1, "a script isn't opened");
-        assert!(app.hint.as_ref().unwrap().0.contains("tool.sh"));
+        app.follow(offset_of(&app, "bin"));
+        assert_eq!(app.opened_urls.len(), 1, "a binary isn't opened externally");
+        assert!(app.hint.as_ref().unwrap().0.contains("app.exe"));
         assert_eq!(app.tab().doc.path(), Some(a.as_path()));
+        // Source scripts preview inside inkmark read-only, never externally.
+        app.follow(offset_of(&app, "tool"));
+        assert_eq!(app.opened_urls.len(), 1, "a script isn't opened externally");
+        assert!(matches!(
+            app.tab().kind,
+            TabKind::PlainText { read_only: true }
+        ));
+        assert!(same_file(
+            app.tab().doc.path().unwrap(),
+            &dir.path().join("tool.sh")
+        ));
     }
 
     #[test]
@@ -12953,11 +12977,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let note = dir.path().join("note.md");
         let settings = dir.path().join("settings.xml");
-        let desktop = dir.path().join("app.desktop");
+        let exe = dir.path().join("app.exe");
         fs::write(&settings, "<settings theme=\"dark\" />\n").unwrap();
-        fs::write(&desktop, "[Desktop Entry]\n").unwrap();
+        fs::write(&exe, "MZ").unwrap();
         symlink("/dev/zero", dir.path().join("zero.xml")).unwrap();
-        symlink(&desktop, dir.path().join("sneaky.xml")).unwrap();
+        symlink(&exe, dir.path().join("sneaky.xml")).unwrap();
         fs::write(
             &note,
             "Intro.\n\nSee [settings](settings.xml), [zero](zero.xml), and [sneaky](sneaky.xml).\n",
@@ -12984,7 +13008,7 @@ mod tests {
         assert_eq!(run.app.tabs.len(), 1);
         let sneaky_hint = run.app.hint.as_ref().map(|(h, _)| h.as_str()).unwrap_or("");
         assert!(
-            sneaky_hint.contains("sneaky.xml") && sneaky_hint.contains("app.desktop"),
+            sneaky_hint.contains("sneaky.xml") && sneaky_hint.contains("app.exe"),
             "unexpected hint: {sneaky_hint:?}"
         );
 
@@ -14749,5 +14773,44 @@ mod tests {
         let bad_session_name = bad_session.display().to_string();
         assert_eq!(err.matches(&bad_first_name).count(), 1);
         assert_eq!(err.matches(&bad_session_name).count(), 1);
+    }
+
+    #[test]
+    fn source_files_open_read_only_with_syntax_language_and_binary_nul_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let rs_file = dir.path().join("lib.rs");
+        let toml_file = dir.path().join("Cargo.toml");
+        let nul_file = dir.path().join("blob.dat");
+        fs::write(&rs_file, "pub fn hi() -> usize { 1 }\n").unwrap();
+        fs::write(&toml_file, "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(&nul_file, b"hello\0world").unwrap();
+
+        let mut run = Run::new(dir.path(), vec![rs_file.clone(), toml_file.clone()]);
+        assert_eq!(run.app.tabs.len(), 2);
+
+        // First tab: .rs opens read-only with Rust syntax highlighting.
+        assert!(matches!(
+            run.app.tabs[0].kind,
+            TabKind::PlainText { read_only: true }
+        ));
+        assert_eq!(
+            run.app.tabs[0].code.syntax_language,
+            Some(inkmark_view::syntax::Language::Rust)
+        );
+
+        // Second tab: .toml stays editable with TOML syntax highlighting.
+        assert!(matches!(
+            run.app.tabs[1].kind,
+            TabKind::PlainText { read_only: false }
+        ));
+        assert_eq!(
+            run.app.tabs[1].code.syntax_language,
+            Some(inkmark_view::syntax::Language::Toml)
+        );
+
+        // Binary file with NUL byte is rejected cleanly without opening a tab.
+        let err = run.app.open_tab_checked(nul_file, true).unwrap_err();
+        assert!(matches!(err, OpenError::Binary { offset: 5 }));
+        assert_eq!(run.app.tabs.len(), 2);
     }
 }
