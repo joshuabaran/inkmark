@@ -42,7 +42,7 @@ pub(crate) fn gfm_before_math(src: &str) -> ParseOutput {
 /// line 1 closed by `---` or `...`), including its trailing line ending if
 /// present. Returns `None` if `src` does not start with a closed frontmatter
 /// block.
-pub(crate) fn leading_frontmatter_end(src: &str) -> Option<usize> {
+pub fn leading_frontmatter_end(src: &str) -> Option<usize> {
     if !src.starts_with("---") {
         return None;
     }

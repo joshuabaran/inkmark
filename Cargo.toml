@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 inkmark-buffer = { path = "crates/inkmark-buffer" }
+inkmark-export = { path = "crates/inkmark-export" }
 inkmark-files = { path = "crates/inkmark-files" }
 inkmark-parse = { path = "crates/inkmark-parse" }
 inkmark-text = { path = "crates/inkmark-text" }

@@ -17,7 +17,7 @@ pub use links::{
     heading_regions, headings, is_link, link_at, slug,
 };
 pub use map::{SourceMap, Span, SpanKind, Style, Syntax};
-pub use pulldown::{GfmParser, PulldownParser};
+pub use pulldown::{GfmParser, PulldownParser, leading_frontmatter_end};
 pub use state::{DEBOUNCE, ParseState};
 pub use tree::{Block, BlockKind, BlockTree, Leaf};
 
