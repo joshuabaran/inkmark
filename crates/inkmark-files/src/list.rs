@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use crate::sort::natural_cmp;
 
 /// Extensions listed without "show all".
-pub const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd"];
+pub const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mdc"];
+
+/// Dot-directories shown even when "show all" is off (agent config folders).
+pub const VISIBLE_DOT_DIRS: &[&str] = &[".claude", ".cursor", ".github"];
 
 /// Plain-text and data extensions that open in an editable single-pane tab when
 /// "show all" is enabled (or via Open / CLI / `Ctrl+,`).
@@ -82,6 +85,12 @@ impl Kind {
     }
 }
 
+/// Whether a directory name is one of the dot-directories shown without
+/// "show all" (`VISIBLE_DOT_DIRS`).
+pub fn is_visible_dot_dir(name: &str) -> bool {
+    VISIBLE_DOT_DIRS.contains(&name)
+}
+
 /// Whether a file name has a Markdown extension (`MARKDOWN_EXTENSIONS`).
 pub fn is_markdown_name(name: &str) -> bool {
     has_extension(name, MARKDOWN_EXTENSIONS)
@@ -123,9 +132,10 @@ fn has_extension(name: &str, extensions: &[&str]) -> bool {
         })
 }
 
-/// Lists `dir` itself. Dot-files and non-Markdown files are left out unless
-/// `show_all`. Folders sort first, then natural order (`natural_cmp`), then the raw name
-/// so the order is total when case is the only difference.
+/// Lists `dir` itself. Dot-files, dot-directories outside `VISIBLE_DOT_DIRS`,
+/// and non-Markdown files are left out unless `show_all`. Folders sort first,
+/// then natural order (`natural_cmp`), then the raw name so the order is total
+/// when case is the only difference.
 ///
 /// `epoch` / `ticket` let a slow listing stop when the browser has moved on
 /// (a new root, or a collapsed folder). Pass `None` to always finish.
@@ -170,7 +180,7 @@ fn classify(ent: &DirEntry, show_all: bool) -> Option<Entry> {
         return None;
     }
     let dotted = name.starts_with('.');
-    if dotted && !show_all {
+    if dotted && !show_all && !is_visible_dot_dir(&name) {
         return None;
     }
     // Use `d_type` from `read_dir` first so regular files and directories

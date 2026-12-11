@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use crate::list::{is_markdown_name, is_symlink_loop};
+use crate::list::{is_markdown_name, is_symlink_loop, is_visible_dot_dir};
 use crate::sort::natural_cmp;
 
 /// Maximum directory nesting depth walked from `root` (depth 0).
@@ -35,9 +35,10 @@ pub struct WalkResult {
     pub truncated: bool,
 }
 
-/// Markdown files under `root`. Dot-files and dot-directories are left out
-/// unless `show_all`, matching the sidebar. Symlinks pointing outside `root`
-/// are skipped, and symlink cycles are walked once.
+/// Markdown files under `root`. Dot-files and dot-directories outside
+/// [`crate::VISIBLE_DOT_DIRS`] are left out unless `show_all`, matching the
+/// sidebar. Symlinks pointing outside `root` are skipped, and symlink cycles
+/// are walked once.
 ///
 /// `cancel` stops the walk when the search has moved on. Pass `None` to
 /// always finish.
@@ -104,13 +105,15 @@ fn walk_notes_with_limits(
             }
             let Ok(ent) = ent else { continue };
             let name = ent.file_name().to_string_lossy().into_owned();
-            if name == "." || name == ".." || (name.starts_with('.') && !show_all) {
+            let dotted = name.starts_with('.');
+            if name == "." || name == ".." || (dotted && !show_all && !is_visible_dot_dir(&name)) {
                 continue;
             }
             let Ok(ft) = ent.file_type() else { continue };
             let is_symlink = ft.is_symlink();
-            // Skip non-Markdown regular files before sorting or stat'ing them.
-            if ft.is_file() && !is_markdown_name(&name) {
+            // Skip non-Markdown regular files (and any regular file sharing a
+            // visible dot-dir name when `!show_all`) before sorting or stat'ing.
+            if ft.is_file() && ((dotted && !show_all) || !is_markdown_name(&name)) {
                 continue;
             }
             if !ft.is_dir() && !ft.is_file() && !is_symlink {
@@ -145,7 +148,10 @@ fn walk_notes_with_limits(
                     Err(error) if is_symlink_loop(&error) => continue,
                     Err(_) => continue,
                 };
-                if !meta.is_dir() && !(meta.is_file() && is_markdown_name(&raw.name)) {
+                let dotted = raw.name.starts_with('.');
+                if !meta.is_dir()
+                    && !(meta.is_file() && !(dotted && !show_all) && is_markdown_name(&raw.name))
+                {
                     continue;
                 }
                 let canon = match path.canonicalize() {
