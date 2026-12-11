@@ -10,6 +10,7 @@ mod build;
 mod html;
 mod math;
 mod model;
+mod pdf;
 
 pub use build::{MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES, build_export_doc};
 pub use html::{render_html_document, render_html_fragment};
@@ -18,6 +19,7 @@ pub use model::{
     Alignment, Block, ExportDoc, ExportOptions, FootnoteDef, Frontmatter, HtmlOptions, ImageAsset,
     Inline, ListItem,
 };
+pub use pdf::{PageSpec, PdfError, PdfOptions, export_pdf, render_pdf};
 
 /// Parses Markdown `src` and renders a complete, self-contained HTML5 document.
 pub fn export_html_document(
@@ -450,5 +452,184 @@ Footnote[^1].
         let url = format!("https://a.example/{}", ")".repeat(20_000));
         let html = export_html_document(&url, &ExportOptions::default(), &HtmlOptions::default());
         assert!(html.contains("href=\"https://a.example/\""));
+    }
+
+    fn make_2x2_bmp() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0xaa, 0x33, 0x44, 0xff]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Bmp)
+            .expect("encode bmp");
+        buf.into_inner()
+    }
+
+    #[test]
+    fn export_pdf_renders_rich_document_with_all_features() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("sample.png"), make_1x1_png()).expect("write png");
+        std::fs::write(dir.path().join("sample.bmp"), make_2x2_bmp()).expect("write bmp");
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\"><circle cx=\"12\" cy=\"12\" r=\"10\" fill=\"#0969da\"/></svg>";
+        std::fs::write(dir.path().join("icon.svg"), svg).expect("write svg");
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(svg).expect("gz write");
+        std::fs::write(
+            dir.path().join("icon.svgz"),
+            gz.finish().expect("gz finish"),
+        )
+        .expect("write svgz");
+
+        let md = "\
+---
+title: Full PDF Report
+author: Ada Lovelace
+tags: [pdf, rust, math]
+---
+
+# Chapter One
+
+Intro paragraph with **bold**, *italic*, ***bold-italic***, `inline_code()`, ~~strikethrough~~,
+[external](https://example.com), [internal](#section-two), and footnote[^1].
+
+Inline math $E = mc^2$ inside a sentence.
+
+$$
+\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}
+$$
+
+## Section Two
+
+> A blockquote with **nested formatting** and a second line.
+>
+> - Quoted list item
+
+1. Ordered first
+2. Ordered second
+   - Nested bullet
+   - Second nested bullet
+
+- [x] Completed task
+- [ ] Open task
+
+### Code and Table
+
+```rust
+fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+```
+
+| Metric | Value | Notes |
+|:-------|------:|:------|
+| Pages  |     2 | Auto  |
+| Math   |   100 | Vec   |
+
+---
+
+![png](sample.png)
+
+![bmp](sample.bmp)
+
+![svg](icon.svg)
+
+![svgz](icon.svgz)
+
+[^1]: Footnote body with [link](mailto:ada@example.com).
+";
+
+        let export_opts = ExportOptions {
+            base_dir: Some(dir.path()),
+            ..Default::default()
+        };
+        let pdf = export_pdf(md, &export_opts, &PdfOptions::default()).expect("render pdf");
+        assert!(pdf.starts_with(b"%PDF-"), "missing PDF header");
+        assert!(
+            pdf.len() > 1024,
+            "PDF unexpectedly small: {} bytes",
+            pdf.len()
+        );
+
+        let a4_opts = PdfOptions {
+            page: PageSpec::a4().landscape(),
+            include_frontmatter: false,
+            show_page_numbers: false,
+        };
+        let pdf_a4 = export_pdf(md, &export_opts, &a4_opts).expect("render a4 landscape pdf");
+        assert!(pdf_a4.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn export_pdf_rejects_invalid_page_specs() {
+        let bad_specs = [
+            PageSpec {
+                width_pt: 0.0,
+                ..PageSpec::letter()
+            },
+            PageSpec {
+                height_pt: -100.0,
+                ..PageSpec::letter()
+            },
+            PageSpec {
+                width_pt: f32::NAN,
+                ..PageSpec::letter()
+            },
+            PageSpec {
+                margin_left_pt: f32::INFINITY,
+                ..PageSpec::letter()
+            },
+            PageSpec {
+                margin_top_pt: -1.0,
+                ..PageSpec::letter()
+            },
+            PageSpec {
+                margin_left_pt: 350.0,
+                margin_right_pt: 350.0,
+                ..PageSpec::letter()
+            },
+            PageSpec {
+                margin_top_pt: 400.0,
+                margin_bottom_pt: 400.0,
+                ..PageSpec::letter()
+            },
+        ];
+
+        for spec in bad_specs {
+            let err = export_pdf(
+                "# Hello",
+                &ExportOptions::default(),
+                &PdfOptions {
+                    page: spec,
+                    ..Default::default()
+                },
+            )
+            .expect_err("invalid page spec must fail");
+            assert!(
+                matches!(err, PdfError::InvalidPageSpec(_)),
+                "expected InvalidPageSpec, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_pdf_fallbacks_for_remote_missing_images_and_oversize_math() {
+        let huge_math = "x+".repeat(MAX_TEX_BYTES);
+        let md = format!(
+            "\
+# Fallbacks
+
+![remote](https://example.com/nope.png)
+
+![missing](does-not-exist.png)
+
+Inline oversize ${huge_math}$ and empty/invalid $\\unknowncmd{{}}$.
+
+$$
+{huge_math}
+$$
+"
+        );
+        let pdf = export_pdf(&md, &ExportOptions::default(), &PdfOptions::default())
+            .expect("fallbacks should still produce valid PDF");
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(!pdf.is_empty());
     }
 }

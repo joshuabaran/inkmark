@@ -20,14 +20,33 @@ fn font() -> Option<&'static MathFont> {
 }
 
 pub(crate) fn render_svg(tex: &str, display: bool) -> Option<String> {
+    let font_size_pt = if display { 18 } else { 15 };
+    let svg = render_svg_with_color(
+        tex,
+        display,
+        font_size_pt,
+        (SENTINEL_R, SENTINEL_G, SENTINEL_B),
+    )?;
+    let themed = svg
+        .replace("#010203", "currentColor")
+        .replace("rgb(1,2,3)", "currentColor")
+        .replace("rgb(1, 2, 3)", "currentColor");
+    Some(themed)
+}
+
+pub(crate) fn render_svg_with_color(
+    tex: &str,
+    display: bool,
+    font_size_pt: i64,
+    rgb: (u8, u8, u8),
+) -> Option<String> {
     if tex.is_empty() || tex.len() > MAX_TEX_BYTES {
         return None;
     }
     let font = font()?;
-    let font_size_pt = if display { 18 } else { 15 };
     let options = SvgOptions {
         font_size_pt: Dim::from_i64(font_size_pt),
-        color: Color::rgb(SENTINEL_R, SENTINEL_G, SENTINEL_B),
+        color: Color::rgb(rgb.0, rgb.1, rgb.2),
         display,
     };
     let svg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -39,11 +58,7 @@ pub(crate) fn render_svg(tex: &str, display: bool) -> Option<String> {
     if svg.len() > MAX_SVG_BYTES || !svg.starts_with("<svg") {
         return None;
     }
-    let themed = svg
-        .replace("#010203", "currentColor")
-        .replace("rgb(1,2,3)", "currentColor")
-        .replace("rgb(1, 2, 3)", "currentColor");
-    Some(themed)
+    Some(svg.to_owned())
 }
 
 fn strip_xml_prolog(svg: &str) -> &str {

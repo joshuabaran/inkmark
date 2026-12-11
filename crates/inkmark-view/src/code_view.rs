@@ -1435,7 +1435,8 @@ impl CodeView {
                 | Action::ShowSyntax
                 | Action::OpenConfig
                 | Action::ExportHtml
-                | Action::CopyHtml => return false,
+                | Action::CopyHtml
+                | Action::ExportPdf => return false,
             }
         }
         if let Some(command) = tables::command(action) {
