@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use inkmark_files::{Entry, Kind, Launch, Tree, choose_root, list_dir};
+use inkmark_files::{Entry, Kind, Launch, Tree, choose_root, list_dir, walk_notes};
 
 fn names(tree: &mut Tree) -> Vec<String> {
     tree.rows()
@@ -277,65 +277,221 @@ fn the_root_follows_a_file_a_folder_a_missing_path_or_no_argument() {
     let cwd = tempfile::tempdir().unwrap();
     let cwd = cwd.path();
     fs::create_dir(cwd.join("notes")).unwrap();
+    fs::create_dir(cwd.join("other")).unwrap();
     touch(&cwd.join("notes.md"));
     touch(&cwd.join("notes").join("a.md"));
     symlink("notes.md", cwd.join("link.md")).unwrap();
     symlink("notes", cwd.join("linkdir")).unwrap();
 
     assert_eq!(
-        choose_root(None, cwd),
-        Launch::Folder {
+        choose_root(&[], cwd),
+        Ok(Launch::Folder {
             root: cwd.to_path_buf()
-        }
+        })
     );
     assert_eq!(
-        choose_root(Some(Path::new("notes.md")), cwd),
-        Launch::File {
+        choose_root(&[PathBuf::from("notes.md")], cwd),
+        Ok(Launch::Files {
             root: cwd.to_path_buf(),
-            file: cwd.join("notes.md"),
-        }
+            files: vec![cwd.join("notes.md")],
+        })
     );
     assert_eq!(
-        choose_root(Some(&cwd.join("notes.md")), cwd),
-        Launch::File {
+        choose_root(&[cwd.join("notes.md")], cwd),
+        Ok(Launch::Files {
             root: cwd.to_path_buf(),
-            file: cwd.join("notes.md"),
-        }
+            files: vec![cwd.join("notes.md")],
+        })
     );
     assert_eq!(
-        choose_root(Some(&cwd.join("notes")), cwd),
-        Launch::Folder {
+        choose_root(&[cwd.join("notes")], cwd),
+        Ok(Launch::Folder {
             root: cwd.join("notes")
-        }
+        })
     );
     let missing = cwd.join("notes").join("brand-new.md");
     assert_eq!(
-        choose_root(Some(&missing), cwd),
-        Launch::File {
+        choose_root(std::slice::from_ref(&missing), cwd),
+        Ok(Launch::Files {
             root: cwd.join("notes"),
-            file: missing,
-        }
+            files: vec![missing.clone()],
+        })
     );
     // A link to a file browses the link's parent, not the target's.
     assert_eq!(
-        choose_root(Some(&cwd.join("link.md")), cwd),
-        Launch::File {
+        choose_root(&[cwd.join("link.md")], cwd),
+        Ok(Launch::Files {
             root: cwd.to_path_buf(),
-            file: cwd.join("link.md"),
-        }
+            files: vec![cwd.join("link.md")],
+        })
     );
     assert_eq!(
-        choose_root(Some(&cwd.join("linkdir")), cwd),
-        Launch::Folder {
+        choose_root(&[cwd.join("linkdir")], cwd),
+        Ok(Launch::Folder {
             root: cwd.join("linkdir")
-        }
+        })
+    );
+    assert_eq!(
+        choose_root(
+            &[PathBuf::from("notes/a.md"), PathBuf::from("notes.md")],
+            cwd
+        ),
+        Ok(Launch::Files {
+            root: cwd.join("notes"),
+            files: vec![cwd.join("notes/a.md"), cwd.join("notes.md")],
+        })
+    );
+    assert_eq!(
+        choose_root(
+            &[
+                PathBuf::from("notes.md"),
+                PathBuf::from("notes"),
+                missing.clone(),
+            ],
+            cwd,
+        ),
+        Ok(Launch::Files {
+            root: cwd.join("notes"),
+            files: vec![cwd.join("notes.md"), missing],
+        })
+    );
+    assert_eq!(
+        choose_root(&[PathBuf::from("notes"), PathBuf::from("other")], cwd),
+        Err("only one folder can be opened".into())
+    );
+    assert_eq!(
+        choose_root(
+            &[
+                PathBuf::from("notes"),
+                PathBuf::from("notes.md"),
+                PathBuf::from("linkdir"),
+            ],
+            cwd,
+        ),
+        Err("only one folder can be opened".into())
+    );
+    let dangling = cwd.join("dangling.md");
+    symlink("missing-target.md", &dangling).unwrap();
+    assert_eq!(
+        choose_root(std::slice::from_ref(&dangling), cwd),
+        Ok(Launch::Files {
+            root: cwd.to_path_buf(),
+            files: vec![dangling],
+        })
+    );
+    assert_eq!(
+        choose_root(&[PathBuf::from("notes"), PathBuf::from("notes")], cwd),
+        Err("only one folder can be opened".into())
+    );
+    assert_eq!(
+        choose_root(&[PathBuf::from("notes.md")], Path::new("")),
+        Ok(Launch::Files {
+            root: PathBuf::new(),
+            files: vec![PathBuf::from("notes.md")],
+        })
     );
     // No argument is the current directory even when a relative file would
     // have used that same directory as its parent.
     assert!(matches!(
-        choose_root(None, Path::new("/tmp")),
-        Launch::Folder { root } if root == Path::new("/tmp")
+        choose_root(&[], Path::new("/tmp")),
+        Ok(Launch::Folder { root }) if root == Path::new("/tmp")
     ));
+}
+
+#[test]
+fn mdc_and_agent_dot_folders_are_visible_without_show_all() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".claude")).unwrap();
+    fs::create_dir_all(dir.path().join(".cursor/rules")).unwrap();
+    fs::create_dir_all(dir.path().join(".github")).unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::create_dir_all(dir.path().join(".hidden")).unwrap();
+
+    touch(&dir.path().join(".claude/rules.md"));
+    touch(&dir.path().join(".claude/.secret.md"));
+    touch(&dir.path().join(".cursor/rules/style.mdc"));
+    touch(&dir.path().join(".github/copilot-instructions.md"));
+    touch(&dir.path().join(".git/HEAD"));
+    touch(&dir.path().join(".git/notes.md"));
+    touch(&dir.path().join(".hidden/x.md"));
+    touch(&dir.path().join("guide.mdc"));
+
+    let visible: Vec<_> = list_dir(dir.path(), false, None)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(
+        visible,
+        vec![
+            ".claude".to_string(),
+            ".cursor".to_string(),
+            ".github".to_string(),
+            "guide.mdc".to_string(),
+        ]
+    );
+
+    let walked: Vec<_> = walk_notes(dir.path(), false, None)
+        .unwrap()
+        .into_iter()
+        .map(|note| note.relative)
+        .collect();
+    assert_eq!(
+        walked,
+        vec![
+            ".claude/rules.md".to_string(),
+            ".cursor/rules/style.mdc".to_string(),
+            ".github/copilot-instructions.md".to_string(),
+            "guide.mdc".to_string(),
+        ]
+    );
+
+    let file_case = tempfile::tempdir().unwrap();
+    touch(&file_case.path().join(".claude"));
+    touch(&file_case.path().join("note.md"));
+    let listed: Vec<_> = list_dir(file_case.path(), false, None)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(listed, vec!["note.md".to_string()]);
+    let walked_file_case: Vec<_> = walk_notes(file_case.path(), false, None)
+        .unwrap()
+        .into_iter()
+        .map(|note| note.relative)
+        .collect();
+    assert_eq!(walked_file_case, vec!["note.md".to_string()]);
+
+    let outside = tempfile::tempdir().unwrap();
+    touch(&outside.path().join("secret.md"));
+    touch(&outside.path().join("secret.mdc"));
+
+    let link_case = tempfile::tempdir().unwrap();
+    let target_dir = link_case.path().join("agent-config");
+    fs::create_dir(&target_dir).unwrap();
+    touch(&target_dir.join("prompt.mdc"));
+    symlink("agent-config", link_case.path().join(".claude")).unwrap();
+    symlink("missing", link_case.path().join(".cursor")).unwrap();
+    symlink(outside.path(), link_case.path().join(".github")).unwrap();
+    let listed_links: Vec<_> = list_dir(link_case.path(), false, None)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(
+        listed_links,
+        vec![
+            ".claude".to_string(),
+            ".github".to_string(),
+            "agent-config".to_string(),
+        ]
+    );
+    let walked_links: Vec<_> = walk_notes(link_case.path(), false, None)
+        .unwrap()
+        .into_iter()
+        .map(|note| note.relative)
+        .collect();
+    assert_eq!(walked_links, vec!["agent-config/prompt.mdc".to_string()]);
 }
 
 #[test]

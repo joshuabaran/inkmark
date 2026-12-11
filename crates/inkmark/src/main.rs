@@ -62,11 +62,12 @@ pub(crate) use layout::Mode;
 mod sidebar;
 
 const USAGE: &str = "\
-Usage: inkmark [FILE | FOLDER]
+Usage: inkmark [FILE... | FOLDER]
 
-  FILE     open it beside the restored tabs, browsing its folder
-           (a missing path becomes a new file)
-  FOLDER   browse it, with nothing open
+  FILE...  open one or more files beside the restored tabs, browsing
+           the first file's folder (a missing path becomes a new file)
+  FOLDER   browse it, with nothing open (or with FILE... to browse
+           that folder while opening those files)
            (no argument: restore the last session's tabs,
             browsing the current directory)
 
@@ -79,14 +80,14 @@ Options:
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
-    Run(Option<PathBuf>),
+    Run(Vec<PathBuf>),
     Help,
     Version,
     ListKeys,
 }
 
 fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, String> {
-    let mut path = None;
+    let mut paths = Vec::new();
     let mut options_done = false;
     for arg in args {
         let text = arg.to_str().unwrap_or_default();
@@ -98,17 +99,24 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comm
             _ if !options_done && text.starts_with('-') && text.len() > 1 => {
                 return Err(format!("unknown option {text}"));
             }
-            _ if path.is_some() => return Err("only one file or folder can be opened".into()),
-            _ => path = Some(PathBuf::from(arg)),
+            _ => paths.push(PathBuf::from(arg)),
         }
     }
-    Ok(Command::Run(path))
+    Ok(Command::Run(paths))
+}
+
+fn push_distinct_errors(errors: &mut Vec<String>, message: &str) {
+    for part in message.split(". ") {
+        if !part.is_empty() && !errors.iter().any(|existing| existing == part) {
+            errors.push(part.to_owned());
+        }
+    }
 }
 
 fn main() -> eframe::Result {
     let start = Instant::now();
-    let path = match parse_args(std::env::args_os().skip(1)) {
-        Ok(Command::Run(path)) => path,
+    let paths = match parse_args(std::env::args_os().skip(1)) {
+        Ok(Command::Run(paths)) => paths,
         Ok(Command::Help) => {
             println!("inkmark {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -132,6 +140,15 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let launch = match choose_root(&paths, &cwd) {
+        Ok(launch) => launch,
+        Err(message) => {
+            eprintln!("inkmark: {message}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    let explicit_args = !paths.is_empty();
     session::init();
     // `with_active` is ignored on Wayland. The e2e script asks Hyprland not
     // to focus a window whose app id is `inkmark-e2e`.
@@ -162,8 +179,8 @@ fn main() -> eframe::Result {
     let result = eframe::run_native(
         "inkmark",
         options,
-        Box::new(|cc| {
-            let mut app = App::new(&cc.egui_ctx, path);
+        Box::new(move |cc| {
+            let mut app = App::new(&cc.egui_ctx, launch, explicit_args);
             app.measure = measure::Measure::from_env(start);
             Ok(Box::new(app))
         }),
@@ -690,15 +707,32 @@ impl App {
         &mut self.tabs[self.active]
     }
 
-    fn new(ctx: &egui::Context, path: Option<PathBuf>) -> Self {
-        let mut app = Self::with_recent(ctx, path, recent::Recent::load());
+    fn new(ctx: &egui::Context, launch: Launch, explicit_args: bool) -> Self {
+        let mut app = Self::with_launch(ctx, launch, explicit_args, recent::Recent::load());
         app.os_theme = os_theme::OsTheme::follow(ctx);
         app.font_files = vec![config::config_path(), config::fontconfig_path()];
         app.apply_settings();
         app
     }
 
-    fn with_recent(ctx: &egui::Context, path: Option<PathBuf>, recent: recent::Recent) -> Self {
+    #[cfg(test)]
+    fn with_recent(
+        ctx: &egui::Context,
+        paths: impl IntoIterator<Item = PathBuf>,
+        recent: recent::Recent,
+    ) -> Self {
+        let paths: Vec<PathBuf> = paths.into_iter().collect();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let launch = choose_root(&paths, &cwd).expect("test launch arguments");
+        Self::with_launch(ctx, launch, !paths.is_empty(), recent)
+    }
+
+    fn with_launch(
+        ctx: &egui::Context,
+        launch: Launch,
+        explicit_args: bool,
+        recent: recent::Recent,
+    ) -> Self {
         install_ui_font(ctx);
         // A discrete Wayland notch arrives as one line unit. egui turns that
         // into 40 points, about one code row, so the wheel appears to step
@@ -708,10 +742,8 @@ impl App {
         });
         // One font database and glyph atlas for both panes.
         let fonts = Fonts::shared(ctx);
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let launch = choose_root(path.as_deref(), &cwd);
         let root = match &launch {
-            Launch::File { root, .. } | Launch::Folder { root } => root.clone(),
+            Launch::Files { root, .. } | Launch::Folder { root } => root.clone(),
         };
         let state_dir = recent
             .store_path()
@@ -842,38 +874,55 @@ impl App {
             dialog_hook: None,
         };
         // No argument reopens the saved tabs, then offers recent files when
-        // that list was empty. A file opens beside those tabs. A folder
+        // that list was empty. Files open beside those tabs. A folder
         // browses that folder with nothing open and leaves the saved tabs
         // for the next launch that asks for them.
         let restore = match &launch {
-            Launch::File { .. } => true,
-            Launch::Folder { .. } => path.is_none(),
+            Launch::Files { .. } => true,
+            Launch::Folder { .. } => !explicit_args,
         };
         if restore {
             app.restore_session();
         }
-        // Opening the file argument replaces the blank tab and clears the
-        // banner. A session file that could not be read still needs to be
-        // reported, or the launch looks like it succeeded.
-        let session_error = app.error.clone();
-        if let Launch::File { file, .. } = &launch {
-            app.open(file.clone());
+        // Opening file arguments replaces the blank tab and clears the
+        // banner. Keep session and per-file errors distinct so none is lost.
+        let mut errors = Vec::new();
+        if let Some(earlier) = app.error.take() {
+            push_distinct_errors(&mut errors, &earlier);
+        }
+        let mut first_opened = None;
+        if let Launch::Files { files, .. } = &launch {
+            for file in files {
+                app.error = None;
+                if app.open_tab_checked(file.clone(), true).is_ok() {
+                    if first_opened.is_none() {
+                        first_opened = Some(app.tab().id);
+                    }
+                } else if let Some(err) = app.error.take() {
+                    push_distinct_errors(&mut errors, &err);
+                }
+            }
         }
         if restore {
             app.restore_recovery();
         }
+        if let Some(id) = first_opened
+            && let Some(index) = app.tabs.iter().position(|tab| tab.id == id)
+        {
+            app.activate(index);
+        }
         if matches!(launch, Launch::Folder { .. })
-            && path.is_none()
+            && !explicit_args
             && app.sole_blank_tab()
             && !app.recent.entries().is_empty()
         {
             app.recent_list = Some(0);
         }
-        if let Some(earlier) = session_error {
-            app.error = Some(match app.error.as_deref() {
-                Some(later) if later != earlier => format!("{earlier}. {later}"),
-                _ => earlier,
-            });
+        if let Some(later) = app.error.take() {
+            push_distinct_errors(&mut errors, &later);
+        }
+        if !errors.is_empty() {
+            app.error = Some(errors.join(". "));
         }
         for tab in &mut app.tabs {
             tab.code.show_minimap = code_minimap;
@@ -915,6 +964,7 @@ impl App {
         self.open_tab(path, true);
     }
 
+    #[cfg(test)]
     fn open(&mut self, path: PathBuf) {
         self.open_tab(path, true);
     }
@@ -7495,10 +7545,10 @@ mod tests {
     }
 
     impl Run {
-        fn new(dir: &Path, path: Option<PathBuf>) -> Self {
+        fn new(dir: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Self {
             let ctx = egui::Context::default();
             let recent = recent::Recent::from_store(Some(dir.join("recent")));
-            let app = App::with_recent(&ctx, path, recent);
+            let app = App::with_recent(&ctx, paths, recent);
             let mut run = Self {
                 ctx,
                 app,
@@ -9022,30 +9072,50 @@ mod tests {
     }
 
     #[test]
-    fn the_command_line_takes_one_path_or_an_option() {
+    fn the_command_line_takes_paths_or_an_option() {
         let parse = |args: &[&str]| parse_args(args.iter().map(std::ffi::OsString::from));
-        assert_eq!(parse(&[]), Ok(Command::Run(None)));
+        assert_eq!(parse(&[]), Ok(Command::Run(Vec::new())));
         assert_eq!(
             parse(&["notes.md"]),
-            Ok(Command::Run(Some("notes.md".into())))
+            Ok(Command::Run(vec!["notes.md".into()]))
+        );
+        assert_eq!(
+            parse(&["a.md", "b.md", "config.json"]),
+            Ok(Command::Run(vec![
+                "a.md".into(),
+                "b.md".into(),
+                "config.json".into(),
+            ]))
         );
         assert_eq!(parse(&["--help"]), Ok(Command::Help));
         assert_eq!(parse(&["-h"]), Ok(Command::Help));
         assert_eq!(parse(&["notes.md", "-V"]), Ok(Command::Version));
         assert_eq!(parse(&["--version"]), Ok(Command::Version));
         assert_eq!(parse(&["--list-keys"]), Ok(Command::ListKeys));
-        // A file whose name starts with `-`, after `--`; a lone `-` is a name.
+        // Files whose names start with `-`, after `--`; a lone `-` is a name.
         assert_eq!(
-            parse(&["--", "--help"]),
-            Ok(Command::Run(Some("--help".into())))
+            parse(&["--", "--help", "-draft.md"]),
+            Ok(Command::Run(vec!["--help".into(), "-draft.md".into()]))
         );
-        assert_eq!(parse(&["-"]), Ok(Command::Run(Some("-".into()))));
+        assert_eq!(parse(&["-"]), Ok(Command::Run(vec!["-".into()])));
         assert!(
             parse(&["--frobnicate"])
                 .unwrap_err()
                 .contains("--frobnicate")
         );
-        assert!(parse(&["a.md", "b.md"]).is_err());
+        assert!(
+            parse(&["notes.md", "--frobnicate"])
+                .unwrap_err()
+                .contains("--frobnicate")
+        );
+        assert_eq!(
+            parse(&["a.md", "--", "-b.md", "--"]),
+            Ok(Command::Run(vec![
+                "a.md".into(),
+                "-b.md".into(),
+                "--".into()
+            ]))
+        );
     }
 
     #[test]
@@ -14517,5 +14587,167 @@ mod tests {
         run.frame(vec![]);
         assert!(matches!(run.app.tab().kind, TabKind::Markdown { .. }));
         assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
+    }
+
+    #[test]
+    fn opening_multiple_files_on_startup_opens_pinned_tabs_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved.md");
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second.md");
+        let json = dir.path().join("settings.json");
+        let missing = dir.path().join("brand-new.md");
+        fs::write(&saved, "# Saved\n").unwrap();
+        fs::write(&first, "# First\n").unwrap();
+        fs::write(&second, "# Second\n").unwrap();
+        fs::write(&json, "{\"ok\": true}\n").unwrap();
+
+        let mut seed = Run::new(dir.path(), Some(saved.clone()));
+        seed.app.remember_session();
+        drop(seed);
+
+        let run = Run::new(
+            dir.path(),
+            vec![
+                first.clone(),
+                second.clone(),
+                json.clone(),
+                first.clone(),
+                missing.clone(),
+            ],
+        );
+
+        let open_paths: Vec<Option<&Path>> =
+            run.app.tabs.iter().map(|tab| tab.doc.path()).collect();
+        assert_eq!(
+            open_paths,
+            vec![
+                Some(saved.as_path()),
+                Some(first.as_path()),
+                Some(second.as_path()),
+                Some(json.as_path()),
+                Some(missing.as_path()),
+            ]
+        );
+        assert!(run.app.tabs.iter().all(|tab| !tab.preview));
+        assert_eq!(run.app.tab().doc.path(), Some(first.as_path()));
+        assert!(matches!(
+            run.app.tabs[3].kind,
+            TabKind::PlainText { read_only: false }
+        ));
+        assert!(run.app.error.is_none());
+    }
+
+    #[test]
+    fn mdc_file_opens_as_markdown_with_live_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let rule = dir.path().join("style.mdc");
+        fs::write(&rule, "# Rule\n\nUse **clear** names.\n").unwrap();
+
+        let run = Run::new(dir.path(), Some(rule.clone()));
+        assert_eq!(run.app.tab().doc.path(), Some(rule.as_path()));
+        assert!(matches!(run.app.tab().kind, TabKind::Markdown { .. }));
+        assert!(run.app.tab().live().is_some());
+        assert!(!run.app.tab().is_plain_text());
+    }
+
+    #[test]
+    fn sidebar_shows_agent_dot_folders_and_hides_git_without_show_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("repo");
+        fs::create_dir_all(workspace.join(".claude")).unwrap();
+        fs::create_dir_all(workspace.join(".cursor/rules")).unwrap();
+        fs::create_dir_all(workspace.join(".github")).unwrap();
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        fs::write(workspace.join(".claude/rules.md"), "# Claude\n").unwrap();
+        fs::write(workspace.join(".cursor/rules/style.mdc"), "# Cursor\n").unwrap();
+        fs::write(
+            workspace.join(".github/copilot-instructions.md"),
+            "# GitHub\n",
+        )
+        .unwrap();
+        fs::write(workspace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(workspace));
+        run.app.sidebar.visible = true;
+        run.frame(vec![]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            run.frame(vec![]);
+            if run.app.browser.row_count() == 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(!run.app.browser.show_all());
+        assert_eq!(
+            run.app.browser.row_names(),
+            vec![
+                ".claude".to_string(),
+                ".cursor".to_string(),
+                ".github".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_file_startup_handles_read_errors_error_dedup_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_first = dir.path().join("bad-first.md");
+        let bad_session = dir.path().join("bad-session.md");
+        let good_second = dir.path().join("good-second.md");
+        let good_third = dir.path().join("good-third.md");
+        fs::write(&bad_first, [0xff, 0xfe, 0x00]).unwrap();
+        fs::write(&bad_session, [0xff, 0xfe, 0x00]).unwrap();
+        fs::write(&good_second, "# Second\n").unwrap();
+        fs::write(&good_third, "# Third\n").unwrap();
+
+        let mut draft = Run::new(dir.path(), None);
+        draft.settle();
+        draft.frame(vec![egui::Event::Text("unsaved draft".into())]);
+        draft.app.flush_recovery_now();
+        drop(draft);
+
+        session_tabs::save(
+            &dir.path().join("tabs"),
+            &session_tabs::Session {
+                active: 0,
+                tabs: vec![
+                    session_tabs::StoredTab {
+                        path: bad_first.clone(),
+                        preview: false,
+                        caret: 0,
+                        scroll_line: 0,
+                        scroll_frac: 0.0,
+                    },
+                    session_tabs::StoredTab {
+                        path: bad_session.clone(),
+                        preview: false,
+                        caret: 0,
+                        scroll_line: 0,
+                        scroll_frac: 0.0,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let run = Run::new(
+            dir.path(),
+            vec![bad_first.clone(), good_second.clone(), good_third.clone()],
+        );
+
+        assert_eq!(run.app.tab().doc.path(), Some(good_second.as_path()));
+        let paths: Vec<Option<&Path>> = run.app.tabs.iter().map(|tab| tab.doc.path()).collect();
+        assert!(paths.contains(&Some(good_second.as_path())));
+        assert!(paths.contains(&Some(good_third.as_path())));
+        assert!(run.app.tabs.iter().any(|tab| tab.recovery.is_some()));
+
+        let err = run.app.error.as_deref().expect("startup errors reported");
+        let bad_first_name = bad_first.display().to_string();
+        let bad_session_name = bad_session.display().to_string();
+        assert_eq!(err.matches(&bad_first_name).count(), 1);
+        assert_eq!(err.matches(&bad_session_name).count(), 1);
     }
 }
