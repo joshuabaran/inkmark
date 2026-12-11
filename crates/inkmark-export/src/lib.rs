@@ -548,7 +548,6 @@ fn add(a: i32, b: i32) -> i32 {
             pdf.len()
         );
 
-        // Verify A4 landscape and optional flags also succeed cleanly.
         let a4_opts = PdfOptions {
             page: PageSpec::a4().landscape(),
             include_frontmatter: false,

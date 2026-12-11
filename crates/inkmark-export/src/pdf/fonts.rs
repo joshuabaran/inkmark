@@ -451,7 +451,6 @@ impl FontStore {
             let mut seen_anchors: Vec<usize> = Vec::new();
             let mut placed_svgs: Vec<usize> = Vec::new();
 
-            // 1. Collect glyph runs (skipping inline SVG placeholder spaces).
             let mut i = 0;
             while i < run.glyphs.len() {
                 let g0 = &run.glyphs[i];
@@ -534,7 +533,6 @@ impl FontStore {
                 }
             }
 
-            // 2. Collect code background pills, underlines, strikethroughs, links, anchors.
             let mut idx = 0;
             while idx < run.glyphs.len() {
                 let g = &run.glyphs[idx];
@@ -613,8 +611,6 @@ impl FontStore {
                 idx = j;
             }
 
-            // If inline SVGs expanded the line height, shift everything down slightly
-            // so tall formulas remain vertically balanced.
             let extra_h = line_height - run.line_height.max(base.line_height);
             if extra_h > 0.0 {
                 let shift = extra_h * 0.5;

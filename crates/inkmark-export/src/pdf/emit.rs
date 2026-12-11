@@ -163,7 +163,6 @@ fn draw_text_line(
     line: &ShapedLine,
     fonts: &mut FontStore,
 ) {
-    // 1. Inline code background pills first.
     for pill in &line.code_pills {
         draw_rect(
             surface,
@@ -176,7 +175,6 @@ fn draw_text_line(
         );
     }
 
-    // 2. Text glyphs.
     surface.set_stroke(None);
     for run in &line.glyph_runs {
         let Some(kfont) = fonts.krilla_font(run.font_id) else {
@@ -197,7 +195,6 @@ fn draw_text_line(
         );
     }
 
-    // 3. Inline SVGs (inline math).
     for svg_item in &line.inline_svgs {
         svg_item.graphic.draw(
             surface,
@@ -208,7 +205,6 @@ fn draw_text_line(
         );
     }
 
-    // 4. Underlines & strikethroughs.
     for dec in &line.decorations {
         draw_line(
             surface,
@@ -315,7 +311,6 @@ fn to_krilla_image(image: &DecodedImage) -> Option<Image> {
             if let Ok(img) = direct {
                 return Some(img);
             }
-            // Fallback: decode with `image` crate into RGBA8.
             let img_fmt = match format {
                 RasterFormat::Png => ImageFormat::Png,
                 RasterFormat::Jpeg => ImageFormat::Jpeg,

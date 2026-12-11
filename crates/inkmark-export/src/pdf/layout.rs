@@ -24,6 +24,7 @@ const CODE_LINE_HEIGHT: f32 = 13.5;
 const SMALL_FONT_SIZE: f32 = 9.2;
 const SMALL_LINE_HEIGHT: f32 = 13.8;
 const BLOCK_GAP: f32 = 8.0;
+const CSS_PX_TO_PT: f32 = 72.0 / 96.0;
 const MIN_HEADING_FOLLOW_PT: f32 = 28.0;
 
 #[derive(Clone, Debug)]
@@ -158,6 +159,7 @@ struct LayoutContext {
     list_depth: usize,
     base_font_size: f32,
     base_line_height: f32,
+    block_gap: f32,
 }
 
 impl LayoutContext {
@@ -342,6 +344,7 @@ pub(crate) fn layout_document(
         list_depth: 0,
         base_font_size: BODY_FONT_SIZE,
         base_line_height: BODY_LINE_HEIGHT,
+        block_gap: BLOCK_GAP,
     };
 
     if opts.include_frontmatter
@@ -597,7 +600,6 @@ fn layout_heading(
     let rule_extra = if has_rule { 5.0 } else { 0.0 };
     let heading_total_h = text_h + rule_extra + bottom_gap;
 
-    // keep_with_next: never orphan a heading at the bottom of a page.
     let top_needed = if p.at_page_top() { 0.0 } else { top_gap };
     if !p.at_page_top() && p.remaining() < top_needed + heading_total_h + MIN_HEADING_FOLLOW_PT {
         p.new_page();
@@ -661,7 +663,6 @@ fn layout_paragraph(
         return;
     }
 
-    // Orphan prevention: if >= 2 lines and only 1 fits on current page, break before starting.
     if lines.len() >= 2 && !p.at_page_top() {
         let first_two = lines[0].height + lines[1].height;
         if p.remaining() < first_two {
@@ -671,7 +672,6 @@ fn layout_paragraph(
 
     let total = lines.len();
     for (i, line) in lines.into_iter().enumerate() {
-        // Widow prevention: when 2 lines remain and only 1 fits, move both to next page.
         if total >= 3 && i + 2 == total && !p.at_page_top() && p.remaining() < line.height * 2.0 {
             p.new_page();
         } else {
@@ -689,7 +689,7 @@ fn layout_paragraph(
         p.cursor_y += h;
     }
 
-    p.add_gap(BLOCK_GAP);
+    p.add_gap(ctx.block_gap);
 }
 
 fn layout_list(
@@ -706,6 +706,7 @@ fn layout_list(
         x: ctx.x + indent,
         width: (ctx.width - indent).max(20.0),
         list_depth: ctx.list_depth + 1,
+        block_gap: if tight { BLOCK_GAP * 0.4 } else { BLOCK_GAP },
         ..ctx
     };
 
@@ -728,13 +729,8 @@ fn layout_list(
                 p.cursor_y += ctx.base_line_height;
             }
         } else {
-            for (bi, block) in item.blocks.iter().enumerate() {
+            for block in &item.blocks {
                 layout_block(block, item_ctx, p, fonts, pending_marker.take());
-                // Tighten spacing between blocks inside tight lists.
-                if tight && bi + 1 == item.blocks.len() && idx + 1 < items.len() {
-                    // Undo half of the paragraph gap for tight lists.
-                    p.cursor_y = (p.cursor_y - BLOCK_GAP * 0.6).max(p.spec.margin_top_pt);
-                }
             }
         }
     }
@@ -777,7 +773,6 @@ fn draw_list_marker(
                 stroke: Some((if *checked { COLOR_LINK } else { COLOR_MUTED }, 0.85)),
             });
             if *checked {
-                // Crisp vector checkmark inside the box.
                 let white = Rgb::new(255, 255, 255);
                 p.push_item(DrawItem::Line {
                     x1: x + 1.8,
@@ -930,7 +925,6 @@ fn layout_table(
         ..TextStyle::body()
     };
 
-    // Measure natural column widths to allocate proportional widths within ctx.width.
     let mut col_natural = vec![24.0_f32; num_cols];
     for (c, cell) in head.iter().enumerate() {
         let w = fonts.measure_inlines_unwrapped(cell, &head_style) + pad_x * 2.0;
@@ -987,7 +981,6 @@ fn layout_table(
     let draw_row = |row: &ShapedRow, is_header: bool, p: &mut Paginator| {
         let row_y = p.cursor_y;
         let mut col_x = ctx.x;
-        // 1. Backgrounds and borders first.
         for &col_w in &col_widths {
             p.push_item(DrawItem::Rect {
                 x: col_x,
@@ -999,7 +992,6 @@ fn layout_table(
             });
             col_x += col_w;
         }
-        // 2. Cell text lines with column alignment.
         col_x = ctx.x;
         for (c, lines) in row.cells.iter().enumerate() {
             let col_w = col_widths[c];
@@ -1021,7 +1013,6 @@ fn layout_table(
         p.cursor_y = row_y + row.height;
     };
 
-    // Avoid stranding the header row alone at the bottom of a page.
     if let Some(hdr) = &shaped_head {
         let first_body_h = shaped_rows.first().map(|r| r.height).unwrap_or(0.0);
         p.ensure_space(hdr.height + first_body_h);
@@ -1148,9 +1139,8 @@ fn layout_block_image(
                 }
             } else if let Some(decoded) = decode_raster_image(mime, bytes) {
                 let (pw, ph) = decoded.px_dimensions();
-                // Convert CSS px (96 DPI) to points (72 DPI).
-                let natural_w = (pw as f32 * 0.75).max(1.0);
-                let natural_h = (ph as f32 * 0.75).max(1.0);
+                let natural_w = (pw as f32 * CSS_PX_TO_PT).max(1.0);
+                let natural_h = (ph as f32 * CSS_PX_TO_PT).max(1.0);
                 let (draw_w, draw_h) = fit_dimensions(natural_w, natural_h, max_w, max_h);
                 p.ensure_space(draw_h);
                 let draw_x = ctx.x + ((ctx.width - draw_w) * 0.5).max(0.0);
@@ -1274,7 +1264,6 @@ fn decode_raster_image(mime: &str, bytes: &[u8]) -> Option<DecodedImage> {
         });
     }
 
-    // BMP and any non-native format: decode to RGBA8 via `image`.
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
     let dyn_img = reader.decode().ok()?;
@@ -1316,6 +1305,7 @@ fn layout_footnotes(
         list_depth: 0,
         base_font_size: SMALL_FONT_SIZE,
         base_line_height: SMALL_LINE_HEIGHT,
+        block_gap: BLOCK_GAP,
     };
 
     for def in footnotes {
@@ -1329,7 +1319,7 @@ fn layout_footnotes(
         let backref = Inline::Link {
             dest: format!("#fnref-{}", def.number),
             title: String::new(),
-            content: vec![Inline::Text("↩".to_owned())],
+            content: vec![Inline::Text("↑".to_owned())],
         };
 
         if let Some((last, init)) = def.blocks.split_last() {

@@ -15499,16 +15499,13 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-"), "missing PDF header");
         assert!(pdf.len() > 512, "PDF unexpectedly small: {}", pdf.len());
 
-        // Refuses to overwrite the input file in place.
         let err = run_cli_export(ExportFormat::Pdf, &md_path, Some(&md_path)).unwrap_err();
         assert!(err.contains("refusing to overwrite input"), "{err}");
 
-        // Rejects non-regular files such as /dev/zero.
         let err =
             run_cli_export(ExportFormat::Pdf, Path::new("/dev/zero"), Some(&out_path)).unwrap_err();
         assert!(!err.is_empty());
 
-        // Rejects invalid UTF-8 input.
         let bad = dir.path().join("bad.md");
         fs::write(&bad, [0xff, 0xfe, 0x00]).unwrap();
         let err = run_cli_export(ExportFormat::Pdf, &bad, Some(&out_path)).unwrap_err();

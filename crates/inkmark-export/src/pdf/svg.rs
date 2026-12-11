@@ -85,10 +85,6 @@ enum VectorLineJoin {
 }
 
 impl SvgGraphic {
-    /// Parses SVG or gzipped `.svgz` bytes without allowing external resource
-    /// fetches. Uses pure vector paths when the tree consists only of solid
-    /// paths/groups (100% of `latex-rust` output), otherwise rasterizes at high
-    /// DPI with a bounded pixel size.
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let inflated;
         let xml_bytes = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {

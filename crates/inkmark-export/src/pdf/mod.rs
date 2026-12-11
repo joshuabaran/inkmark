@@ -235,8 +235,6 @@ mod tests {
 
     #[test]
     fn heading_keep_with_next_moves_orphaned_heading_to_next_page() {
-        // Short page where content height is 140pt: fill ~105pt with paragraphs
-        // so an H2 (~28pt) would fit alone, but H2 + following text will not.
         let opts = PdfOptions {
             page: PageSpec {
                 width_pt: 400.0,
