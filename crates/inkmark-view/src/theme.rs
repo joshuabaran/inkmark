@@ -172,6 +172,7 @@ impl Theme {
             (Style::STRIKE, self.struck),
             (Style::CODE, self.code),
             (Style::CODE_BLOCK, self.code),
+            (Style::FRONTMATTER, self.code),
             (Style::HTML, self.html),
             (Style::HEADING, self.heading),
             (Style::LINK, self.link),

@@ -14,10 +14,13 @@ disk are the only source of truth: no accounts, sync or plugins.
   (the element you're in, block markers on your line) and hides elsewhere.
 - **Fast on big files**: rope buffer, background parsing, virtualized panes;
   responsive on 5–10 MB documents.
-- **GitHub Flavored Markdown**: tables edited as a grid, task lists with
-  clickable checkboxes, strikethrough, footnotes, and bare URLs and emails
-  linked automatically. Parsed by [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark)
-  and checked against every example in the CommonMark and GFM specs.
+- **GitHub Flavored Markdown & YAML frontmatter**: tables edited as a grid,
+  task lists with clickable checkboxes, strikethrough, footnotes, bare URLs
+  and emails linked automatically, and leading YAML frontmatter (`SKILL.md`,
+  `.mdc`, notes) rendered as a compact key/value card in the live pane that
+  reveals the raw YAML when the caret enters it. Parsed by
+  [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) and
+  checked against every example in the CommonMark and GFM specs.
 - **Per-pane minimaps**, images (PNG, JPEG, GIF, WebP, BMP, SVG), recent files.
 - **Your desktop's look**: on [Omarchy](https://omarchy.org) it uses the
   current theme's colors and follows `omarchy theme set` live; elsewhere it

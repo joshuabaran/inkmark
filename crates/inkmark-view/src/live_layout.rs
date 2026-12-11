@@ -57,6 +57,7 @@ pub(crate) enum LeafStyle {
     Code,
     Html,
     Rule,
+    Frontmatter { revealed: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,10 +115,13 @@ impl Builder<'_> {
 
     fn font(&self, span: &Span) -> FontStyle {
         let s = span.style;
-        let code = matches!(self.style, LeafStyle::Code | LeafStyle::Html)
-            || s.contains(Style::CODE)
+        let code = matches!(
+            self.style,
+            LeafStyle::Code | LeafStyle::Html | LeafStyle::Frontmatter { revealed: true }
+        ) || s.contains(Style::CODE)
             || s.contains(Style::CODE_BLOCK)
-            || s.contains(Style::HTML);
+            || s.contains(Style::HTML)
+            || s.contains(Style::FRONTMATTER);
         FontStyle {
             mono: code,
             bold: s.contains(Style::STRONG) || span.heading > 0,
@@ -230,6 +234,9 @@ pub(crate) struct Reveal {
     /// touching show their delimiters; escapes and entities next to it
     /// show their source.
     pub caret: usize,
+    /// Active selection range, so dragging a selection into frontmatter
+    /// reveals its raw YAML too.
+    pub selection: Range<usize>,
 }
 
 /// Inline style flags whose delimiters reveal per element.
@@ -314,6 +321,19 @@ pub(crate) fn build(
     let range = leaf.block.range.clone();
     if crate::long_line::shows_notice(doc, &leaf.block) {
         return long_notice(doc, range, theme);
+    }
+    if leaf.block.kind == BlockKind::Frontmatter {
+        let revealed = reveal.as_ref().is_some_and(|v| {
+            (range.start <= v.caret && v.caret <= range.end)
+                || (!v.selection.is_empty()
+                    && v.selection.start < range.end
+                    && range.start < v.selection.end)
+        });
+        return if revealed {
+            frontmatter_raw(doc, map, range, theme)
+        } else {
+            frontmatter_card(doc, range, theme)
+        };
     }
     let style = match leaf.block.kind {
         BlockKind::Heading(level) => LeafStyle::Heading(level),
@@ -462,6 +482,142 @@ pub(crate) fn build(
     }
 }
 
+fn frontmatter_raw(
+    doc: &Document,
+    map: &SourceMap,
+    range: Range<usize>,
+    theme: &Theme,
+) -> LeafLayout {
+    let mut b = Builder {
+        src: doc,
+        style: LeafStyle::Frontmatter { revealed: true },
+        segments: vec![Segment {
+            source_start: range.start,
+            ..Segment::default()
+        }],
+        strike: false,
+    };
+    let mono = FontStyle {
+        mono: true,
+        ..FontStyle::default()
+    };
+    for span in map.spans_in(range.clone()) {
+        let r = span.range.start.max(range.start)..span.range.end.min(range.end);
+        if r.is_empty() {
+            continue;
+        }
+        let color = match span.kind {
+            SpanKind::Syntax(_) => Some(theme.syntax_color(&span)),
+            SpanKind::Text | SpanKind::Replaced(_) => theme.live_color(&span),
+            SpanKind::Whitespace | SpanKind::SoftBreak => None,
+        };
+        b.exact(r, mono, color);
+    }
+    LeafLayout {
+        style: LeafStyle::Frontmatter { revealed: true },
+        segments: b.segments,
+    }
+}
+
+fn frontmatter_card(doc: &Document, range: Range<usize>, theme: &Theme) -> LeafLayout {
+    let key_font = FontStyle {
+        mono: true,
+        bold: true,
+        scale: 90,
+        ..FontStyle::default()
+    };
+    let sep_font = FontStyle {
+        mono: true,
+        scale: 90,
+        ..FontStyle::default()
+    };
+    let value_font = FontStyle {
+        scale: 95,
+        ..FontStyle::default()
+    };
+    let mut segments = Vec::new();
+    match crate::frontmatter::parse(doc, range.clone()) {
+        crate::frontmatter::ParsedFrontmatter::Entries(entries) => {
+            for entry in entries {
+                let mut seg = Segment {
+                    source_start: entry.key_source.start,
+                    ..Segment::default()
+                };
+                let key_end = entry.key.len();
+                seg.text.push_str(&entry.key);
+                seg.runs.push((0..key_end, key_font));
+                seg.colors.push((0..key_end, theme.link_markup));
+                seg.pieces.push(Piece {
+                    display: 0..key_end,
+                    source: entry.key_source.clone(),
+                    exact: false,
+                });
+                if !entry.value.is_empty() {
+                    let sep_start = seg.text.len();
+                    seg.text.push_str(": ");
+                    let sep_end = seg.text.len();
+                    seg.runs.push((sep_start..sep_end, sep_font));
+                    seg.colors.push((sep_start..sep_end, theme.markup));
+                    let sep_src = entry.key_source.end..entry.value_source.start;
+                    seg.pieces.push(Piece {
+                        display: sep_start..sep_end,
+                        source: sep_src,
+                        exact: false,
+                    });
+
+                    let val_start = seg.text.len();
+                    seg.text.push_str(&entry.value);
+                    let val_end = seg.text.len();
+                    seg.runs.push((val_start..val_end, value_font));
+                    seg.pieces.push(Piece {
+                        display: val_start..val_end,
+                        source: entry.value_source,
+                        exact: false,
+                    });
+                }
+                segments.push(seg);
+            }
+        }
+        crate::frontmatter::ParsedFrontmatter::Raw(lines) => {
+            for (text, src_range) in lines {
+                let len = text.len();
+                segments.push(Segment {
+                    source_start: src_range.start,
+                    runs: vec![(0..len, sep_font)],
+                    colors: vec![(0..len, theme.markup)],
+                    pieces: vec![Piece {
+                        display: 0..len,
+                        source: src_range,
+                        exact: false,
+                    }],
+                    text,
+                    ..Segment::default()
+                });
+            }
+        }
+    }
+    if segments.is_empty() {
+        let label = "Frontmatter".to_owned();
+        let len = label.len();
+        segments.push(Segment {
+            source_start: range.start,
+            runs: vec![(0..len, sep_font)],
+            colors: vec![(0..len, theme.markup)],
+            pieces: vec![Piece {
+                display: 0..len,
+                source: range,
+                exact: false,
+            }],
+            text: label,
+            ..Segment::default()
+        });
+    }
+    LeafLayout {
+        style: LeafStyle::Frontmatter { revealed: false },
+        segments,
+    }
+}
+
 impl LeafLayout {
     /// Display position (segment, byte) of source offset `src`. Offsets in
     /// hidden syntax snap forward to the next shown text.
@@ -526,9 +682,14 @@ mod tests {
     fn layouts(src: &str, reveal_line: Option<usize>) -> (Document, Vec<LeafLayout>) {
         let doc = Document::from_text(src);
         let out = PulldownParser.parse(src);
-        let reveal = reveal_line.map(|l| Reveal {
-            line: doc.line_range(l),
-            caret: doc.line_range(l).start,
+        let reveal = reveal_line.map(|l| {
+            let line = doc.line_range(l);
+            let caret = line.start;
+            Reveal {
+                line,
+                caret,
+                selection: caret..caret,
+            }
         });
         let leaves = out
             .blocks
@@ -572,7 +733,11 @@ mod tests {
             &doc,
             &out.map,
             &leaf,
-            Some(Reveal { line, caret }),
+            Some(Reveal {
+                line,
+                caret,
+                selection: caret..caret,
+            }),
             &Theme::dark(),
             &[],
             None,
@@ -620,6 +785,7 @@ mod tests {
             Some(Reveal {
                 line: 0..12,
                 caret: 5,
+                selection: 5..5,
             }),
             &Theme::dark(),
             &[],
@@ -687,7 +853,11 @@ mod tests {
                 &doc,
                 &out.map,
                 &leaf,
-                Some(Reveal { line, caret }),
+                Some(Reveal {
+                    line,
+                    caret,
+                    selection: caret..caret,
+                }),
                 &Theme::dark(),
                 &[],
                 None,
@@ -706,6 +876,7 @@ mod tests {
             Some(Reveal {
                 line: doc.line_range(2),
                 caret: 16,
+                selection: 16..16,
             }),
             &Theme::dark(),
             &[],
@@ -723,6 +894,7 @@ mod tests {
         let reveal = caret.map(|caret| Reveal {
             line: doc.line_range(doc.byte_to_line(caret)),
             caret,
+            selection: caret..caret,
         });
         build(&doc, &out.map, &leaf, reveal, &Theme::dark(), &[], None)
     }
@@ -872,5 +1044,79 @@ mod tests {
             "oversized formula must not emit a MathAtom"
         );
         assert!(texts(&l).join("\n").contains("$$"));
+    }
+
+    #[test]
+    fn frontmatter_renders_as_card_until_caret_or_selection_enters() {
+        let src = "---\nname: my-skill\ndescription: Short summary\n---\n\n# Body\n";
+        let doc = Document::from_text(src);
+        let out = inkmark_parse::GfmParser.parse(src);
+        let leaf = out.blocks.leaves_from(0).next().unwrap();
+        assert_eq!(leaf.block.kind, BlockKind::Frontmatter);
+
+        // Unfocused / no reveal -> card mode.
+        let card = build(&doc, &out.map, &leaf, None, &Theme::dark(), &[], None);
+        assert_eq!(card.style, LeafStyle::Frontmatter { revealed: false });
+        assert_eq!(
+            texts(&card),
+            vec!["name: my-skill", "description: Short summary"]
+        );
+        // Clicking the second row maps to `description`'s source offset.
+        let desc_at = src.find("description").unwrap();
+        assert_eq!(card.source_pos(1, 0), desc_at);
+
+        // Caret on body heading -> still card mode.
+        let body_at = src.find("# Body").unwrap();
+        let outside = build(
+            &doc,
+            &out.map,
+            &leaf,
+            Some(Reveal {
+                line: doc.line_range(doc.byte_to_line(body_at)),
+                caret: body_at,
+                selection: body_at..body_at,
+            }),
+            &Theme::dark(),
+            &[],
+            None,
+        );
+        assert_eq!(outside.style, LeafStyle::Frontmatter { revealed: false });
+
+        // Caret inside frontmatter -> raw YAML revealed.
+        let name_at = src.find("name").unwrap();
+        let revealed = build(
+            &doc,
+            &out.map,
+            &leaf,
+            Some(Reveal {
+                line: doc.line_range(doc.byte_to_line(name_at)),
+                caret: name_at,
+                selection: name_at..name_at,
+            }),
+            &Theme::dark(),
+            &[],
+            None,
+        );
+        assert_eq!(revealed.style, LeafStyle::Frontmatter { revealed: true });
+        assert_eq!(
+            texts(&revealed),
+            vec!["---", "name: my-skill", "description: Short summary", "---"]
+        );
+
+        // Selection dragging from body into frontmatter also reveals raw YAML.
+        let dragged = build(
+            &doc,
+            &out.map,
+            &leaf,
+            Some(Reveal {
+                line: doc.line_range(doc.byte_to_line(body_at)),
+                caret: body_at,
+                selection: desc_at..body_at,
+            }),
+            &Theme::dark(),
+            &[],
+            None,
+        );
+        assert_eq!(dragged.style, LeafStyle::Frontmatter { revealed: true });
     }
 }

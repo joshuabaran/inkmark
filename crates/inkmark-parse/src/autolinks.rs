@@ -8,13 +8,14 @@ use std::ops::Range;
 use crate::map::{SourceMap, Span, SpanKind, Style, Syntax};
 
 /// Text inside these is never autolinked.
-const EXCLUDED: [Style; 6] = [
+const EXCLUDED: [Style; 7] = [
     Style::FOOTNOTE,
     Style::LINK,
     Style::IMAGE,
     Style::CODE,
     Style::CODE_BLOCK,
     Style::HTML,
+    Style::FRONTMATTER,
 ];
 
 #[cfg(test)]

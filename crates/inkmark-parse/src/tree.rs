@@ -30,6 +30,8 @@ pub enum BlockKind {
     TableCell,
     /// `[^label]: ...`: a container, like a list item, for the note's blocks.
     FootnoteDefinition,
+    /// Leading YAML frontmatter (`---` ... `---` or `...`).
+    Frontmatter,
 }
 
 impl BlockKind {

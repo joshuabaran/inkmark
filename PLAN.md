@@ -584,7 +584,7 @@ Source: the board at https://inkmark-1-0-punch-list-quuy.pages.grok.bot/, writte
 | **M1** | Crash recovery | Implemented. A swap copy of each dirty buffer in `$XDG_STATE_HOME/inkmark/recovery/`, written 3 seconds after the last edit (`0o700` dir, `0o600` atomic swap files). Never touches your file. On restart or file open, compares swap bytes against disk (never mtime alone): if they match, deletes the swap silently; if they differ or the file is missing, keeps the swap and shows a recovery banner (**Restore** / **Keep disk** or **Discard**; **Keep** / **Discard** for untitled drafts). Deletes the swap on save, reload, discard, or undo back to clean. Always on. |
 | **M2** | Reload on external change | Clean open Markdown and editable plain-text tabs (active and background) reload silently up to `SILENT_RELOAD_MAX_BYTES` (4 MiB) keeping caret and scroll, configurable via `[editor] reload = "auto" \| "ask"` (default `"auto"`). Dirty tabs, active IME compositions, oversize files, `ask`, and buffers without an on-disk baseline show the banner instead (PR #95). |
 | **M3** | Byte-faithful guarantee | Open then save is byte-identical. Table re-padding on leaving an edited table is off by default and opt-in via `[editor] format_tables_on_leave = true` (PR #93). |
-| **M4** | YAML frontmatter card | Render SKILL.md and `.mdc` frontmatter as a key/value card in the live pane. Reveal the raw YAML when the caret enters it. |
+| **M4** | YAML frontmatter card | Implemented. Leading YAML frontmatter (`---` ... `---` or `...` at byte 0, parsed via `Options::ENABLE_YAML_STYLE_METADATA_BLOCKS` without turning mid-document `---` into metadata or running autolinks/math inside frontmatter) renders as a compact key/value card in the live pane for `SKILL.md`, `.mdc`, and any Markdown file, and reveals the raw YAML bytes when the caret or selection enters it. |
 | **M5** | Syntax highlighting | In fenced code blocks (with a copy button), all editable plain-text types (`.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, `.mdx`), and previewed text/source files. Expands read-only preview to any non-binary UTF-8 text or source file (with a size cap), while keeping the explicit editable list. |
 | **M6** | HTML export and Copy as HTML | Single self-contained file: tables as `<table>`, math from `latex-rust` SVG, inlined images, print CSS, no network. Builds the shared export model that M7 reuses. |
 | **M7** | PDF export | Written by `krilla`, using the `cosmic-text` shaping the repo already does (`krilla` defaults to its own `rustybuzz` text path, so feeding it this repo's glyph runs is untraced). Includes a CLI PDF export beside S6's HTML export. This is the L item and the biggest schedule risk. Time-box it. If it slips, cut Should items. Do not ship 1.0 without PDF. |
@@ -603,7 +603,7 @@ Source: the board at https://inkmark-1-0-punch-list-quuy.pages.grok.bot/, writte
 | Release | Theme | Items |
 |---|---|---|
 | 0.4 | Safe and faithful | M1, M2, M3, M9, M11, S3 (all implemented). |
-| 0.5 | Reads agent files properly | S2, S4 (implemented); M4, M5 remaining. |
+| 0.5 | Reads agent files properly | M4, S2, S4 (implemented); M5 remaining. |
 | 0.6 | HTML out | M6, S6. |
 | 0.7 | Paper | M7 (with CLI PDF), M8. |
 | 0.8 | Launch polish | S1, S5, S7, S8, S13. |
@@ -642,7 +642,7 @@ All 10 open questions from 2026-12-08 are resolved:
 After 1.0, or already scheduled in the [1.0 punch-list](#10-punch-list-2026-12-08) (2026-12-08):
 
 - **Syntax highlighting in fenced code blocks and a live-view copy button.** Scheduled as M5. Local highlighting mapped onto the active Omarchy or built-in theme palette, plus a one-click copy button on fenced blocks in the live pane. The same highlighter also colors all editable plain-text types (`.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, `.mdx`) and previewed text/source files; read-only preview expands to any non-binary UTF-8 text or source file (with a size cap) while keeping the explicit editable list.
-- **YAML frontmatter support.** Scheduled as M4. Enable `Options::ENABLE_YAML_STYLE_METADATA_BLOCKS` in `pulldown.rs`, render frontmatter as a compact key-value header or collapsible card in the live pane, and reveal the raw YAML bytes when the caret enters it.
+- **YAML frontmatter support.** Implemented as M4. Leading YAML frontmatter at byte 0 parses into `BlockKind::Frontmatter`, renders as a compact key/value card in the live pane, and reveals the raw YAML bytes when the caret or selection enters it.
 - **Smart paste for URLs and clipboard images.** Wrap selected text into `[selection](url)` when pasting a URL, and save pasted clipboard images into a configurable relative folder while inserting `![](path)` as a source patch.
 - **Quick switcher and command palette.** Scheduled as S7. A fuzzy switcher for files and `#headings`, plus a command palette driven directly from `keys.rs` on Ctrl+Shift+P (moving `select_paragraph` off it; Ctrl+P is Print in M8).
 - **Standalone HTML export, PDF export, native print, and copy as HTML.** Scheduled as M6 (0.6), then M7 and M8 (0.7). The design is under the 1.0 punch-list.
