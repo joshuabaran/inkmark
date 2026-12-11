@@ -215,6 +215,7 @@ pub fn render_html_document(doc: &ExportDoc, opts: &HtmlOptions) -> String {
     push_escaped_attr(&mut out, lang);
     out.push_str("\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    out.push_str("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\">\n");
     out.push_str("<title>");
     push_escaped_text(&mut out, title);
     out.push_str("</title>\n<style>\n");

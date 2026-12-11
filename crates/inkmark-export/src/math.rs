@@ -35,7 +35,8 @@ pub(crate) fn render_svg(tex: &str, display: bool) -> Option<String> {
     }))
     .ok()
     .flatten()?;
-    if svg.len() > MAX_SVG_BYTES || !svg.contains("<svg") {
+    let svg = strip_xml_prolog(&svg);
+    if svg.len() > MAX_SVG_BYTES || !svg.starts_with("<svg") {
         return None;
     }
     let themed = svg
@@ -43,6 +44,17 @@ pub(crate) fn render_svg(tex: &str, display: bool) -> Option<String> {
         .replace("rgb(1,2,3)", "currentColor")
         .replace("rgb(1, 2, 3)", "currentColor");
     Some(themed)
+}
+
+fn strip_xml_prolog(svg: &str) -> &str {
+    let mut s = svg.trim_start();
+    while let Some(rest) = s.strip_prefix("<?xml") {
+        let Some(end) = rest.find("?>") else {
+            break;
+        };
+        s = rest[end + 2..].trim_start();
+    }
+    s
 }
 
 #[cfg(test)]

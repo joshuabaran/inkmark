@@ -1,12 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
+use image::{ImageFormat, ImageReader, Limits};
 use pulldown_cmark::{
-    Alignment as CmAlignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+    Alignment as CmAlignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag,
+    TagEnd,
 };
+use resvg::usvg;
 
 use crate::model::{
     Alignment, Block, ExportDoc, ExportOptions, FootnoteDef, Frontmatter, ImageAsset, Inline,
@@ -15,6 +18,13 @@ use crate::model::{
 
 /// Maximum local image size (in bytes) read and embedded as base64.
 pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Maximum aggregate size (in bytes) of all local images embedded in a single document.
+pub const MAX_TOTAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 
 /// Builds a self-contained [`ExportDoc`] from Markdown `src`.
 pub fn build_export_doc(src: &str, opts: &ExportOptions<'_>) -> ExportDoc {
@@ -53,8 +63,11 @@ pub fn build_export_doc(src: &str, opts: &ExportOptions<'_>) -> ExportDoc {
 #[derive(Clone, Debug)]
 enum RawInline {
     Text(String),
-    EscapedDollar,
     Code(String),
+    Math {
+        tex: String,
+        display: bool,
+    },
     Emphasis(Vec<RawInline>),
     Strong(Vec<RawInline>),
     Strikethrough(Vec<RawInline>),
@@ -136,9 +149,13 @@ enum InlineFrame {
 
 struct Builder<'a> {
     opts: &'a ExportOptions<'a>,
+    canonical_base_dir: Option<PathBuf>,
+    image_cache: HashMap<PathBuf, Result<(&'static str, Vec<u8>), String>>,
+    total_inline_image_bytes: u64,
     blocks: Vec<BlockFrame>,
     inlines: Vec<InlineFrame>,
     used_ids: HashSet<String>,
+    id_counters: HashMap<String, usize>,
     first_h1: Option<String>,
     footnote_order: Vec<String>,
     footnote_numbers: HashMap<String, usize>,
@@ -147,11 +164,16 @@ struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     fn new(opts: &'a ExportOptions<'a>) -> Self {
+        let canonical_base_dir = opts.base_dir.and_then(|base| fs::canonicalize(base).ok());
         Self {
             opts,
+            canonical_base_dir,
+            image_cache: HashMap::new(),
+            total_inline_image_bytes: 0,
             blocks: vec![BlockFrame::Root(Vec::new())],
             inlines: Vec::new(),
             used_ids: HashSet::new(),
+            id_counters: HashMap::new(),
             first_h1: None,
             footnote_order: Vec::new(),
             footnote_numbers: HashMap::new(),
@@ -163,9 +185,10 @@ impl<'a> Builder<'a> {
         let options = Options::ENABLE_TABLES
             | Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES;
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_MATH;
 
-        for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
+        for event in Parser::new_ext(body, options) {
             match event {
                 Event::Start(tag) => self.start_tag(tag),
                 Event::End(tag) => self.end_tag(tag),
@@ -174,8 +197,6 @@ impl<'a> Builder<'a> {
                         code.push_str(&text);
                     } else if let Some(BlockFrame::HtmlBlock(html)) = self.blocks.last_mut() {
                         html.push_str(&text);
-                    } else if body.get(range) == Some(r"\$") && text.as_ref() == "$" {
-                        self.push_inline(RawInline::EscapedDollar);
                     } else {
                         self.push_inline(RawInline::Text(text.into_string()));
                     }
@@ -198,19 +219,40 @@ impl<'a> Builder<'a> {
                 }
                 Event::SoftBreak => self.push_inline(RawInline::SoftBreak),
                 Event::HardBreak => self.push_inline(RawInline::HardBreak),
-                Event::Rule => self.push_block(Block::ThematicBreak),
+                Event::Rule => {
+                    self.flush_item_inlines();
+                    self.push_block(Block::ThematicBreak);
+                }
                 Event::TaskListMarker(checked) => {
                     if let Some(BlockFrame::Item { task, .. }) = self.blocks.last_mut() {
                         *task = Some(checked);
                     }
                 }
                 Event::InlineMath(tex) => {
-                    self.push_inline(RawInline::Text(format!("${tex}$")));
+                    self.push_inline(RawInline::Math {
+                        tex: tex.into_string(),
+                        display: false,
+                    });
                 }
                 Event::DisplayMath(tex) => {
-                    self.push_block(Block::DisplayMath {
-                        tex: tex.into_string(),
-                    });
+                    let trimmed = tex.trim().to_owned();
+                    if self.inlines.is_empty()
+                        && matches!(
+                            self.blocks.last(),
+                            Some(
+                                BlockFrame::Root(_)
+                                    | BlockFrame::BlockQuote(_)
+                                    | BlockFrame::FootnoteDef { .. }
+                            )
+                        )
+                    {
+                        self.push_block(Block::DisplayMath { tex: trimmed });
+                    } else {
+                        self.push_inline(RawInline::Math {
+                            tex: trimmed,
+                            display: true,
+                        });
+                    }
                 }
             }
         }
@@ -364,10 +406,20 @@ impl<'a> Builder<'a> {
             Tag::Strong => self.inlines.push(InlineFrame::Strong(Vec::new())),
             Tag::Strikethrough => self.inlines.push(InlineFrame::Strikethrough(Vec::new())),
             Tag::Link {
-                dest_url, title, ..
+                link_type,
+                dest_url,
+                title,
+                ..
             } => {
+                let dest = if link_type == LinkType::Email
+                    && !has_scheme_ignore_case(&dest_url, "mailto:")
+                {
+                    format!("mailto:{dest_url}")
+                } else {
+                    dest_url.into_string()
+                };
                 self.inlines.push(InlineFrame::Link {
-                    dest: dest_url.into_string(),
+                    dest,
                     title: title.into_string(),
                     content: Vec::new(),
                 });
@@ -399,7 +451,7 @@ impl<'a> Builder<'a> {
             }
             TagEnd::Heading(_) => {
                 if let Some(BlockFrame::Heading { level, inlines }) = self.blocks.pop() {
-                    let content = transform_inlines(inlines, InlineExpansion::MathAndAutolinks);
+                    let content = transform_inlines(inlines, InlineExpansion::Autolinks);
                     let plain = plain_text_of(&content);
                     if level == 1 && self.first_h1.is_none() && !plain.trim().is_empty() {
                         self.first_h1 = Some(plain.trim().to_owned());
@@ -482,7 +534,7 @@ impl<'a> Builder<'a> {
             }
             TagEnd::TableCell => {
                 if let Some(BlockFrame::TableCell(inlines)) = self.blocks.pop() {
-                    let cell = transform_inlines(inlines, InlineExpansion::MathAndAutolinks);
+                    let cell = transform_inlines(inlines, InlineExpansion::Autolinks);
                     match self.blocks.last_mut() {
                         Some(BlockFrame::TableHead(cells)) | Some(BlockFrame::TableRow(cells)) => {
                             cells.push(cell);
@@ -522,7 +574,7 @@ impl<'a> Builder<'a> {
             }
             TagEnd::Image => {
                 if let Some(InlineFrame::Image { dest, title, alt }) = self.inlines.pop() {
-                    let asset = resolve_image(&dest, self.opts.base_dir);
+                    let asset = self.resolve_image(&dest);
                     self.push_inline(RawInline::Image {
                         dest,
                         title,
@@ -577,24 +629,148 @@ impl<'a> Builder<'a> {
 
     fn unique_heading_id(&mut self, plain: &str) -> String {
         let base = inkmark_parse::slug(plain);
-        if self.used_ids.insert(base.clone()) {
+        if base.is_empty() {
+            return String::new();
+        }
+        if !is_reserved_id(&base) && self.used_ids.insert(base.clone()) {
             return base;
         }
-        let mut suffix = 1usize;
+        let mut suffix = *self.id_counters.get(&base).unwrap_or(&1);
         loop {
             let candidate = format!("{base}-{suffix}");
-            if self.used_ids.insert(candidate.clone()) {
+            suffix += 1;
+            if !is_reserved_id(&candidate) && self.used_ids.insert(candidate.clone()) {
+                self.id_counters.insert(base, suffix);
                 return candidate;
             }
-            suffix += 1;
         }
     }
+
+    fn resolve_image(&mut self, dest: &str) -> ImageAsset {
+        let trimmed = dest.trim();
+        if trimmed.is_empty() {
+            return ImageAsset::Missing {
+                dest: dest.to_owned(),
+                reason: "empty image path".to_owned(),
+            };
+        }
+        if has_scheme_ignore_case(trimmed, "http://") || has_scheme_ignore_case(trimmed, "https://")
+        {
+            return ImageAsset::Remote {
+                url: trimmed.to_owned(),
+            };
+        }
+        if has_scheme_ignore_case(trimmed, "data:") {
+            return ImageAsset::Missing {
+                dest: dest.to_owned(),
+                reason: "data URLs are not embedded".to_owned(),
+            };
+        }
+
+        let raw_path = if has_scheme_ignore_case(trimmed, "file://") {
+            let after = &trimmed[7..];
+            if has_scheme_ignore_case(after, "localhost/") {
+                &after[9..]
+            } else if after.starts_with('/') {
+                after
+            } else {
+                return ImageAsset::Missing {
+                    dest: dest.to_owned(),
+                    reason: "unsupported file URL".to_owned(),
+                };
+            }
+        } else if trimmed.contains("://") {
+            return ImageAsset::Missing {
+                dest: dest.to_owned(),
+                reason: "unsupported URL scheme".to_owned(),
+            };
+        } else {
+            trimmed
+        };
+
+        let without_suffix = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+        let decoded = percent_decode(without_suffix);
+        let path = PathBuf::from(&decoded);
+        let resolved = if path.is_relative() {
+            let Some(base) = self.opts.base_dir else {
+                return ImageAsset::Missing {
+                    dest: dest.to_owned(),
+                    reason: "no base directory for relative image".to_owned(),
+                };
+            };
+            base.join(&path)
+        } else {
+            path
+        };
+
+        let canonical = match fs::canonicalize(&resolved) {
+            Ok(p) => p,
+            Err(e) => {
+                let reason = match e.kind() {
+                    std::io::ErrorKind::NotFound => "file not found".to_owned(),
+                    _ => e.to_string(),
+                };
+                return ImageAsset::Missing {
+                    dest: dest.to_owned(),
+                    reason,
+                };
+            }
+        };
+
+        if !self.opts.allow_external_images {
+            let confined = self
+                .canonical_base_dir
+                .as_deref()
+                .is_some_and(|base| canonical.starts_with(base));
+            if !confined {
+                return ImageAsset::Missing {
+                    dest: dest.to_owned(),
+                    reason: "outside the note's folder".to_owned(),
+                };
+            }
+        }
+
+        if !self.image_cache.contains_key(&canonical) {
+            let loaded = read_local_image(&canonical);
+            self.image_cache.insert(canonical.clone(), loaded);
+        }
+
+        match self.image_cache.get(&canonical) {
+            Some(Ok((mime, bytes))) => {
+                let size = bytes.len() as u64;
+                if self.total_inline_image_bytes.saturating_add(size) > MAX_TOTAL_IMAGE_BYTES {
+                    return ImageAsset::Missing {
+                        dest: dest.to_owned(),
+                        reason: format!(
+                            "total embedded images exceed {} MiB limit",
+                            MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)
+                        ),
+                    };
+                }
+                self.total_inline_image_bytes += size;
+                ImageAsset::Inline {
+                    mime,
+                    bytes: bytes.clone(),
+                }
+            }
+            Some(Err(reason)) => ImageAsset::Missing {
+                dest: dest.to_owned(),
+                reason: reason.clone(),
+            },
+            None => unreachable!(),
+        }
+    }
+}
+
+fn is_reserved_id(id: &str) -> bool {
+    let rest = id.strip_prefix("fn-").or_else(|| id.strip_prefix("fnref-"));
+    rest.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn append_raw_alt(alt: &mut String, inline: &RawInline) {
     match inline {
         RawInline::Text(s) | RawInline::Code(s) => alt.push_str(s),
-        RawInline::EscapedDollar => alt.push('$'),
+        RawInline::Math { tex, .. } => alt.push_str(tex),
         RawInline::Emphasis(v)
         | RawInline::Strong(v)
         | RawInline::Strikethrough(v)
@@ -628,7 +804,7 @@ fn plain_text_of(inlines: &[Inline]) -> String {
 }
 
 fn paragraph_or_display_math(raw: Vec<RawInline>) -> Block {
-    let inlines = transform_inlines(raw, InlineExpansion::MathAndAutolinks);
+    let inlines = transform_inlines(raw, InlineExpansion::Autolinks);
     let mut display_tex: Option<&str> = None;
     let mut only_display = true;
     for item in &inlines {
@@ -654,7 +830,7 @@ fn paragraph_or_display_math(raw: Vec<RawInline>) -> Block {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InlineExpansion {
-    MathAndAutolinks,
+    Autolinks,
     PlainOnly,
 }
 
@@ -662,30 +838,21 @@ fn transform_inlines(raw: Vec<RawInline>, expansion: InlineExpansion) -> Vec<Inl
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
-        if expansion == InlineExpansion::MathAndAutolinks
-            && matches!(
-                raw[i],
-                RawInline::Text(_) | RawInline::EscapedDollar | RawInline::SoftBreak
-            )
-        {
-            let start = i;
-            while i < raw.len()
-                && matches!(
-                    raw[i],
-                    RawInline::Text(_) | RawInline::EscapedDollar | RawInline::SoftBreak
-                )
-            {
+        if expansion == InlineExpansion::Autolinks && matches!(raw[i], RawInline::Text(_)) {
+            let mut joined = String::new();
+            while let Some(RawInline::Text(s)) = raw.get(i) {
+                joined.push_str(s);
                 i += 1;
             }
-            out.extend(parse_text_run(&raw[start..i]));
+            emit_autolinked(&joined, &mut out);
             continue;
         }
         let item = raw[i].clone();
         i += 1;
         match item {
             RawInline::Text(s) => out.push(Inline::Text(s)),
-            RawInline::EscapedDollar => out.push(Inline::Text("$".to_owned())),
             RawInline::Code(s) => out.push(Inline::Code(s)),
+            RawInline::Math { tex, display } => out.push(Inline::Math { tex, display }),
             RawInline::Emphasis(v) => {
                 out.push(Inline::Emphasis(transform_inlines(v, expansion)));
             }
@@ -726,157 +893,6 @@ fn transform_inlines(raw: Vec<RawInline>, expansion: InlineExpansion) -> Vec<Inl
         }
     }
     out
-}
-
-fn parse_text_run(run: &[RawInline]) -> Vec<Inline> {
-    let mut joined = String::new();
-    let mut escaped_positions = HashSet::new();
-    let mut softbreak_positions = HashSet::new();
-
-    for piece in run {
-        match piece {
-            RawInline::Text(s) => joined.push_str(s),
-            RawInline::EscapedDollar => {
-                escaped_positions.insert(joined.len());
-                joined.push('$');
-            }
-            RawInline::SoftBreak => {
-                softbreak_positions.insert(joined.len());
-                joined.push('\n');
-            }
-            _ => {}
-        }
-    }
-
-    let bytes = joined.as_bytes();
-    let mut out = Vec::new();
-    let mut cursor = 0;
-    let mut plain_start = 0;
-
-    while cursor < bytes.len() {
-        if bytes[cursor] != b'$' || escaped_positions.contains(&cursor) {
-            cursor += 1;
-            continue;
-        }
-        if cursor + 1 < bytes.len()
-            && bytes[cursor + 1] == b'$'
-            && !escaped_positions.contains(&(cursor + 1))
-            && let Some(close) = find_display_close(&joined, cursor + 2, &escaped_positions)
-        {
-            let body = joined[cursor + 2..close].trim();
-            if !body.is_empty() {
-                emit_plain_with_breaks(
-                    &joined[plain_start..cursor],
-                    plain_start,
-                    &softbreak_positions,
-                    &mut out,
-                );
-                out.push(Inline::Math {
-                    tex: body.to_owned(),
-                    display: true,
-                });
-                cursor = close + 2;
-                plain_start = cursor;
-                continue;
-            }
-        }
-
-        if let Some(close) = find_inline_close(&joined, cursor + 1, &escaped_positions) {
-            let body = &joined[cursor + 1..close];
-            emit_plain_with_breaks(
-                &joined[plain_start..cursor],
-                plain_start,
-                &softbreak_positions,
-                &mut out,
-            );
-            out.push(Inline::Math {
-                tex: body.to_owned(),
-                display: false,
-            });
-            cursor = close + 1;
-            plain_start = cursor;
-            continue;
-        }
-
-        cursor += 1;
-    }
-
-    if plain_start < joined.len() {
-        emit_plain_with_breaks(
-            &joined[plain_start..],
-            plain_start,
-            &softbreak_positions,
-            &mut out,
-        );
-    }
-
-    out
-}
-
-fn find_display_close(s: &str, start: usize, escaped: &HashSet<usize>) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = start;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'$'
-            && bytes[i + 1] == b'$'
-            && !escaped.contains(&i)
-            && !escaped.contains(&(i + 1))
-        {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_inline_close(s: &str, start: usize, escaped: &HashSet<usize>) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if start >= bytes.len() {
-        return None;
-    }
-    if matches!(bytes[start], b' ' | b'\t' | b'\n' | b'\r' | b'$') {
-        return None;
-    }
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b'\n' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-            return None;
-        }
-        if bytes[i] == b'$' && !escaped.contains(&i) {
-            let prev = bytes[i - 1];
-            let next_is_digit = bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
-            if !matches!(prev, b' ' | b'\t' | b'\n' | b'\r') && !next_is_digit {
-                return Some(i);
-            }
-            return None;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn emit_plain_with_breaks(
-    slice: &str,
-    base_offset: usize,
-    softbreaks: &HashSet<usize>,
-    out: &mut Vec<Inline>,
-) {
-    if slice.is_empty() {
-        return;
-    }
-    let mut seg_start = 0;
-    for (idx, b) in slice.bytes().enumerate() {
-        if b == b'\n' && softbreaks.contains(&(base_offset + idx)) {
-            if seg_start < idx {
-                emit_autolinked(&slice[seg_start..idx], out);
-            }
-            out.push(Inline::SoftBreak);
-            seg_start = idx + 1;
-        }
-    }
-    if seg_start < slice.len() {
-        emit_autolinked(&slice[seg_start..], out);
-    }
 }
 
 fn emit_autolinked(text: &str, out: &mut Vec<Inline>) {
@@ -985,6 +1001,7 @@ fn match_url_autolink(text: &str, i: usize) -> Option<(usize, String)> {
 
 fn trim_trailing_url_punct(text: &str, start: usize, mut end: usize) -> usize {
     let bytes = text.as_bytes();
+    let mut paren_balance: Option<(usize, usize)> = None;
     while end > start {
         let last = bytes[end - 1];
         if matches!(
@@ -995,10 +1012,20 @@ fn trim_trailing_url_punct(text: &str, start: usize, mut end: usize) -> usize {
             continue;
         }
         if last == b')' {
-            let slice = &text[start..end];
-            let opens = slice.bytes().filter(|&b| b == b'(').count();
-            let closes = slice.bytes().filter(|&b| b == b')').count();
-            if closes > opens {
+            let (opens, closes) = paren_balance.get_or_insert_with(|| {
+                let mut o = 0usize;
+                let mut c = 0usize;
+                for &b in &bytes[start..end] {
+                    if b == b'(' {
+                        o += 1;
+                    } else if b == b')' {
+                        c += 1;
+                    }
+                }
+                (o, c)
+            });
+            if *closes > *opens {
+                *closes -= 1;
                 end -= 1;
                 continue;
             }
@@ -1038,53 +1065,6 @@ fn is_email_local(b: u8) -> bool {
 
 fn is_email_domain(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
-}
-
-fn resolve_image(dest: &str, base_dir: Option<&Path>) -> ImageAsset {
-    let trimmed = dest.trim();
-    if trimmed.is_empty() {
-        return ImageAsset::Missing {
-            dest: dest.to_owned(),
-            reason: "empty image path".to_owned(),
-        };
-    }
-    if has_scheme_ignore_case(trimmed, "http://") || has_scheme_ignore_case(trimmed, "https://") {
-        return ImageAsset::Remote {
-            url: trimmed.to_owned(),
-        };
-    }
-    if has_scheme_ignore_case(trimmed, "data:") {
-        return ImageAsset::Missing {
-            dest: dest.to_owned(),
-            reason: "data URLs are not embedded".to_owned(),
-        };
-    }
-
-    let raw_path = if has_scheme_ignore_case(trimmed, "file://") {
-        &trimmed[7..]
-    } else if trimmed.contains("://") {
-        return ImageAsset::Missing {
-            dest: dest.to_owned(),
-            reason: "unsupported URL scheme".to_owned(),
-        };
-    } else {
-        trimmed
-    };
-
-    let decoded = percent_decode(raw_path);
-    let path = PathBuf::from(&decoded);
-    let resolved = match base_dir {
-        Some(base) if path.is_relative() => base.join(&path),
-        _ => path,
-    };
-
-    match read_local_image(&resolved) {
-        Ok((mime, bytes)) => ImageAsset::Inline { mime, bytes },
-        Err(reason) => ImageAsset::Missing {
-            dest: dest.to_owned(),
-            reason,
-        },
-    }
 }
 
 fn has_scheme_ignore_case(s: &str, prefix: &str) -> bool {
@@ -1182,28 +1162,13 @@ fn detect_and_prepare_image(
     path: &Path,
     bytes: Vec<u8>,
 ) -> Result<(&'static str, Vec<u8>), String> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Ok(("image/png", bytes));
-    }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Ok(("image/jpeg", bytes));
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Ok(("image/gif", bytes));
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Ok(("image/webp", bytes));
-    }
-    if bytes.starts_with(b"BM") {
-        return Ok(("image/bmp", bytes));
-    }
-
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "unsupported image format".to_owned())?;
 
-    if matches!(ext.as_deref(), Some("svgz")) || bytes.starts_with(&[0x1F, 0x8B]) {
+    if ext == "svgz" {
         let mut decoder = GzDecoder::new(bytes.as_slice());
         let mut inflated = Vec::new();
         decoder
@@ -1217,27 +1182,82 @@ fn detect_and_prepare_image(
                 MAX_IMAGE_BYTES / (1024 * 1024)
             ));
         }
-        if looks_like_svg(&inflated) {
-            return Ok(("image/svg+xml", inflated));
-        }
-        return Err("unsupported gzipped file".to_owned());
+        validate_svg(&inflated)?;
+        return Ok(("image/svg+xml", inflated));
     }
 
-    if (matches!(ext.as_deref(), Some("svg")) || looks_like_svg(&bytes)) && looks_like_svg(&bytes) {
+    if ext == "svg" {
+        validate_svg(&bytes)?;
         return Ok(("image/svg+xml", bytes));
     }
 
-    Err("unsupported image format".to_owned())
+    let mime = validate_raster(&bytes, &ext)?;
+    Ok((mime, bytes))
 }
 
-fn looks_like_svg(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
+fn validate_raster(bytes: &[u8], ext: &str) -> Result<&'static str, String> {
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("invalid image: {e}"))?;
+    let format = reader
+        .format()
+        .ok_or_else(|| "unsupported image format".to_owned())?;
+
+    let (mime, ext_matches) = match format {
+        ImageFormat::Png => ("image/png", ext == "png"),
+        ImageFormat::Jpeg => ("image/jpeg", matches!(ext, "jpg" | "jpeg")),
+        ImageFormat::Gif => ("image/gif", ext == "gif"),
+        ImageFormat::WebP => ("image/webp", ext == "webp"),
+        ImageFormat::Bmp => ("image/bmp", ext == "bmp"),
+        _ => return Err("unsupported image format".to_owned()),
     };
-    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    trimmed.starts_with("<svg")
-        || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
-        || (trimmed.starts_with("<!--") && trimmed.contains("<svg"))
+    if !ext_matches {
+        return Err("image extension does not match file format".to_owned());
+    }
+
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("invalid image header: {e}"))?;
+    if w == 0 || h == 0 {
+        return Err("image has zero dimensions".to_owned());
+    }
+    if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
+        return Err(format!(
+            "image dimensions {w}x{h} exceed maximum {MAX_IMAGE_DIMENSION}"
+        ));
+    }
+    if (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS {
+        return Err(format!("image pixel count {w}x{h} is too large"));
+    }
+
+    let mut limits = Limits::no_limits();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format);
+    decoder.limits(limits);
+    decoder
+        .decode()
+        .map_err(|e| format!("invalid image data: {e}"))?;
+
+    Ok(mime)
+}
+
+fn validate_svg(bytes: &[u8]) -> Result<(), String> {
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(bytes, &options).map_err(|e| format!("invalid SVG: {e}"))?;
+    let size = tree.size();
+    if size.width() <= 0.0 || size.height() <= 0.0 {
+        return Err("SVG has zero dimensions".to_owned());
+    }
+    Ok(())
 }
 
 fn parse_frontmatter(raw: &str) -> Frontmatter {

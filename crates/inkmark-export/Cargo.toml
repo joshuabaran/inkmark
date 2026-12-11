@@ -7,9 +7,11 @@ publish.workspace = true
 
 [dependencies]
 flate2.workspace = true
+image.workspace = true
 inkmark-parse.workspace = true
 latex-rust.workspace = true
 pulldown-cmark.workspace = true
+resvg.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]

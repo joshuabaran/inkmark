@@ -117,6 +117,12 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comm
                     let next = iter
                         .next()
                         .ok_or_else(|| "--export-html requires an input file".to_owned())?;
+                    if next
+                        .to_str()
+                        .is_some_and(|s| s.starts_with('-') && s.len() > 1)
+                    {
+                        return Err("--export-html requires an input file".to_owned());
+                    }
                     export_input = Some(PathBuf::from(next));
                     continue;
                 }
@@ -127,6 +133,12 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comm
                     let next = iter
                         .next()
                         .ok_or_else(|| "-o/--output requires an output path".to_owned())?;
+                    if next
+                        .to_str()
+                        .is_some_and(|s| s.starts_with('-') && s.len() > 1)
+                    {
+                        return Err("-o/--output requires an output path".to_owned());
+                    }
                     export_output = Some(PathBuf::from(next));
                     continue;
                 }
@@ -175,55 +187,39 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comm
     Ok(Command::Run(paths))
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let pid = std::process::id();
-    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = parent.join(format!(".inkmark-export-{pid}-{stamp}-{seq}.tmp"));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
+fn same_disk_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
     }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    same_file(a, b)
 }
 
 fn export_html_from_path(input: &Path) -> Result<String, String> {
+    use inkmark_buffer::file::MAX_FILE_BYTES;
     use std::io::Read;
 
     let (src, base_dir, fallback_title) = if input == Path::new("-") {
         let mut raw = Vec::new();
         std::io::stdin()
+            .take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut raw)
             .map_err(|e| format!("failed to read stdin: {e}"))?;
+        if raw.len() as u64 > MAX_FILE_BYTES {
+            return Err(format!(
+                "stdin exceeds {} MiB limit",
+                MAX_FILE_BYTES / (1024 * 1024)
+            ));
+        }
         let text = String::from_utf8(raw).map_err(|_| "stdin is not valid UTF-8".to_owned())?;
         let cwd = std::env::current_dir().ok();
         (text, cwd, None)
     } else {
-        let raw = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
+        let (raw, _) = inkmark_buffer::file::read_regular_bounded(input, MAX_FILE_BYTES)
+            .map_err(|e| format!("{}: {e}", input.display()))?;
         let text = String::from_utf8(raw)
             .map_err(|_| format!("{}: file is not valid UTF-8", input.display()))?;
         let base_dir = input
@@ -241,6 +237,7 @@ fn export_html_from_path(input: &Path) -> Result<String, String> {
     let export_opts = inkmark_export::ExportOptions {
         base_dir: base_dir.as_deref(),
         fallback_title: fallback_title.as_deref(),
+        ..Default::default()
     };
     Ok(inkmark_export::export_html_document(
         &src,
@@ -252,10 +249,23 @@ fn export_html_from_path(input: &Path) -> Result<String, String> {
 fn run_cli_export_html(input: &Path, output: Option<&Path>) -> Result<(), String> {
     use std::io::Write;
 
+    if input != Path::new("-")
+        && let Some(out) = output
+        && out != Path::new("-")
+        && same_disk_file(input, out)
+    {
+        return Err(format!(
+            "{}: refusing to overwrite input file",
+            out.display()
+        ));
+    }
+
     let html = export_html_from_path(input)?;
     match output {
         Some(out) if out != Path::new("-") => {
-            write_file_atomic(out, html.as_bytes()).map_err(|e| format!("{}: {e}", out.display()))
+            inkmark_buffer::file::write_atomic(out, |w| w.write_all(html.as_bytes()))
+                .map(|_| ())
+                .map_err(|e| format!("{}: {e}", out.display()))
         }
         _ => {
             let mut stdout = std::io::stdout().lock();
@@ -728,6 +738,7 @@ struct App {
     #[cfg(test)]
     opened_urls: Vec<String>,
     dialog: Option<Receiver<DialogResult>>,
+    export_task: Option<Receiver<Result<String, String>>>,
     confirm: Option<Confirm>,
     after_save: Option<AfterSave>,
     close_allowed: bool,
@@ -994,6 +1005,7 @@ impl App {
             #[cfg(test)]
             opened_urls: Vec::new(),
             dialog: None,
+            export_task: None,
             confirm: None,
             after_save: None,
             close_allowed: false,
@@ -2230,25 +2242,49 @@ impl App {
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
             .map(str::to_owned);
-        let export_opts = inkmark_export::ExportOptions {
-            base_dir: base_dir.as_deref(),
-            fallback_title: fallback_title.as_deref(),
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let export_opts = inkmark_export::ExportOptions {
+                base_dir: base_dir.as_deref(),
+                fallback_title: fallback_title.as_deref(),
+                ..Default::default()
+            };
+            let html = inkmark_export::export_html_document(
+                &src,
+                &export_opts,
+                &inkmark_export::HtmlOptions::default(),
+            );
+            let result =
+                inkmark_buffer::file::write_atomic(&path, |w| w.write_all(html.as_bytes())).map(
+                    |_| {
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    },
+                );
+            let _ = tx.send(result.map_err(|err| format!("Export HTML failed: {err}")));
+        });
+        self.export_task = Some(rx);
+    }
+
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.export_task.take() else {
+            return;
         };
-        let html = inkmark_export::export_html_document(
-            &src,
-            &export_opts,
-            &inkmark_export::HtmlOptions::default(),
-        );
-        match write_file_atomic(&path, html.as_bytes()) {
-            Ok(()) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => {
+                self.export_task = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Ok(Ok(name)) => {
                 self.show_hint(format!("Exported {name}"));
             }
-            Err(err) => {
-                self.error = Some(format!("Export HTML failed: {err}"));
+            Ok(Err(message)) => {
+                self.error = Some(message);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.error = Some("Export HTML failed unexpectedly".to_owned());
             }
         }
     }
@@ -2276,6 +2312,7 @@ impl App {
         let export_opts = inkmark_export::ExportOptions {
             base_dir: base_dir.as_deref(),
             fallback_title: fallback_title.as_deref(),
+            ..Default::default()
         };
         let html = inkmark_export::export_html_fragment(
             &src,
@@ -5878,6 +5915,7 @@ impl App {
         self.note_session(&ctx);
         self.handle_shortcuts(&ctx);
         self.poll_dialog(&ctx);
+        self.poll_export(&ctx);
         self.check_disk(&ctx);
         self.guard_close(&ctx);
         // Dialogs take the keyboard before the panes see it.
@@ -15154,15 +15192,25 @@ mod tests {
         );
         assert!(parse(&["-o", "out.html"]).is_err());
         assert!(parse(&["--export-html"]).is_err());
+        assert!(parse(&["--export-html", "-o", "out.html"]).is_err());
         assert!(parse(&["--export-html", "a.md", "b.md"]).is_err());
         assert!(parse(&["--export-html", "a.md", "-o"]).is_err());
+        assert!(parse(&["--export-html", "a.md", "-o", "--help"]).is_err());
     }
 
     #[test]
     fn cli_export_html_writes_standalone_file_and_rejects_invalid_utf8() {
         let dir = tempfile::tempdir().unwrap();
         let png_path = dir.path().join("dot.png");
-        fs::write(&png_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        // Valid 1x1 RGBA PNG.
+        const ONE_BY_ONE_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fs::write(&png_path, ONE_BY_ONE_PNG).unwrap();
 
         let md_path = dir.path().join("note.md");
         fs::write(
@@ -15180,6 +15228,43 @@ mod tests {
         assert!(html.contains("<svg"));
         assert!(html.contains("data:image/png;base64,"));
         assert!(html.contains("@media print"));
+
+        // Refuses to overwrite the input file in place.
+        let err = run_cli_export_html(&md_path, Some(&md_path)).unwrap_err();
+        assert!(err.contains("refusing to overwrite input"), "{err}");
+
+        // Rejects non-regular files such as /dev/zero.
+        let err = run_cli_export_html(Path::new("/dev/zero"), Some(&out_path)).unwrap_err();
+        assert!(!err.is_empty());
+
+        // Preserves 0o600 permissions and follows symlinks via write_atomic.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let priv_path = dir.path().join("priv.html");
+            fs::write(&priv_path, "old").unwrap();
+            fs::set_permissions(&priv_path, fs::Permissions::from_mode(0o600)).unwrap();
+            run_cli_export_html(&md_path, Some(&priv_path)).unwrap();
+            let mode = fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let real_path = dir.path().join("real.html");
+            let link_path = dir.path().join("link.html");
+            fs::write(&real_path, "old").unwrap();
+            std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+            run_cli_export_html(&md_path, Some(&link_path)).unwrap();
+            assert!(
+                fs::symlink_metadata(&link_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(
+                fs::read_to_string(&real_path)
+                    .unwrap()
+                    .starts_with("<!DOCTYPE html>")
+            );
+        }
 
         let bad = dir.path().join("bad.md");
         fs::write(&bad, [0xff, 0xfe, 0x00]).unwrap();
@@ -15230,6 +15315,12 @@ mod tests {
 
         let dest = dir.path().join("exported.html");
         run.app.finish_export_html(md_tab_id, dest.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while run.app.export_task.is_some() {
+            assert!(Instant::now() < deadline, "background export timed out");
+            run.app.poll_export(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let written = fs::read_to_string(&dest).unwrap();
         assert!(written.starts_with("<!DOCTYPE html>"));
         assert!(written.contains("<h1 id=\"hello\">Hello</h1>"));

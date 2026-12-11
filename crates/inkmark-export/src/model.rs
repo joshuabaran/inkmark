@@ -122,6 +122,9 @@ pub struct ExportOptions<'a> {
     pub base_dir: Option<&'a Path>,
     /// Title used when neither frontmatter `title` nor an H1 heading is present.
     pub fallback_title: Option<&'a str>,
+    /// When `true`, allows inlining local images located outside `base_dir`.
+    /// Defaults to `false`, confining local images to `base_dir`.
+    pub allow_external_images: bool,
 }
 
 /// Options controlling HTML rendering.
