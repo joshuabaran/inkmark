@@ -21,10 +21,54 @@
 //! is reported and that entry keeps its default; it does not reject the
 //! rest of the file.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use inkmark_view::keys::KeyMap;
+
+/// Commented starter `config.toml` written by `Ctrl+,` when no config file exists yet.
+pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# inkmark configuration
+# Save this file (Ctrl+S) to apply changes immediately.
+
+# [font]
+# code = "JetBrains Mono"   # code pane and code spans; default: fontconfig's monospace
+# text = "Inter"            # live pane; default: fontconfig's sans-serif
+# code_size = 14            # points (6..=72)
+# text_size = 16            # points (6..=72)
+
+# [editor]
+# format_tables_on_leave = false # re-pad an edited table when leaving it in the live pane
+# reload = "auto"                # "auto" reloads clean tabs on disk change; "ask" shows a banner
+
+# [keys]
+# bold = "Ctrl+B"                # one chord, or a list; [] unbinds
+# open_config = "Ctrl+,"
+"#;
+
+/// Ensures `path` exists, creating parent directories and writing
+/// [`DEFAULT_CONFIG_TEMPLATE`] if nothing is there yet.
+///
+/// An existing file or symlink is left untouched.
+pub fn ensure_config_file(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file.write_all(DEFAULT_CONFIG_TEMPLATE.as_bytes()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
 
 /// Sizes are clamped to this range, in points.
 const SIZES: std::ops::RangeInclusive<f32> = 6.0..=72.0;
@@ -410,5 +454,29 @@ mod tests {
             assert!(err.contains("editor.reload"), "{bad}: {err}");
             assert_eq!(err, "editor.reload must be \"auto\" or \"ask\"");
         }
+    }
+
+    #[test]
+    fn default_config_template_parses_to_defaults() {
+        let settings = parse(DEFAULT_CONFIG_TEMPLATE).unwrap();
+        assert_eq!(settings, Settings::default());
+        assert!(settings.key_problems.is_empty());
+    }
+
+    #[test]
+    fn ensure_config_file_creates_once_and_preserves_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("inkmark").join("config.toml");
+
+        ensure_config_file(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            DEFAULT_CONFIG_TEMPLATE
+        );
+
+        let custom = "[editor]\nreload = \"ask\"\n";
+        std::fs::write(&path, custom).unwrap();
+        ensure_config_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), custom);
     }
 }
