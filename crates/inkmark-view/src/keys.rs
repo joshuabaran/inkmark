@@ -297,9 +297,11 @@ pub enum Action {
     ExportHtml = 79,
     /// Copy the active Markdown tab as an HTML fragment.
     CopyHtml = 80,
+    /// Export the active Markdown tab as a PDF file.
+    ExportPdf = 81,
 }
 
-const COUNT: usize = 81;
+const COUNT: usize = 82;
 
 impl Action {
     pub const ALL: [Action; COUNT] = [
@@ -384,6 +386,7 @@ impl Action {
         Action::OpenConfig,
         Action::ExportHtml,
         Action::CopyHtml,
+        Action::ExportPdf,
     ];
 
     pub const fn index(self) -> usize {
@@ -1785,6 +1788,14 @@ const TABLE: &[Builtin] = &[
         description: "Copy as HTML",
         chords: &[],
     },
+    Builtin {
+        action: Action::ExportPdf,
+        id: "export_pdf",
+        group: Group::File,
+        scope: Scope::App,
+        description: "Export as PDF",
+        chords: &[],
+    },
 ];
 
 impl Listed {
@@ -1871,7 +1882,10 @@ mod tests {
             map.chords(Action::PinSearchResult)
         );
         for action in Action::ALL {
-            if matches!(action, Action::ExportHtml | Action::CopyHtml) {
+            if matches!(
+                action,
+                Action::ExportHtml | Action::CopyHtml | Action::ExportPdf
+            ) {
                 assert!(
                     map.chords(action).is_empty(),
                     "{} should be unbound by default",
@@ -2210,7 +2224,10 @@ mod tests {
             assert_eq!(Action::ALL[i], spec.action, "{}", spec.id);
             assert_eq!(spec.action.id(), spec.id);
             assert!(!spec.description.is_empty(), "{}", spec.id);
-            if !matches!(spec.action, Action::ExportHtml | Action::CopyHtml) {
+            if !matches!(
+                spec.action,
+                Action::ExportHtml | Action::CopyHtml | Action::ExportPdf
+            ) {
                 assert!(!spec.chords.is_empty(), "{} has no chord", spec.id);
             }
             let row = &map.bindings()[i];

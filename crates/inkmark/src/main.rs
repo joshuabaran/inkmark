@@ -64,6 +64,7 @@ mod sidebar;
 const USAGE: &str = "\
 Usage: inkmark [FILE... | FOLDER]
        inkmark --export-html <INPUT> [-o <OUTPUT>]
+       inkmark --export-pdf <INPUT> [-o <OUTPUT>]
 
   FILE...  open one or more files beside the restored tabs, browsing
            the first file's folder (a missing path becomes a new file)
@@ -74,17 +75,34 @@ Usage: inkmark [FILE... | FOLDER]
 
 Options:
   --export-html <INPUT>  export Markdown to standalone HTML (- reads stdin)
-  -o, --output <OUTPUT>  write exported HTML to OUTPUT (- or omitted: stdout)
+  --export-pdf <INPUT>   export Markdown to PDF (- reads stdin)
+  -o, --output <OUTPUT>  write exported output to OUTPUT (- or omitted: stdout)
   -h, --help             show this help
   -V, --version          show the version
   --list-keys            print key bindings, as config.toml
   --                     treat what follows as a path, even if it starts with -";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportFormat {
+    Html,
+    Pdf,
+}
+
+impl ExportFormat {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Html => "--export-html",
+            Self::Pdf => "--export-pdf",
+        }
+    }
+}
+
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Run(Vec<PathBuf>),
-    ExportHtml {
+    Export {
+        format: ExportFormat,
         input: PathBuf,
         output: Option<PathBuf>,
     },
@@ -93,10 +111,25 @@ enum Command {
     ListKeys,
 }
 
+fn set_export_flag(
+    export: &mut Option<(ExportFormat, PathBuf)>,
+    format: ExportFormat,
+    input: PathBuf,
+) -> Result<(), String> {
+    if let Some((prev, _)) = export {
+        if *prev == format {
+            return Err(format!("{} given more than once", format.flag()));
+        }
+        return Err("--export-html and --export-pdf cannot be used together".to_owned());
+    }
+    *export = Some((format, input));
+    Ok(())
+}
+
 fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, String> {
     let mut iter = args.into_iter();
     let mut paths = Vec::new();
-    let mut export_input: Option<PathBuf> = None;
+    let mut export: Option<(ExportFormat, PathBuf)> = None;
     let mut export_output: Option<PathBuf> = None;
     let mut options_done = false;
     while let Some(arg) = iter.next() {
@@ -110,20 +143,30 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comm
                 "-h" | "--help" => return Ok(Command::Help),
                 "-V" | "--version" => return Ok(Command::Version),
                 "--list-keys" => return Ok(Command::ListKeys),
-                "--export-html" => {
-                    if export_input.is_some() {
-                        return Err("--export-html given more than once".to_owned());
+                "--export-html" | "--export-pdf" => {
+                    let format = if text == "--export-pdf" {
+                        ExportFormat::Pdf
+                    } else {
+                        ExportFormat::Html
+                    };
+                    if let Some((prev, _)) = export {
+                        if prev == format {
+                            return Err(format!("{} given more than once", format.flag()));
+                        }
+                        return Err(
+                            "--export-html and --export-pdf cannot be used together".to_owned()
+                        );
                     }
                     let next = iter
                         .next()
-                        .ok_or_else(|| "--export-html requires an input file".to_owned())?;
+                        .ok_or_else(|| format!("{} requires an input file", format.flag()))?;
                     if next
                         .to_str()
                         .is_some_and(|s| s.starts_with('-') && s.len() > 1)
                     {
-                        return Err("--export-html requires an input file".to_owned());
+                        return Err(format!("{} requires an input file", format.flag()));
                     }
-                    export_input = Some(PathBuf::from(next));
+                    export = Some((format, PathBuf::from(next)));
                     continue;
                 }
                 "-o" | "--output" => {
@@ -144,13 +187,17 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comm
                 }
                 _ => {
                     if let Some(val) = text.strip_prefix("--export-html=") {
-                        if export_input.is_some() {
-                            return Err("--export-html given more than once".to_owned());
-                        }
                         if val.is_empty() {
                             return Err("--export-html requires an input file".to_owned());
                         }
-                        export_input = Some(PathBuf::from(val));
+                        set_export_flag(&mut export, ExportFormat::Html, PathBuf::from(val))?;
+                        continue;
+                    }
+                    if let Some(val) = text.strip_prefix("--export-pdf=") {
+                        if val.is_empty() {
+                            return Err("--export-pdf requires an input file".to_owned());
+                        }
+                        set_export_flag(&mut export, ExportFormat::Pdf, PathBuf::from(val))?;
                         continue;
                     }
                     if let Some(val) = text.strip_prefix("--output=") {
@@ -172,17 +219,18 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comm
         paths.push(PathBuf::from(arg));
     }
 
-    if let Some(input) = export_input {
+    if let Some((format, input)) = export {
         if !paths.is_empty() {
-            return Err("unexpected extra arguments with --export-html".to_owned());
+            return Err(format!("unexpected extra arguments with {}", format.flag()));
         }
-        return Ok(Command::ExportHtml {
+        return Ok(Command::Export {
+            format,
             input,
             output: export_output,
         });
     }
     if export_output.is_some() {
-        return Err("-o/--output requires --export-html".to_owned());
+        return Err("-o/--output requires --export-html or --export-pdf".to_owned());
     }
     Ok(Command::Run(paths))
 }
@@ -198,11 +246,17 @@ fn same_disk_file(a: &Path, b: &Path) -> bool {
     same_file(a, b)
 }
 
-fn export_html_from_path(input: &Path) -> Result<String, String> {
+struct CliExportInput {
+    src: String,
+    base_dir: Option<PathBuf>,
+    fallback_title: Option<String>,
+}
+
+fn read_cli_export_input(input: &Path) -> Result<CliExportInput, String> {
     use inkmark_buffer::file::MAX_FILE_BYTES;
     use std::io::Read;
 
-    let (src, base_dir, fallback_title) = if input == Path::new("-") {
+    if input == Path::new("-") {
         let mut raw = Vec::new();
         std::io::stdin()
             .take(MAX_FILE_BYTES + 1)
@@ -214,39 +268,36 @@ fn export_html_from_path(input: &Path) -> Result<String, String> {
                 MAX_FILE_BYTES / (1024 * 1024)
             ));
         }
-        let text = String::from_utf8(raw).map_err(|_| "stdin is not valid UTF-8".to_owned())?;
-        let cwd = std::env::current_dir().ok();
-        (text, cwd, None)
+        let src = String::from_utf8(raw).map_err(|_| "stdin is not valid UTF-8".to_owned())?;
+        let base_dir = std::env::current_dir().ok();
+        Ok(CliExportInput {
+            src,
+            base_dir,
+            fallback_title: None,
+        })
     } else {
         let (raw, _) = inkmark_buffer::file::read_regular_bounded(input, MAX_FILE_BYTES)
             .map_err(|e| format!("{}: {e}", input.display()))?;
-        let text = String::from_utf8(raw)
+        let src = String::from_utf8(raw)
             .map_err(|_| format!("{}: file is not valid UTF-8", input.display()))?;
         let base_dir = input
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .or_else(|| std::env::current_dir().ok());
-        let title = input
+        let fallback_title = input
             .file_stem()
             .and_then(|s| s.to_str())
             .map(str::to_owned);
-        (text, base_dir, title)
-    };
-
-    let export_opts = inkmark_export::ExportOptions {
-        base_dir: base_dir.as_deref(),
-        fallback_title: fallback_title.as_deref(),
-        ..Default::default()
-    };
-    Ok(inkmark_export::export_html_document(
-        &src,
-        &export_opts,
-        &inkmark_export::HtmlOptions::default(),
-    ))
+        Ok(CliExportInput {
+            src,
+            base_dir,
+            fallback_title,
+        })
+    }
 }
 
-fn run_cli_export_html(input: &Path, output: Option<&Path>) -> Result<(), String> {
+fn run_cli_export(format: ExportFormat, input: &Path, output: Option<&Path>) -> Result<(), String> {
     use std::io::Write;
 
     if input != Path::new("-")
@@ -260,17 +311,36 @@ fn run_cli_export_html(input: &Path, output: Option<&Path>) -> Result<(), String
         ));
     }
 
-    let html = export_html_from_path(input)?;
+    let loaded = read_cli_export_input(input)?;
+    let export_opts = inkmark_export::ExportOptions {
+        base_dir: loaded.base_dir.as_deref(),
+        fallback_title: loaded.fallback_title.as_deref(),
+        ..Default::default()
+    };
+    let bytes = match format {
+        ExportFormat::Html => inkmark_export::export_html_document(
+            &loaded.src,
+            &export_opts,
+            &inkmark_export::HtmlOptions::default(),
+        )
+        .into_bytes(),
+        ExportFormat::Pdf => inkmark_export::export_pdf(
+            &loaded.src,
+            &export_opts,
+            &inkmark_export::PdfOptions::default(),
+        )
+        .map_err(|e| format!("PDF export failed: {e}"))?,
+    };
     match output {
         Some(out) if out != Path::new("-") => {
-            inkmark_buffer::file::write_atomic(out, |w| w.write_all(html.as_bytes()))
+            inkmark_buffer::file::write_atomic(out, |w| w.write_all(&bytes))
                 .map(|_| ())
                 .map_err(|e| format!("{}: {e}", out.display()))
         }
         _ => {
             let mut stdout = std::io::stdout().lock();
             stdout
-                .write_all(html.as_bytes())
+                .write_all(&bytes)
                 .and_then(|()| stdout.flush())
                 .map_err(|e| format!("failed to write stdout: {e}"))
         }
@@ -289,8 +359,12 @@ fn main() -> eframe::Result {
     let start = Instant::now();
     let paths = match parse_args(std::env::args_os().skip(1)) {
         Ok(Command::Run(paths)) => paths,
-        Ok(Command::ExportHtml { input, output }) => {
-            if let Err(message) = run_cli_export_html(&input, output.as_deref()) {
+        Ok(Command::Export {
+            format,
+            input,
+            output,
+        }) => {
+            if let Err(message) = run_cli_export(format, &input, output.as_deref()) {
                 eprintln!("inkmark: {message}");
                 std::process::exit(1);
             }
@@ -447,6 +521,10 @@ enum DialogKind {
         tab_id: u64,
         default_name: String,
     },
+    ExportPdf {
+        tab_id: u64,
+        default_name: String,
+    },
     Folder,
     /// Pick the folder to move this file or folder into.
     MoveTo(PathBuf),
@@ -457,6 +535,7 @@ enum DialogResult {
     /// The tab that opened Save As, and the path it chose.
     SaveAs(u64, Option<PathBuf>),
     ExportHtml(u64, Option<PathBuf>),
+    ExportPdf(u64, Option<PathBuf>),
     Folder(Option<PathBuf>),
     MoveTo(PathBuf, Option<PathBuf>),
 }
@@ -2143,6 +2222,16 @@ impl App {
                         .set_file_name(&default_name)
                         .save_file(),
                 ),
+                DialogKind::ExportPdf {
+                    tab_id,
+                    default_name,
+                } => DialogResult::ExportPdf(
+                    tab_id,
+                    dialog
+                        .add_filter("PDF", &["pdf"])
+                        .set_file_name(&default_name)
+                        .save_file(),
+                ),
                 DialogKind::Folder => DialogResult::Folder(dialog.pick_folder()),
                 DialogKind::MoveTo(path) => {
                     let folder = dialog.set_title("Move to…").pick_folder();
@@ -2167,6 +2256,8 @@ impl App {
             Ok(DialogResult::SaveAs(id, Some(path))) => self.finish_save_as(id, path),
             Ok(DialogResult::ExportHtml(id, Some(path))) => self.finish_export_html(id, path),
             Ok(DialogResult::ExportHtml(_, None)) => {}
+            Ok(DialogResult::ExportPdf(id, Some(path))) => self.finish_export_pdf(id, path),
+            Ok(DialogResult::ExportPdf(_, None)) => {}
             Ok(DialogResult::Folder(Some(path))) => {
                 self.browser.set_root(path);
                 // The picker can be opened while the sidebar is hidden.
@@ -2268,6 +2359,76 @@ impl App {
         self.export_task = Some(rx);
     }
 
+    fn begin_export_pdf(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        if self.tab().is_plain_text() {
+            self.show_hint("PDF export is for Markdown files");
+            return;
+        }
+        let default_name = self
+            .tab()
+            .doc
+            .path()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "untitled.pdf".to_owned(), |s| format!("{s}.pdf"));
+        let tab_id = self.tab().id;
+        self.spawn_dialog(DialogKind::ExportPdf {
+            tab_id,
+            default_name,
+        });
+    }
+
+    fn finish_export_pdf(&mut self, id: u64, path: PathBuf) {
+        let Some(index) = self.index_of_tab(id) else {
+            return;
+        };
+        if self.tabs[index].is_plain_text() {
+            return;
+        }
+        let doc = &self.tabs[index].doc;
+        let src = doc.slice(0..doc.len()).into_owned();
+        let base_dir = doc
+            .path()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let fallback_title = doc
+            .path()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(str::to_owned);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let export_opts = inkmark_export::ExportOptions {
+                base_dir: base_dir.as_deref(),
+                fallback_title: fallback_title.as_deref(),
+                ..Default::default()
+            };
+            let result = inkmark_export::export_pdf(
+                &src,
+                &export_opts,
+                &inkmark_export::PdfOptions::default(),
+            )
+            .map_err(|err| format!("Export PDF failed: {err}"))
+            .and_then(|pdf| {
+                inkmark_buffer::file::write_atomic(&path, |w| w.write_all(&pdf))
+                    .map(|_| {
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    })
+                    .map_err(|err| format!("Export PDF failed: {err}"))
+            });
+            let _ = tx.send(result);
+        });
+        self.export_task = Some(rx);
+    }
+
     fn poll_export(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.export_task.take() else {
             return;
@@ -2284,7 +2445,7 @@ impl App {
                 self.error = Some(message);
             }
             Err(TryRecvError::Disconnected) => {
-                self.error = Some("Export HTML failed unexpectedly".to_owned());
+                self.error = Some("Export failed unexpectedly".to_owned());
             }
         }
     }
@@ -3196,6 +3357,7 @@ impl App {
             }
             Action::OpenConfig => self.open_config(),
             Action::ExportHtml => self.begin_export_html(),
+            Action::ExportPdf => self.begin_export_pdf(),
             Action::CopyHtml => self.copy_as_html(ctx),
             Action::CloseTab => self.close_tab(self.active),
             Action::ReopenTab => self.reopen_closed(),
@@ -3751,11 +3913,13 @@ impl App {
         };
         let files_tip = binding_tip(&self.keys, Action::ToggleSidebar);
         let outline_tip = binding_tip(&self.keys, Action::ToggleOutline);
-        let export_shortcut = self.keys.shortcut_text(Action::ExportHtml);
+        let export_html_shortcut = self.keys.shortcut_text(Action::ExportHtml);
+        let export_pdf_shortcut = self.keys.shortcut_text(Action::ExportPdf);
         let copy_html_shortcut = self.keys.shortcut_text(Action::CopyHtml);
         let mut toggle_files = false;
         let mut toggle_outline = false;
         let mut do_export_html = false;
+        let mut do_export_pdf = false;
         let mut do_copy_html = false;
         ui.horizontal(|ui| {
             // « and » are drawn by Hack. They sit at the outer edges.
@@ -3787,10 +3951,16 @@ impl App {
                 ui.label(format!("Ln {}, Col {column}", line + 1));
                 if !is_plain_text {
                     ui.menu_button("Export", |ui| {
-                        let export_btn =
-                            egui::Button::new("Export HTML…").shortcut_text(&export_shortcut);
-                        if ui.add(export_btn).clicked() {
+                        let export_html_btn =
+                            egui::Button::new("Export HTML…").shortcut_text(&export_html_shortcut);
+                        if ui.add(export_html_btn).clicked() {
                             do_export_html = true;
+                            ui.close();
+                        }
+                        let export_pdf_btn =
+                            egui::Button::new("Export PDF…").shortcut_text(&export_pdf_shortcut);
+                        if ui.add(export_pdf_btn).clicked() {
+                            do_export_pdf = true;
                             ui.close();
                         }
                         let copy_btn =
@@ -3816,6 +3986,9 @@ impl App {
         }
         if do_export_html {
             self.begin_export_html();
+        }
+        if do_export_pdf {
+            self.begin_export_pdf();
         }
         if do_copy_html {
             self.copy_as_html(&ctx);
@@ -15166,36 +15339,73 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_handles_export_html_and_errors() {
+    fn parse_args_handles_export_html_pdf_and_errors() {
         let parse = |args: &[&str]| parse_args(args.iter().map(std::ffi::OsString::from));
 
         assert_eq!(
             parse(&["--export-html", "doc.md"]),
-            Ok(Command::ExportHtml {
+            Ok(Command::Export {
+                format: ExportFormat::Html,
                 input: PathBuf::from("doc.md"),
                 output: None,
             })
         );
         assert_eq!(
             parse(&["--export-html=doc.md", "-o", "out.html"]),
-            Ok(Command::ExportHtml {
+            Ok(Command::Export {
+                format: ExportFormat::Html,
                 input: PathBuf::from("doc.md"),
                 output: Some(PathBuf::from("out.html")),
             })
         );
         assert_eq!(
             parse(&["--export-html", "-", "--output=-"]),
-            Ok(Command::ExportHtml {
+            Ok(Command::Export {
+                format: ExportFormat::Html,
                 input: PathBuf::from("-"),
                 output: Some(PathBuf::from("-")),
             })
         );
-        assert!(parse(&["-o", "out.html"]).is_err());
+        assert_eq!(
+            parse(&["--export-pdf", "doc.md"]),
+            Ok(Command::Export {
+                format: ExportFormat::Pdf,
+                input: PathBuf::from("doc.md"),
+                output: None,
+            })
+        );
+        assert_eq!(
+            parse(&["--export-pdf=doc.md", "-o", "out.pdf"]),
+            Ok(Command::Export {
+                format: ExportFormat::Pdf,
+                input: PathBuf::from("doc.md"),
+                output: Some(PathBuf::from("out.pdf")),
+            })
+        );
+        assert_eq!(
+            parse(&["--export-pdf", "-", "--output=-"]),
+            Ok(Command::Export {
+                format: ExportFormat::Pdf,
+                input: PathBuf::from("-"),
+                output: Some(PathBuf::from("-")),
+            })
+        );
+        assert_eq!(
+            parse(&["-o", "out.html"]).unwrap_err(),
+            "-o/--output requires --export-html or --export-pdf"
+        );
         assert!(parse(&["--export-html"]).is_err());
         assert!(parse(&["--export-html", "-o", "out.html"]).is_err());
         assert!(parse(&["--export-html", "a.md", "b.md"]).is_err());
         assert!(parse(&["--export-html", "a.md", "-o"]).is_err());
         assert!(parse(&["--export-html", "a.md", "-o", "--help"]).is_err());
+        assert!(parse(&["--export-pdf"]).is_err());
+        assert!(parse(&["--export-pdf="]).is_err());
+        assert!(parse(&["--export-pdf", "-o", "out.pdf"]).is_err());
+        assert!(parse(&["--export-pdf", "a.md", "b.md"]).is_err());
+        assert!(parse(&["--export-pdf", "a.md", "--export-pdf", "b.md"]).is_err());
+        assert!(parse(&["--export-html", "a.md", "--export-pdf", "b.md"]).is_err());
+        assert!(parse(&["--export-pdf=a.md", "--export-html=b.md"]).is_err());
     }
 
     #[test]
@@ -15220,7 +15430,7 @@ mod tests {
         .unwrap();
         let out_path = dir.path().join("note.html");
 
-        run_cli_export_html(&md_path, Some(&out_path)).unwrap();
+        run_cli_export(ExportFormat::Html, &md_path, Some(&out_path)).unwrap();
         let html = fs::read_to_string(&out_path).unwrap();
         assert!(html.starts_with("<!DOCTYPE html>"));
         assert!(html.contains("<title>Report</title>"));
@@ -15230,11 +15440,12 @@ mod tests {
         assert!(html.contains("@media print"));
 
         // Refuses to overwrite the input file in place.
-        let err = run_cli_export_html(&md_path, Some(&md_path)).unwrap_err();
+        let err = run_cli_export(ExportFormat::Html, &md_path, Some(&md_path)).unwrap_err();
         assert!(err.contains("refusing to overwrite input"), "{err}");
 
         // Rejects non-regular files such as /dev/zero.
-        let err = run_cli_export_html(Path::new("/dev/zero"), Some(&out_path)).unwrap_err();
+        let err = run_cli_export(ExportFormat::Html, Path::new("/dev/zero"), Some(&out_path))
+            .unwrap_err();
         assert!(!err.is_empty());
 
         // Preserves 0o600 permissions and follows symlinks via write_atomic.
@@ -15244,7 +15455,7 @@ mod tests {
             let priv_path = dir.path().join("priv.html");
             fs::write(&priv_path, "old").unwrap();
             fs::set_permissions(&priv_path, fs::Permissions::from_mode(0o600)).unwrap();
-            run_cli_export_html(&md_path, Some(&priv_path)).unwrap();
+            run_cli_export(ExportFormat::Html, &md_path, Some(&priv_path)).unwrap();
             let mode = fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
 
@@ -15252,7 +15463,7 @@ mod tests {
             let link_path = dir.path().join("link.html");
             fs::write(&real_path, "old").unwrap();
             std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
-            run_cli_export_html(&md_path, Some(&link_path)).unwrap();
+            run_cli_export(ExportFormat::Html, &md_path, Some(&link_path)).unwrap();
             assert!(
                 fs::symlink_metadata(&link_path)
                     .unwrap()
@@ -15268,12 +15479,44 @@ mod tests {
 
         let bad = dir.path().join("bad.md");
         fs::write(&bad, [0xff, 0xfe, 0x00]).unwrap();
-        let err = run_cli_export_html(&bad, Some(&out_path)).unwrap_err();
+        let err = run_cli_export(ExportFormat::Html, &bad, Some(&out_path)).unwrap_err();
         assert!(err.contains("UTF-8"), "{err}");
     }
 
     #[test]
-    fn gui_copy_as_html_and_export_html_actions() {
+    fn cli_export_pdf_writes_valid_pdf_and_enforces_safety_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("report.md");
+        fs::write(
+            &md_path,
+            "# Report\n\nParagraph with **bold** and $a^2 + b^2 = c^2$.\n",
+        )
+        .unwrap();
+        let out_path = dir.path().join("report.pdf");
+
+        run_cli_export(ExportFormat::Pdf, &md_path, Some(&out_path)).unwrap();
+        let pdf = fs::read(&out_path).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"), "missing PDF header");
+        assert!(pdf.len() > 512, "PDF unexpectedly small: {}", pdf.len());
+
+        // Refuses to overwrite the input file in place.
+        let err = run_cli_export(ExportFormat::Pdf, &md_path, Some(&md_path)).unwrap_err();
+        assert!(err.contains("refusing to overwrite input"), "{err}");
+
+        // Rejects non-regular files such as /dev/zero.
+        let err =
+            run_cli_export(ExportFormat::Pdf, Path::new("/dev/zero"), Some(&out_path)).unwrap_err();
+        assert!(!err.is_empty());
+
+        // Rejects invalid UTF-8 input.
+        let bad = dir.path().join("bad.md");
+        fs::write(&bad, [0xff, 0xfe, 0x00]).unwrap();
+        let err = run_cli_export(ExportFormat::Pdf, &bad, Some(&out_path)).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn gui_copy_as_html_export_html_and_export_pdf_actions() {
         let dir = tempfile::tempdir().unwrap();
         let md_path = dir.path().join("hello.md");
         let txt_path = dir.path().join("plain.txt");
@@ -15326,12 +15569,37 @@ mod tests {
         assert!(written.contains("<h1 id=\"hello\">Hello</h1>"));
         assert_eq!(hint(&run.app), "Exported exported.html");
 
+        run.app.run_app_action(&ctx, Action::ExportPdf);
+        assert_eq!(
+            kinds_rx.try_recv().unwrap(),
+            DialogKind::ExportPdf {
+                tab_id: md_tab_id,
+                default_name: "hello.pdf".to_owned(),
+            }
+        );
+
+        let pdf_dest = dir.path().join("exported.pdf");
+        run.app.finish_export_pdf(md_tab_id, pdf_dest.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while run.app.export_task.is_some() {
+            assert!(Instant::now() < deadline, "background PDF export timed out");
+            run.app.poll_export(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pdf_bytes = fs::read(&pdf_dest).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"), "missing PDF header");
+        assert!(!pdf_bytes.is_empty());
+        assert_eq!(hint(&run.app), "Exported exported.pdf");
+
         run.app.activate(1);
         run.app.run_app_action(&ctx, Action::CopyHtml);
         assert_eq!(hint(&run.app), "HTML export is for Markdown files");
         run.app.run_app_action(&ctx, Action::ExportHtml);
         assert!(kinds_rx.try_recv().is_err());
         assert_eq!(hint(&run.app), "HTML export is for Markdown files");
+        run.app.run_app_action(&ctx, Action::ExportPdf);
+        assert!(kinds_rx.try_recv().is_err());
+        assert_eq!(hint(&run.app), "PDF export is for Markdown files");
     }
 
     #[test]
