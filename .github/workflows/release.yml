@@ -7,19 +7,50 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    name: Build and publish
+  build:
+    name: Build and test (glibc 2.35)
+    # Build inside an Ubuntu 22.04 (glibc 2.35) container on ubuntu-latest so
+    # the release tarball runs on Ubuntu 22.04+, Debian 12+ (glibc 2.36),
+    # Fedora, and Arch without relying on deprecated ubuntu-22.04 runners.
     runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
     steps:
+      - name: Build tools and fonts
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            fonts-dejavu-core \
+            fonts-noto-core \
+            git \
+            pkg-config \
+            python3 \
+            zstd
+
       - uses: actions/checkout@v7
+
+      - name: Install rustup
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+            echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+          fi
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-release-ubuntu-22.04
 
       - name: Tag matches the crate version
         run: |
@@ -30,17 +61,79 @@ jobs:
             exit 1
           fi
 
-      - name: Fonts
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core
       - name: Test
         run: cargo test --workspace --locked
 
       - name: Package
         run: scripts/package.sh dist
 
+      - name: Check glibc requirement
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          tarball=(dist/inkmark-*.tar.gz)
+          if [ "${#tarball[@]}" -ne 1 ] || [ ! -f "${tarball[0]}" ]; then
+            echo "::error::Expected exactly one release tarball in dist/, found ${#tarball[@]}"
+            exit 1
+          fi
+          tar -xzf "${tarball[0]}" -C "$tmp" --wildcards '*/inkmark'
+          bin=$(find "$tmp" -maxdepth 2 -name inkmark -type f | head -n 1)
+          if [ -z "$bin" ]; then
+            echo "::error::Could not find inkmark binary inside ${tarball[0]}"
+            exit 1
+          fi
+          readelf -V "$bin" | python3 -c '
+          import re, sys
+
+          max_allowed = (2, 35, 0)
+          text = sys.stdin.read()
+          if "GLIBC_PRIVATE" in text:
+              print("::error::Release binary requires GLIBC_PRIVATE", file=sys.stderr)
+              sys.exit(1)
+
+          def parse_ver(v):
+              parts = tuple(int(p) for p in v.split("."))
+              return parts + (0,) * (3 - len(parts))
+
+          found = sorted(set(re.findall(r"GLIBC_(\d+(?:\.\d+)+)", text)), key=parse_ver)
+          if not found:
+              print("::error::No GLIBC_* version requirements found in release binary", file=sys.stderr)
+              sys.exit(1)
+
+          too_new = [v for v in found if parse_ver(v) > max_allowed]
+          if too_new:
+              bad = ", ".join("GLIBC_" + v for v in too_new)
+              print(f"::error::Release binary requires glibc newer than 2.35: {bad}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Verified glibc ceiling: max required is GLIBC_{found[-1]} (limit GLIBC_2.35)")
+          '
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Verify checksum
+        run: (cd dist && sha256sum -c *.sha256)
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --title "inkmark ${GITHUB_REF_NAME#v}" \
