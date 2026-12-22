@@ -181,11 +181,6 @@ fn apply_theme(settings: &mut Settings, theme: &toml::Value) -> Result<(), Strin
     };
     if let Some(path) = path {
         settings.theme = ThemePreference::File(PathBuf::from(path));
-        if name.is_some() {
-            settings
-                .theme_problems
-                .push("Both theme.name and theme.path are set; using theme.path".to_owned());
-        }
         return Ok(());
     }
     if let Some(name) = name {
@@ -641,10 +636,7 @@ mod tests {
             both.theme,
             ThemePreference::File(PathBuf::from("/tmp/colors.toml"))
         );
-        assert_eq!(
-            both.theme_problems,
-            vec!["Both theme.name and theme.path are set; using theme.path".to_owned()]
-        );
+        assert!(both.theme_problems.is_empty(), "{:?}", both.theme_problems);
     }
 
     #[test]

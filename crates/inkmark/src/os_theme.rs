@@ -28,27 +28,29 @@ pub enum EnvTheme {
 }
 
 impl EnvTheme {
+    pub fn from_env() -> Option<Self> {
+        std::env::var_os("INKMARK_THEME").and_then(|v| Self::parse(&v))
+    }
+
     pub fn parse(raw: &OsStr) -> Option<Self> {
         if raw.is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
             return None;
         }
-        let path = Path::new(raw);
-        if path.exists() {
-            return Some(Self::File(path.to_path_buf()));
-        }
         if let Some(text) = raw.to_str() {
             let trimmed = text.trim();
-            if trimmed.eq_ignore_ascii_case("dark") {
-                return Some(Self::Dark);
-            }
-            if trimmed.eq_ignore_ascii_case("light") {
-                return Some(Self::Light);
-            }
-            if let Some(bundled) = BundledTheme::parse(trimmed) {
-                return Some(Self::Bundled(bundled));
+            if !trimmed.chars().any(std::path::is_separator) {
+                if trimmed.eq_ignore_ascii_case("dark") {
+                    return Some(Self::Dark);
+                }
+                if trimmed.eq_ignore_ascii_case("light") {
+                    return Some(Self::Light);
+                }
+                if let Some(bundled) = BundledTheme::parse(trimmed) {
+                    return Some(Self::Bundled(bundled));
+                }
             }
         }
-        Some(Self::File(path.to_path_buf()))
+        Some(Self::File(PathBuf::from(raw)))
     }
 }
 
@@ -56,19 +58,37 @@ struct ResolvedTheme {
     theme: Theme,
     follow_omarchy: bool,
     system: Option<Option<egui::Theme>>,
-    warning: Option<String>,
+    fell_back_to_auto: bool,
+    warnings: Vec<String>,
     stderr: Vec<String>,
 }
 
 impl ResolvedTheme {
-    fn fixed(theme: Theme, stderr: Vec<String>) -> Self {
+    fn fixed(theme: Theme, warnings: Vec<String>, stderr: Vec<String>) -> Self {
         Self {
             theme,
             follow_omarchy: false,
             system: None,
-            warning: None,
+            fell_back_to_auto: false,
+            warnings,
             stderr,
         }
+    }
+}
+
+fn resolve_env(env: &EnvTheme) -> Result<Theme, (String, String)> {
+    match env {
+        EnvTheme::Dark => Ok(Theme::dark()),
+        EnvTheme::Light => Ok(Theme::light()),
+        EnvTheme::Bundled(bundled) => Ok(bundled.theme()),
+        EnvTheme::File(path) => load_palette(path)
+            .map(|palette| Theme::from_palette(&palette))
+            .map_err(|e| {
+                (
+                    format!("inkmark: {}: {e}", path.display()),
+                    format!("Couldn't load INKMARK_THEME {}: {e}", path.display()),
+                )
+            }),
     }
 }
 
@@ -78,31 +98,33 @@ fn resolve_theme(
     omarchy: Option<&Path>,
     system_theme: Option<egui::Theme>,
 ) -> ResolvedTheme {
+    let mut warnings = Vec::new();
     let mut stderr = Vec::new();
     if let Some(env) = env_override {
-        match env {
-            EnvTheme::Dark => return ResolvedTheme::fixed(Theme::dark(), stderr),
-            EnvTheme::Light => return ResolvedTheme::fixed(Theme::light(), stderr),
-            EnvTheme::Bundled(bundled) => return ResolvedTheme::fixed(bundled.theme(), stderr),
-            EnvTheme::File(path) => match load_palette(path) {
-                Ok(palette) => {
-                    return ResolvedTheme::fixed(Theme::from_palette(&palette), stderr);
-                }
-                Err(e) => stderr.push(format!("inkmark: {}: {e}", path.display())),
-            },
+        match resolve_env(env) {
+            Ok(theme) => return ResolvedTheme::fixed(theme, warnings, stderr),
+            Err((stderr_line, warning)) => {
+                stderr.push(stderr_line);
+                warnings.push(warning);
+            }
         }
     }
 
-    let mut warning = None;
+    let mut fell_back_to_auto = false;
     match preference {
         ThemePreference::Auto => {}
-        ThemePreference::Dark => return ResolvedTheme::fixed(Theme::dark(), stderr),
-        ThemePreference::Light => return ResolvedTheme::fixed(Theme::light(), stderr),
-        ThemePreference::Bundled(bundled) => return ResolvedTheme::fixed(bundled.theme(), stderr),
+        ThemePreference::Dark => return ResolvedTheme::fixed(Theme::dark(), warnings, stderr),
+        ThemePreference::Light => return ResolvedTheme::fixed(Theme::light(), warnings, stderr),
+        ThemePreference::Bundled(bundled) => {
+            return ResolvedTheme::fixed(bundled.theme(), warnings, stderr);
+        }
         ThemePreference::File(path) => match load_palette(path) {
-            Ok(palette) => return ResolvedTheme::fixed(Theme::from_palette(&palette), stderr),
+            Ok(palette) => {
+                return ResolvedTheme::fixed(Theme::from_palette(&palette), warnings, stderr);
+            }
             Err(e) => {
-                warning = Some(format!(
+                fell_back_to_auto = true;
+                warnings.push(format!(
                     "Couldn't load theme {}: {e} (falling back to auto)",
                     path.display()
                 ));
@@ -117,7 +139,8 @@ fn resolve_theme(
                     theme: Theme::from_palette(&palette),
                     follow_omarchy: true,
                     system: None,
-                    warning,
+                    fell_back_to_auto,
+                    warnings,
                     stderr,
                 };
             }
@@ -133,13 +156,14 @@ fn resolve_theme(
         theme,
         follow_omarchy: true,
         system: Some(system_theme),
-        warning,
+        fell_back_to_auto,
+        warnings,
         stderr,
     }
 }
 
 pub struct OsTheme {
-    env_override: Option<EnvTheme>,
+    env_theme: Option<Theme>,
     preference: ThemePreference,
     omarchy: Option<PathBuf>,
     /// Keeps the watch on Omarchy's `current` folder alive.
@@ -154,33 +178,46 @@ pub struct OsTheme {
 }
 
 impl OsTheme {
-    /// Follows the desktop: applies the current theme to `ctx` now, and
+    /// Follows the desktop: applies the resolved theme to `ctx` now, and
     /// again whenever it changes (see [`poll`](Self::poll)).
-    pub fn follow(ctx: &egui::Context) -> Self {
-        let env_override = std::env::var_os("INKMARK_THEME").and_then(|v| EnvTheme::parse(&v));
-        let omarchy = omarchy_colors();
-        let (watcher, changes) = match (&env_override, &omarchy) {
-            (None | Some(EnvTheme::File(_)), Some(colors)) => watch(colors, ctx).unzip(),
+    pub fn follow(
+        ctx: &egui::Context,
+        env_override: Option<EnvTheme>,
+        preference: ThemePreference,
+        omarchy: Option<PathBuf>,
+    ) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let env_theme = match env_override.as_ref().map(resolve_env) {
+            Some(Ok(theme)) => Some(theme),
+            Some(Err((stderr_line, warning))) => {
+                eprintln!("{stderr_line}");
+                warnings.push(warning);
+                None
+            }
+            None => None,
+        };
+        let (watcher, changes) = match (&env_theme, &omarchy) {
+            (None, Some(colors)) => watch(colors, ctx).unzip(),
             _ => (None, None),
         };
         let mut os = Self {
-            env_override,
-            preference: ThemePreference::Auto,
+            env_theme,
+            preference,
             omarchy,
             _watcher: watcher,
             changes,
             changed_at: None,
-            follow_omarchy: true,
+            follow_omarchy: false,
             system: None,
             following: true,
         };
-        let _ = os.apply(ctx);
-        os
+        warnings.extend(os.apply(ctx));
+        (os, warnings)
     }
 
     pub fn unwatched() -> Self {
         Self {
-            env_override: None,
+            env_theme: None,
             preference: ThemePreference::Auto,
             omarchy: None,
             _watcher: None,
@@ -196,25 +233,30 @@ impl OsTheme {
         &mut self,
         ctx: &egui::Context,
         preference: ThemePreference,
-    ) -> Option<String> {
+    ) -> Vec<String> {
+        if self.env_theme.is_some() {
+            return Vec::new();
+        }
         if !self.following
             && preference == ThemePreference::Auto
             && self.preference == ThemePreference::Auto
         {
-            return None;
+            return Vec::new();
         }
         if self.following
             && preference == self.preference
             && !matches!(preference, ThemePreference::File(_))
         {
-            return None;
+            return Vec::new();
         }
+        let was_following_omarchy = self.follow_omarchy;
         self.preference = preference;
-        if let Some(rx) = &self.changes {
-            while rx.try_recv().is_ok() {}
+        let warnings = self.apply(ctx);
+        if !was_following_omarchy && self.follow_omarchy && self.changes.is_some() {
+            self.changed_at = Some(Instant::now());
+            ctx.request_repaint_after(SETTLE);
         }
-        self.changed_at = None;
-        self.apply(ctx)
+        warnings
     }
 
     /// Call every frame: picks up a theme switch or a light/dark change.
@@ -248,9 +290,20 @@ impl OsTheme {
         }
     }
 
-    fn apply(&mut self, ctx: &egui::Context) -> Option<String> {
+    fn apply(&mut self, ctx: &egui::Context) -> Vec<String> {
+        if let Some(theme) = &self.env_theme {
+            let dark = theme.dark;
+            theme::set(ctx, theme.clone());
+            self.follow_omarchy = false;
+            self.system = None;
+            self.changed_at = None;
+            if self.following {
+                crate::session::line(&format!("theme dark={dark}"));
+            }
+            return Vec::new();
+        }
         let resolved = resolve_theme(
-            self.env_override.as_ref(),
+            None,
             &self.preference,
             self.omarchy.as_deref(),
             ctx.system_theme(),
@@ -260,6 +313,9 @@ impl OsTheme {
         }
         let dark = resolved.theme.dark;
         theme::set(ctx, resolved.theme);
+        if resolved.fell_back_to_auto {
+            self.preference = ThemePreference::Auto;
+        }
         self.follow_omarchy = resolved.follow_omarchy;
         self.system = resolved.system;
         if !self.follow_omarchy {
@@ -268,7 +324,7 @@ impl OsTheme {
         if self.following {
             crate::session::line(&format!("theme dark={dark}"));
         }
-        resolved.warning
+        resolved.warnings
     }
 }
 
@@ -488,7 +544,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (watcher, changes) = watch(&colors, &ctx).unzip();
         let mut os = OsTheme {
-            env_override: None,
+            env_theme: None,
             preference: ThemePreference::Auto,
             omarchy: Some(colors.clone()),
             _watcher: watcher,
@@ -528,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn env_theme_parses_names_and_existing_or_missing_files() {
+    fn env_theme_parses_names_before_paths_and_keeps_explicit_paths() {
         assert_eq!(EnvTheme::parse(OsStr::new("")), None);
         assert_eq!(EnvTheme::parse(OsStr::new("   ")), None);
         assert_eq!(EnvTheme::parse(OsStr::new("dark")), Some(EnvTheme::Dark));
@@ -537,12 +593,28 @@ mod tests {
             Some(EnvTheme::Light)
         );
         assert_eq!(
+            EnvTheme::parse(OsStr::new("nord")),
+            Some(EnvTheme::Bundled(BundledTheme::Nord))
+        );
+        assert_eq!(
             EnvTheme::parse(OsStr::new("Tokyo Night")),
             Some(EnvTheme::Bundled(BundledTheme::TokyoNight))
         );
         assert_eq!(
             EnvTheme::parse(OsStr::new("rose_pine")),
             Some(EnvTheme::Bundled(BundledTheme::RosePine))
+        );
+        assert_eq!(
+            EnvTheme::parse(OsStr::new("./nord")),
+            Some(EnvTheme::File(PathBuf::from("./nord")))
+        );
+        assert_eq!(
+            EnvTheme::parse(OsStr::new("./dark")),
+            Some(EnvTheme::File(PathBuf::from("./dark")))
+        );
+        assert_eq!(
+            EnvTheme::parse(OsStr::new("solarized")),
+            Some(EnvTheme::File(PathBuf::from("solarized")))
         );
 
         let dir = tempfile::tempdir().unwrap();
@@ -581,7 +653,7 @@ mod tests {
         assert_eq!(r.theme.background, Color32::from_hex("#112233").unwrap());
         assert!(!r.follow_omarchy);
         assert!(r.system.is_none());
-        assert!(r.warning.is_none());
+        assert!(r.warnings.is_empty());
 
         let r = resolve_theme(
             Some(&EnvTheme::Bundled(BundledTheme::RosePine)),
@@ -616,7 +688,8 @@ mod tests {
         );
         assert_eq!(r.theme, BundledTheme::GruvboxDark.theme());
         assert_eq!(r.stderr.len(), 1);
-        assert!(r.warning.is_none());
+        assert_eq!(r.warnings.len(), 1);
+        assert!(r.warnings[0].contains("INKMARK_THEME"), "{:?}", r.warnings);
 
         for (pref, expected) in [
             (ThemePreference::Dark, Theme::dark()),
@@ -630,7 +703,7 @@ mod tests {
             assert_eq!(r.theme, expected);
             assert!(!r.follow_omarchy);
             assert!(r.system.is_none());
-            assert!(r.warning.is_none());
+            assert!(r.warnings.is_empty());
         }
 
         let r = resolve_theme(
@@ -641,7 +714,7 @@ mod tests {
         );
         assert_eq!(r.theme.background, Color32::from_hex("#223344").unwrap());
         assert!(!r.follow_omarchy);
-        assert!(r.warning.is_none());
+        assert!(r.warnings.is_empty());
 
         let r = resolve_theme(
             None,
@@ -651,12 +724,13 @@ mod tests {
         );
         assert_eq!(r.theme.background, Color32::from_hex("#334455").unwrap());
         assert!(r.follow_omarchy);
+        assert!(r.fell_back_to_auto);
         assert!(
-            r.warning
-                .as_deref()
-                .is_some_and(|w| w.contains("falling back to auto")),
+            r.warnings
+                .iter()
+                .any(|w| w.contains("falling back to auto")),
             "{:?}",
-            r.warning
+            r.warnings
         );
 
         let r = resolve_theme(
@@ -667,8 +741,9 @@ mod tests {
         );
         assert_eq!(r.theme, Theme::light());
         assert!(r.follow_omarchy);
+        assert!(r.fell_back_to_auto);
         assert_eq!(r.system, Some(Some(egui::Theme::Light)));
-        assert!(r.warning.is_some());
+        assert!(!r.warnings.is_empty());
 
         let r = resolve_theme(
             None,
@@ -705,7 +780,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (tx, rx) = mpsc::channel();
         let mut os = OsTheme {
-            env_override: None,
+            env_theme: None,
             preference: ThemePreference::Auto,
             omarchy: Some(colors.clone()),
             _watcher: None,
@@ -723,7 +798,7 @@ mod tests {
 
         assert!(
             os.set_preference(&ctx, ThemePreference::Bundled(BundledTheme::Nord))
-                .is_none()
+                .is_empty()
         );
         assert_eq!(*theme::current(&ctx), BundledTheme::Nord.theme());
         assert!(!os.follow_omarchy);
@@ -738,7 +813,7 @@ mod tests {
         assert!(os.changed_at.is_none());
         assert_eq!(*theme::current(&ctx), BundledTheme::Nord.theme());
 
-        assert!(os.set_preference(&ctx, ThemePreference::Auto).is_none());
+        assert!(os.set_preference(&ctx, ThemePreference::Auto).is_empty());
         assert!(os.follow_omarchy);
         assert_eq!(
             theme::current(&ctx).background,
@@ -762,20 +837,188 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_auto_mid_omarchy_switch_settles_and_re_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let colors = dir.path().join("omarchy/current/theme/colors.toml");
+        std::fs::create_dir_all(colors.parent().unwrap()).unwrap();
+        std::fs::write(
+            &colors,
+            "mode = \"dark\"\nbackground = \"#101010\"\nforeground = \"#e0e0e0\"\n",
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut os = OsTheme {
+            env_theme: None,
+            preference: ThemePreference::Bundled(BundledTheme::Nord),
+            omarchy: Some(colors.clone()),
+            _watcher: None,
+            changes: Some(rx),
+            changed_at: None,
+            follow_omarchy: false,
+            system: None,
+            following: true,
+        };
+        let _ = os.apply(&ctx);
+        assert_eq!(*theme::current(&ctx), BundledTheme::Nord.theme());
+
+        // Simulate an in-flight Omarchy switch: colors.toml is half-written
+        // and a watcher event is already queued when the user switches to auto.
+        std::fs::write(&colors, "mode = \"dark\"\nbackground = \"#12").unwrap();
+        tx.send(()).unwrap();
+
+        assert!(os.set_preference(&ctx, ThemePreference::Auto).is_empty());
+        assert!(os.follow_omarchy);
+        assert_eq!(*theme::current(&ctx), Theme::dark());
+        assert!(os.changed_at.is_some());
+
+        // Pending watcher event was not drained, so polling keeps settle armed.
+        os.poll(&ctx);
+        assert!(os.changed_at.is_some());
+
+        // Omarchy finishes writing the new palette before settle elapses.
+        std::fs::write(
+            &colors,
+            "mode = \"light\"\nbackground = \"#f2f2f2\"\nforeground = \"#181818\"\n",
+        )
+        .unwrap();
+        os.changed_at = Instant::now().checked_sub(SETTLE + Duration::from_millis(10));
+        os.poll(&ctx);
+        assert_eq!(
+            theme::current(&ctx).background,
+            Color32::from_hex("#f2f2f2").unwrap()
+        );
+    }
+
+    #[test]
+    fn failed_file_preference_soft_falls_to_auto_and_skips_silent_poll_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("custom.toml");
+        let colors = dir.path().join("omarchy/current/theme/colors.toml");
+        std::fs::create_dir_all(colors.parent().unwrap()).unwrap();
+        std::fs::write(
+            &colors,
+            "mode = \"dark\"\nbackground = \"#101010\"\nforeground = \"#e0e0e0\"\n",
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut os = OsTheme {
+            env_theme: None,
+            preference: ThemePreference::Auto,
+            omarchy: Some(colors.clone()),
+            _watcher: None,
+            changes: Some(rx),
+            changed_at: None,
+            follow_omarchy: true,
+            system: None,
+            following: true,
+        };
+        let _ = os.apply(&ctx);
+
+        let warnings = os.set_preference(&ctx, ThemePreference::File(custom.clone()));
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(os.preference, ThemePreference::Auto);
+        assert!(os.follow_omarchy);
+        assert_eq!(
+            theme::current(&ctx).background,
+            Color32::from_hex("#101010").unwrap()
+        );
+
+        // Creating the custom file does not silently apply during an Omarchy
+        // poll (which would leave the error banner stale).
+        std::fs::write(
+            &custom,
+            "mode = \"dark\"\nbackground = \"#224466\"\nforeground = \"#e0e0e0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &colors,
+            "mode = \"light\"\nbackground = \"#ededed\"\nforeground = \"#111111\"\n",
+        )
+        .unwrap();
+        tx.send(()).unwrap();
+        os.poll(&ctx);
+        os.changed_at = Instant::now().checked_sub(SETTLE + Duration::from_millis(10));
+        os.poll(&ctx);
+        assert_eq!(
+            theme::current(&ctx).background,
+            Color32::from_hex("#ededed").unwrap()
+        );
+
+        // Saving config.toml retries the File preference and clears warnings.
+        let warnings = os.set_preference(&ctx, ThemePreference::File(custom));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!os.follow_omarchy);
+        assert_eq!(
+            theme::current(&ctx).background,
+            Color32::from_hex("#224466").unwrap()
+        );
+    }
+
+    #[test]
+    fn follow_skips_watcher_when_env_fixes_theme_and_warns_when_env_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let colors = dir.path().join("omarchy/current/theme/colors.toml");
+        std::fs::create_dir_all(colors.parent().unwrap()).unwrap();
+        std::fs::write(
+            &colors,
+            "mode = \"dark\"\nbackground = \"#101010\"\nforeground = \"#e0e0e0\"\n",
+        )
+        .unwrap();
+        let env_file = dir.path().join("env.toml");
+        std::fs::write(
+            &env_file,
+            "mode = \"dark\"\nbackground = \"#223344\"\nforeground = \"#e0e0e0\"\n",
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        let (os, warnings) = OsTheme::follow(
+            &ctx,
+            Some(EnvTheme::File(env_file)),
+            ThemePreference::Auto,
+            Some(colors.clone()),
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(os._watcher.is_none());
+        assert!(os.changes.is_none());
+        assert!(!os.follow_omarchy);
+        assert_eq!(
+            theme::current(&ctx).background,
+            Color32::from_hex("#223344").unwrap()
+        );
+
+        let (os, warnings) = OsTheme::follow(
+            &ctx,
+            Some(EnvTheme::File(dir.path().join("missing.toml"))),
+            ThemePreference::Bundled(BundledTheme::TokyoNight),
+            Some(colors),
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("INKMARK_THEME"), "{warnings:?}");
+        assert!(os.changes.is_some());
+        assert!(!os.follow_omarchy);
+        assert_eq!(*theme::current(&ctx), BundledTheme::TokyoNight.theme());
+    }
+
+    #[test]
     fn unwatched_os_theme_keeps_context_theme_until_non_auto_preference_is_set() {
         let ctx = egui::Context::default();
         theme::set(&ctx, Theme::light());
         let mut os = OsTheme::unwatched();
-        assert!(os.set_preference(&ctx, ThemePreference::Auto).is_none());
+        assert!(os.set_preference(&ctx, ThemePreference::Auto).is_empty());
         assert_eq!(*theme::current(&ctx), Theme::light());
 
         assert!(
             os.set_preference(&ctx, ThemePreference::Bundled(BundledTheme::TokyoNight))
-                .is_none()
+                .is_empty()
         );
         assert_eq!(*theme::current(&ctx), BundledTheme::TokyoNight.theme());
 
-        assert!(os.set_preference(&ctx, ThemePreference::Auto).is_none());
+        assert!(os.set_preference(&ctx, ThemePreference::Auto).is_empty());
         assert_eq!(*theme::current(&ctx), Theme::dark());
     }
 }

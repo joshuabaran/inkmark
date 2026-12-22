@@ -986,9 +986,8 @@ impl App {
 
     fn new(ctx: &egui::Context, launch: Launch, explicit_args: bool) -> Self {
         let mut app = Self::with_launch(ctx, launch, explicit_args, recent::Recent::load());
-        app.os_theme = os_theme::OsTheme::follow(ctx);
         app.font_files = vec![config::config_path(), config::fontconfig_path()];
-        app.apply_settings();
+        app.apply_settings_startup();
         app
     }
 
@@ -2559,10 +2558,29 @@ impl App {
         self.apply_settings_from(path.as_deref(), config::system_font);
     }
 
+    fn apply_settings_startup(&mut self) {
+        self.font_stamps = config::stamps(&self.font_files);
+        let path = self.font_files.first().cloned().flatten();
+        self.apply_settings_with_theme_init(
+            path.as_deref(),
+            config::system_font,
+            Some((os_theme::EnvTheme::from_env(), os_theme::omarchy_colors())),
+        );
+    }
+
     fn apply_settings_from(
         &mut self,
         config_file: Option<&Path>,
         system_font: impl Fn(&str) -> Option<String>,
+    ) {
+        self.apply_settings_with_theme_init(config_file, system_font, None);
+    }
+
+    fn apply_settings_with_theme_init(
+        &mut self,
+        config_file: Option<&Path>,
+        system_font: impl Fn(&str) -> Option<String>,
+        follow_init: Option<(Option<os_theme::EnvTheme>, Option<PathBuf>)>,
     ) {
         let mut problems = Vec::new();
         // No file: defaults. A file that can't be read or parsed (perhaps
@@ -2573,7 +2591,7 @@ impl App {
             Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Some(Err(e)) => Err(e.to_string()),
         };
-        match read {
+        let resolved_theme_pref = match read {
             Ok(settings) => {
                 self.settings = settings.unwrap_or_default();
                 problems.extend(self.settings.theme_problems.iter().cloned());
@@ -2581,19 +2599,28 @@ impl App {
                 self.keys = self.settings.keys.clone();
                 self.install_keys();
                 let home = std::env::var_os("HOME").map(PathBuf::from);
-                let theme_pref = match self.settings.theme.clone() {
+                Some(match self.settings.theme.clone() {
                     config::ThemePreference::File(path) => config::ThemePreference::File(
                         config::resolve_theme_path(&path, config_file, home.as_deref()),
                     ),
                     other => other,
-                };
-                if let Some(warning) = self.os_theme.set_preference(&self.ctx, theme_pref) {
-                    problems.push(warning);
-                }
+                })
             }
-            Err(e) => problems.push(format!(
-                "Couldn't read config.toml: {e} (keeping the previous settings)"
-            )),
+            Err(e) => {
+                problems.push(format!(
+                    "Couldn't read config.toml: {e} (keeping the previous settings)"
+                ));
+                None
+            }
+        };
+        if let Some((env_override, omarchy)) = follow_init {
+            let pref = resolved_theme_pref.unwrap_or(config::ThemePreference::Auto);
+            let (os_theme, warnings) =
+                os_theme::OsTheme::follow(&self.ctx, env_override, pref, omarchy);
+            self.os_theme = os_theme;
+            problems.extend(warnings);
+        } else if let Some(theme_pref) = resolved_theme_pref {
+            problems.extend(self.os_theme.set_preference(&self.ctx, theme_pref));
         }
         let settings = self.settings.clone();
         // A font named in the config that isn't installed falls back to the
@@ -16490,5 +16517,52 @@ mod tests {
         );
         assert_eq!(*theme::current(&run.ctx), BundledTheme::RosePine.theme());
         assert_eq!(run.app.tab().live().unwrap().font_size, 20.0);
+    }
+
+    #[test]
+    fn startup_theme_applies_config_directly_and_surfaces_bad_env_in_banner() {
+        use inkmark_view::theme::{self, BundledTheme};
+
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        fs::write(&note, "# Hello\n").unwrap();
+        let cfg = dir.path().join("config.toml");
+        let omarchy = dir.path().join("omarchy/current/theme/colors.toml");
+        fs::create_dir_all(omarchy.parent().unwrap()).unwrap();
+        fs::write(
+            &omarchy,
+            "mode = \"light\"\nbackground = \"#fafafa\"\nforeground = \"#101010\"\n",
+        )
+        .unwrap();
+        fs::write(&cfg, "[theme]\nname = \"tokyo-night\"\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(note.clone()));
+        run.app.apply_settings_with_theme_init(
+            Some(&cfg),
+            |_| None,
+            Some((None, Some(omarchy.clone()))),
+        );
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(*theme::current(&run.ctx), BundledTheme::TokyoNight.theme());
+
+        // A bad INKMARK_THEME value surfaces in the settings error banner and
+        // falls through to config.toml.
+        let mut run = Run::new(dir.path(), Some(note));
+        let bad_env = os_theme::EnvTheme::parse(std::ffi::OsStr::new("solarized"));
+        run.app.apply_settings_with_theme_init(
+            Some(&cfg),
+            |_| None,
+            Some((bad_env, Some(omarchy))),
+        );
+        assert_eq!(*theme::current(&run.ctx), BundledTheme::TokyoNight.theme());
+        assert!(
+            run.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("INKMARK_THEME") && e.contains("solarized")),
+            "{:?}",
+            run.app.error
+        );
+        assert_eq!(run.app.error, run.app.settings_error);
     }
 }
