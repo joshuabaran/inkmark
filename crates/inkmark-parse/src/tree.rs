@@ -106,6 +106,14 @@ impl BlockTree {
         self.iter().filter(|b| b.depth == 0)
     }
 
+    pub(crate) fn iter_from(&self, offset: usize) -> impl Iterator<Item = Block> + '_ {
+        self.blocks.iter_from(offset)
+    }
+
+    pub(crate) fn iter_back_from(&self, offset: usize) -> impl Iterator<Item = Block> + '_ {
+        self.blocks.iter_back_from(offset)
+    }
+
     /// Byte span of the top-level blocks overlapping `range`, widened by
     /// `neighbours` top-level blocks on each side. A local reparse covers the
     /// edit plus one neighbour, since edits can merge or split blocks.

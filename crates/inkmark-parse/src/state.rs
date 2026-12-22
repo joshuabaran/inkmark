@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,8 +19,33 @@ const PARK_AFTER: Duration = Duration::from_secs(2);
 /// Regions larger than this skip the local reparse and wait for the
 /// background parse (e.g. edits inside a huge top-level list).
 const LOCAL_REPARSE_LIMIT: usize = 64 * 1024;
+/// Minimum budget charged per reparsed block in `restyle_references`, so
+/// thousands of tiny referencing blocks cannot trigger thousands of
+/// synchronous parser calls within `LOCAL_REPARSE_LIMIT`.
+const RESTYLE_MIN_BLOCK_COST: usize = 128;
+/// Cumulative byte/visit budget for scanning top-level blocks outside the
+/// edited region in `restyle_references`. Keeps huge documents bounded even
+/// when few or no blocks match; blocks beyond wait for the background parse.
+const RESTYLE_SCAN_LIMIT: usize = LOCAL_REPARSE_LIMIT * 8;
+/// Scan budget charged per block tree entry visited during `restyle_references`,
+/// bounding traversal across huge nested containers (e.g. massive tables).
+const RESTYLE_BLOCK_VISIT_COST: usize = 32;
 /// Catching up through more edits than this is left to the background parse.
 const MAX_CATCH_UP_EDITS: usize = 64;
+
+struct RestyleBudget {
+    reparse_bytes: usize,
+    scan_bytes: usize,
+}
+
+impl RestyleBudget {
+    fn new() -> Self {
+        Self {
+            reparse_bytes: LOCAL_REPARSE_LIMIT,
+            scan_bytes: RESTYLE_SCAN_LIMIT,
+        }
+    }
+}
 
 impl ParseOutput {
     /// A placeholder for a document not parsed yet.
@@ -78,14 +103,21 @@ impl ParseOutput {
             }
         }
         // Local reparses don't change lengths, so order doesn't matter.
+        let mut restyle_budget = RestyleBudget::new();
         for r in merged {
-            self.reparse_local(parser, doc, r);
+            self.reparse_local(parser, doc, r, &mut restyle_budget);
         }
         true
     }
 
     /// Re-parses the top-level blocks around `dirty` (current offsets) in place.
-    fn reparse_local(&mut self, parser: &dyn MarkdownParser, doc: &Document, dirty: Range<usize>) {
+    fn reparse_local(
+        &mut self,
+        parser: &dyn MarkdownParser,
+        doc: &Document,
+        dirty: Range<usize>,
+        restyle_budget: &mut RestyleBudget,
+    ) {
         let mut region = match self.blocks.top_level_span(dirty.clone(), 1) {
             Some(r) => r.start.min(dirty.start)..r.end.max(dirty.end),
             None => 0..doc.len(),
@@ -125,23 +157,28 @@ impl ParseOutput {
         if region.is_empty() || region.len() > LOCAL_REPARSE_LIMIT {
             return;
         }
-        let changed = self.splice_parsed(parser, doc, region.clone(), true);
+        let mut footnote_index = None;
+        let (changed, _) =
+            self.splice_parsed(parser, doc, region.clone(), true, &mut footnote_index);
         // The region above already has the new styles. References in other
         // blocks still wear the style from the last full parse.
-        self.restyle_references(parser, doc, &region, &changed);
+        self.restyle_references(parser, doc, &region, &changed, restyle_budget);
     }
 
     /// Parses `region` with stand-in definitions for labels defined outside
     /// it and splices the spans and blocks back. When `update_defs` is set
     /// (the edited region, not a later restyle), definitions inside `region`
     /// are replaced and labels whose resolved definition changed are returned.
+    /// Also returns the total byte length passed to `parser.parse` (including
+    /// any prefix and stand-in definitions).
     fn splice_parsed(
         &mut self,
         parser: &dyn MarkdownParser,
         doc: &Document,
         region: Range<usize>,
         update_defs: bool,
-    ) -> Vec<DefinitionLabel> {
+        footnote_index: &mut Option<HashMap<String, Vec<String>>>,
+    ) -> (Vec<DefinitionLabel>, usize) {
         // YAML frontmatter is only valid at byte 0 of the document. When
         // reparsing a region that starts later, prepend a newline so a
         // mid-document `---` block cannot be misread as frontmatter.
@@ -152,7 +189,12 @@ impl ParseOutput {
         }
         text.push_str(&doc.slice(region.clone()));
         let len = text.len();
-        self.append_standins(&mut text, &region);
+        if update_defs {
+            self.append_standins(&mut text, &region);
+        } else {
+            self.append_current_standins(&mut text, &region, footnote_index);
+        }
+        let parsed_bytes = text.len();
         let mut local = parser.parse(&text);
         let offset = region.start;
         let spans = local
@@ -186,7 +228,7 @@ impl ParseOutput {
         };
         self.map.splice(region.clone(), spans);
         self.blocks.splice(region, blocks);
-        changed
+        (changed, parsed_bytes)
     }
 
     /// Definitions that live outside `region`, written after its bytes so a
@@ -211,10 +253,13 @@ impl ParseOutput {
                 continue;
             }
             let wanted = match &def.label {
-                DefinitionLabel::Link(label) => refs.links.contains(label),
+                DefinitionLabel::Link(label) => {
+                    !refs.links.is_empty() && refs.links.contains(label)
+                }
                 DefinitionLabel::Footnote(label) => {
-                    let folded = normalize_label(label);
-                    refs.footnotes.contains(label.as_str()) || refs.footnotes.contains(&folded)
+                    !refs.footnotes.is_empty()
+                        && (refs.footnotes.contains(label.as_str())
+                            || refs.footnotes.contains(&normalize_label(label)))
                 }
             };
             if !wanted {
@@ -231,32 +276,190 @@ impl ParseOutput {
         }
     }
 
+    /// Stand-in definitions for an unedited block restyled after
+    /// `replace_definitions` has already updated `link_defs` and `footnotes`.
+    /// Looks up referenced labels directly instead of scanning all
+    /// `self.definitions` on every block.
+    fn append_current_standins(
+        &self,
+        text: &mut String,
+        region: &Range<usize>,
+        footnote_index: &mut Option<HashMap<String, Vec<String>>>,
+    ) {
+        let refs = referenced(text);
+        if refs.links.is_empty() && refs.footnotes.is_empty() {
+            return;
+        }
+        let start = self
+            .definitions
+            .partition_point(|d| d.range.start < region.start);
+        let inside_defs = &self.definitions[start..];
+        let defined_inside = |label: &DefinitionLabel| {
+            inside_defs
+                .iter()
+                .take_while(|d| d.range.start < region.end)
+                .any(|d| !d.range.is_empty() && d.range.end <= region.end && &d.label == label)
+        };
+        let mut emitted = false;
+        for label in &refs.links {
+            if !self.link_defs.contains_key(label) {
+                continue;
+            }
+            let def_label = DefinitionLabel::Link(label.clone());
+            if defined_inside(&def_label) {
+                continue;
+            }
+            let Some(line) = standin_line(&def_label) else {
+                continue;
+            };
+            if !emitted {
+                text.push_str("\n\n");
+                emitted = true;
+            }
+            text.push_str(&line);
+        }
+        if !refs.footnotes.is_empty() && !self.footnotes.is_empty() {
+            let index = footnote_index.get_or_insert_with(|| {
+                let mut map: HashMap<String, Vec<String>> = HashMap::new();
+                for label in &self.footnotes {
+                    map.entry(normalize_label(label))
+                        .or_default()
+                        .push(label.clone());
+                }
+                map
+            });
+            let mut seen: HashSet<&str> = HashSet::new();
+            for key in &refs.footnotes {
+                let Some(labels) = index.get(key) else {
+                    continue;
+                };
+                for label in labels {
+                    if !seen.insert(label.as_str()) {
+                        continue;
+                    }
+                    let def_label = DefinitionLabel::Footnote(label.clone());
+                    if defined_inside(&def_label) {
+                        continue;
+                    }
+                    let Some(line) = standin_line(&def_label) else {
+                        continue;
+                    };
+                    if !emitted {
+                        text.push_str("\n\n");
+                        emitted = true;
+                    }
+                    text.push_str(&line);
+                }
+            }
+        }
+    }
+
     /// Re-parses top-level blocks outside `region` that mention a label whose
     /// definition just changed, so their references gain or lose link and
-    /// footnote style without waiting for the full parse. A block over the
-    /// local-reparse limit waits, as an edit inside it would.
+    /// footnote style without waiting for the full parse.
+    ///
+    /// Cumulative synchronous work is bounded by `budget` (`LOCAL_REPARSE_LIMIT`
+    /// reparsed bytes with a per-block floor, plus a bounded outward scan around
+    /// `region`). Any blocks beyond the budget wait for the background full parse.
     fn restyle_references(
         &mut self,
         parser: &dyn MarkdownParser,
         doc: &Document,
         region: &Range<usize>,
         changed: &[DefinitionLabel],
+        budget: &mut RestyleBudget,
     ) {
-        if changed.is_empty() {
+        if changed.is_empty() || budget.reparse_bytes == 0 || budget.scan_bytes == 0 {
             return;
         }
-        let blocks: Vec<Range<usize>> = self
-            .blocks
-            .top_level()
-            .filter(|b| strictly_outside(&b.range, region))
-            .map(|b| b.range)
-            .filter(|r| !r.is_empty() && r.len() <= LOCAL_REPARSE_LIMIT)
-            .filter(|r| mentions(&doc.slice(r.clone()), changed))
-            .collect();
+        let targets = ChangedLabels::new(changed);
+        let mut blocks: Vec<Range<usize>> = Vec::new();
+        let mut planned_reparse = 0usize;
+
+        // Walk outward from `region` on both sides, interleaving raw blocks so
+        // nearby references (most likely on screen) are restyled first and a
+        // huge container on one side cannot starve the other.
+        {
+            let mut before = self.blocks.iter_back_from(region.start);
+            let mut after = self.blocks.iter_from(region.end);
+            let mut prefer_before = true;
+            let mut before_done = false;
+            let mut after_done = false;
+
+            loop {
+                let (from_before, next) = match (prefer_before, before_done, after_done) {
+                    (_, true, true) => break,
+                    (true, false, _) | (false, false, true) => {
+                        prefer_before = false;
+                        match before.next() {
+                            Some(b) => (true, b),
+                            None => {
+                                before_done = true;
+                                continue;
+                            }
+                        }
+                    }
+                    (false, _, false) | (true, true, false) => {
+                        prefer_before = true;
+                        match after.next() {
+                            Some(b) => (false, b),
+                            None => {
+                                after_done = true;
+                                continue;
+                            }
+                        }
+                    }
+                };
+
+                if budget.scan_bytes < RESTYLE_BLOCK_VISIT_COST {
+                    budget.scan_bytes = 0;
+                    break;
+                }
+                budget.scan_bytes -= RESTYLE_BLOCK_VISIT_COST;
+
+                if next.depth != 0 {
+                    continue;
+                }
+                let outside = if from_before {
+                    next.range.end <= region.start
+                } else {
+                    next.range.start >= region.end
+                };
+                let range = next.range;
+                if !outside || range.is_empty() || range.len() > LOCAL_REPARSE_LIMIT {
+                    continue;
+                }
+                if range.len() > budget.scan_bytes {
+                    budget.scan_bytes = 0;
+                    break;
+                }
+                budget.scan_bytes -= range.len();
+
+                if !mentions(&doc.slice(range.clone()), &targets) {
+                    continue;
+                }
+                let min_cost = range.len().max(RESTYLE_MIN_BLOCK_COST);
+                if planned_reparse + min_cost > budget.reparse_bytes {
+                    break;
+                }
+                planned_reparse += min_cost;
+                blocks.push(range);
+            }
+        }
+
+        let mut footnote_index = None;
         for range in blocks {
+            let min_cost = range.len().max(RESTYLE_MIN_BLOCK_COST);
+            if min_cost > budget.reparse_bytes {
+                break;
+            }
             // The text of these blocks did not change, so their definitions
             // stay as `replace_definitions` just left them.
-            let _ = self.splice_parsed(parser, doc, range, false);
+            let (_, parsed_bytes) =
+                self.splice_parsed(parser, doc, range, false, &mut footnote_index);
+            budget.reparse_bytes = budget
+                .reparse_bytes
+                .saturating_sub(parsed_bytes.max(RESTYLE_MIN_BLOCK_COST));
         }
     }
 }
@@ -315,10 +518,60 @@ fn referenced(text: &str) -> Referenced {
     refs
 }
 
+struct ChangedLabels<'a> {
+    links: Vec<&'a str>,
+    footnotes: Vec<(&'a str, String)>,
+}
+
+impl<'a> ChangedLabels<'a> {
+    fn new(changed: &'a [DefinitionLabel]) -> Self {
+        let mut links = Vec::new();
+        let mut footnotes = Vec::new();
+        for label in changed {
+            match label {
+                DefinitionLabel::Link(name) => links.push(name.as_str()),
+                DefinitionLabel::Footnote(name) => {
+                    footnotes.push((name.as_str(), normalize_label(name)));
+                }
+            }
+        }
+        Self { links, footnotes }
+    }
+}
+
+/// Whether `normalize_label(raw) == normalized`, avoiding heap allocation
+/// for ASCII labels.
+fn normalized_eq(raw: &str, normalized: &str) -> bool {
+    if !raw.is_ascii() || !normalized.is_ascii() {
+        return normalize_label(raw) == normalized;
+    }
+    let mut expected = normalized.bytes();
+    let mut words = raw.split_whitespace();
+    let Some(first) = words.next() else {
+        return expected.next().is_none();
+    };
+    for b in first.bytes() {
+        if expected.next() != Some(b.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    for word in words {
+        if expected.next() != Some(b' ') {
+            return false;
+        }
+        for b in word.bytes() {
+            if expected.next() != Some(b.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+    }
+    expected.next().is_none()
+}
+
 /// Whether `text` holds a link or footnote reference to one of `changed`.
 /// An unclosed `[` reparses the block: missing a real reference leaves the
 /// old style up until the full parse.
-fn mentions(text: &str, changed: &[DefinitionLabel]) -> bool {
+fn mentions(text: &str, changed: &ChangedLabels<'_>) -> bool {
     let mut rest = text;
     while let Some(rel) = rest.find('[') {
         let after = &rest[rel + 1..];
@@ -330,17 +583,17 @@ fn mentions(text: &str, changed: &[DefinitionLabel]) -> bool {
             return true;
         };
         let hit = if footnote {
-            changed.iter().any(|label| match label {
-                DefinitionLabel::Footnote(name) => {
-                    name == content || normalize_label(name) == normalize_label(content)
-                }
-                DefinitionLabel::Link(_) => false,
-            })
+            !changed.footnotes.is_empty()
+                && changed
+                    .footnotes
+                    .iter()
+                    .any(|(raw, norm)| *raw == content || normalized_eq(content, norm))
         } else {
-            let norm = normalize_label(content);
-            changed
-                .iter()
-                .any(|label| matches!(label, DefinitionLabel::Link(name) if name == &norm))
+            !changed.links.is_empty()
+                && changed
+                    .links
+                    .iter()
+                    .any(|norm| normalized_eq(content, norm))
         };
         if hit {
             return true;
@@ -911,5 +1164,597 @@ mod tests {
             out.link_defs.get("a").map(String::as_str),
             Some("https://two.example")
         );
+    }
+
+    struct CountingParser {
+        local_calls: std::sync::atomic::AtomicUsize,
+        local_bytes: std::sync::atomic::AtomicUsize,
+        worker_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingParser {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                local_calls: Default::default(),
+                local_bytes: Default::default(),
+                worker_calls: Default::default(),
+            })
+        }
+
+        fn reset_local(&self) {
+            self.local_calls.store(0, Ordering::SeqCst);
+            self.local_bytes.store(0, Ordering::SeqCst);
+        }
+
+        fn local_calls(&self) -> usize {
+            self.local_calls.load(Ordering::SeqCst)
+        }
+
+        fn local_bytes(&self) -> usize {
+            self.local_bytes.load(Ordering::SeqCst)
+        }
+    }
+
+    impl MarkdownParser for CountingParser {
+        fn parse(&self, src: &str) -> ParseOutput {
+            if std::thread::current().name() == Some("inkmark-parse") {
+                self.worker_calls.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.local_calls.fetch_add(1, Ordering::SeqCst);
+                self.local_bytes.fetch_add(src.len(), Ordering::SeqCst);
+            }
+            GfmParser.parse(src)
+        }
+    }
+
+    fn settle_state(state: &mut ParseState, doc: &Document) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !state.is_settled() {
+            assert!(Instant::now() < deadline, "parse never settled");
+            state.update(doc);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn has_style_in(out: &ParseOutput, range: Range<usize>, style: crate::Style) -> bool {
+        out.map
+            .spans_in(range)
+            .iter()
+            .any(|s| s.style.contains(style))
+    }
+
+    #[test]
+    fn normalized_eq_matches_normalize_label() {
+        let cases = [
+            ("ref", "ref"),
+            ("REF", "ref"),
+            ("  Foo \t\n Bar  ", "foo bar"),
+            ("", ""),
+            ("   ", ""),
+            ("a", "a b"),
+            ("a b", "a"),
+            ("ab", "a b"),
+            ("CAFÉ  Lait", "café lait"),
+            ("ὈΔΥΣΣΕΎΣ", "ὀδυσσεύς"),
+        ];
+        for (raw, target) in cases {
+            assert_eq!(
+                normalized_eq(raw, target),
+                normalize_label(raw) == target,
+                "raw={raw:?} target={target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restyle_references_under_budget_restyles_all_link_and_footnote_blocks() {
+        use std::fmt::Write as _;
+
+        // 40 referencing paragraphs (~4 KiB total), well under LOCAL_REPARSE_LIMIT.
+        let mut src = String::new();
+        for i in 0..40 {
+            let _ = writeln!(
+                src,
+                "Paragraph {i:02} references [the link][Ref] and a note[^n] with filler text.\n"
+            );
+        }
+        src.push_str("Tail paragraph.\n\n[ref]: https://example.com\n\n[^n]: Footnote body.\n");
+
+        let mut doc = Document::from_text(&src);
+        let mut out = GfmParser.parse(&src);
+        let counter = CountingParser::new();
+
+        // Deleting both definitions restyles every referencing block immediately.
+        for line in ["[ref]: https://example.com\n", "[^n]: Footnote body.\n"] {
+            let whole = String::from(doc.rope());
+            let at = whole.find(line).unwrap();
+            let since = doc.epoch();
+            doc.apply(
+                vec![Edit::replace(at..at + line.len(), "")],
+                Selection::caret(at),
+                Selection::caret(at),
+                EditKind::Other,
+            )
+            .unwrap();
+            counter.reset_local();
+            assert!(out.catch_up(counter.as_ref(), &doc, since));
+            out.map.validate(doc.len()).unwrap();
+            // 1 call for the edited region + 40 calls for the 40 referencing paragraphs.
+            assert_eq!(counter.local_calls(), 41);
+            assert_eq!(out, GfmParser.parse(&String::from(doc.rope())));
+        }
+
+        // Adding both definitions back restyles every referencing block immediately.
+        let at = doc.len();
+        let since = doc.epoch();
+        doc.apply(
+            vec![Edit::insert(
+                at,
+                "\n[ref]: https://example.com\n\n[^n]: Footnote body.\n",
+            )],
+            Selection::caret(at),
+            Selection::caret(at),
+            EditKind::Other,
+        )
+        .unwrap();
+        counter.reset_local();
+        assert!(out.catch_up(counter.as_ref(), &doc, since));
+        out.map.validate(doc.len()).unwrap();
+        assert_eq!(counter.local_calls(), 41);
+        assert_eq!(out, GfmParser.parse(&String::from(doc.rope())));
+    }
+
+    #[test]
+    fn restyle_references_over_budget_bounds_local_work_and_settles() {
+        use std::fmt::Write as _;
+
+        // ~200 KiB of referencing paragraphs (> 3x LOCAL_REPARSE_LIMIT), each
+        // referencing both a link label and a footnote label.
+        let pad = "word ".repeat(190); // ~950 bytes
+        let mut src = String::new();
+        let count = 200usize;
+        for i in 0..count {
+            let _ = writeln!(src, "Block {i:03} [ref] [^n] {pad}\n");
+        }
+        src.push_str("Tail.\n");
+
+        let mut doc = Document::from_text(&src);
+        let counter = CountingParser::new();
+        let mut state = ParseState::new(counter.clone(), &doc, || {});
+        settle_state(&mut state, &doc);
+
+        let first_link = src.find("[ref]").unwrap()..src.find("[ref]").unwrap() + "[ref]".len();
+        let first_note = src.find("[^n]").unwrap()..src.find("[^n]").unwrap() + "[^n]".len();
+        let last_block_start = src.rfind("Block ").unwrap();
+        let last_link_at = src[last_block_start..].find("[ref]").unwrap() + last_block_start;
+        let last_link = last_link_at..last_link_at + "[ref]".len();
+        let last_note_at = src[last_block_start..].find("[^n]").unwrap() + last_block_start;
+        let last_note = last_note_at..last_note_at + "[^n]".len();
+
+        // 1) Adding definitions at the end: nearby blocks are restyled locally,
+        //    distant overflow blocks wait for the background full parse.
+        let at = doc.len();
+        doc.apply(
+            vec![Edit::insert(
+                at,
+                "\n[ref]: https://example.com\n\n[^n]: Footnote.\n",
+            )],
+            Selection::caret(at),
+            Selection::caret(at),
+            EditKind::Other,
+        )
+        .unwrap();
+        counter.reset_local();
+        state.update(&doc);
+        state.output().map.validate(doc.len()).unwrap();
+        assert!(!state.is_settled());
+
+        // Local work must be bounded: strictly more than 1 call (nearby blocks
+        // were restyled) and far fewer than all 200 blocks.
+        let calls = counter.local_calls();
+        let bytes = counter.local_bytes();
+        assert!(calls > 1, "expected nearby blocks to be restyled locally");
+        assert!(
+            calls < count / 2,
+            "expected local restyles ({calls}) to be bounded below {count}"
+        );
+        assert!(
+            bytes < LOCAL_REPARSE_LIMIT + 4 * 1024,
+            "expected local reparsed bytes ({bytes}) to stay bounded near LOCAL_REPARSE_LIMIT ({LOCAL_REPARSE_LIMIT})"
+        );
+        // Nearby block at the bottom was restyled immediately.
+        assert!(has_style_in(
+            state.output(),
+            last_link.clone(),
+            crate::Style::LINK
+        ));
+        assert!(has_style_in(
+            state.output(),
+            last_note.clone(),
+            crate::Style::FOOTNOTE
+        ));
+        // Distant block at the top overflowed the budget and waits for full parse.
+        assert!(!has_style_in(
+            state.output(),
+            first_link.clone(),
+            crate::Style::LINK
+        ));
+        assert!(!has_style_in(
+            state.output(),
+            first_note.clone(),
+            crate::Style::FOOTNOTE
+        ));
+
+        // Background full parse settles and fixes every deferred block.
+        settle_state(&mut state, &doc);
+        assert_eq!(state.output(), &GfmParser.parse(&String::from(doc.rope())));
+        assert!(has_style_in(
+            state.output(),
+            first_link.clone(),
+            crate::Style::LINK
+        ));
+        assert!(has_style_in(
+            state.output(),
+            first_note.clone(),
+            crate::Style::FOOTNOTE
+        ));
+
+        // 2) Deleting both definitions: same bounded local restyle + full settle.
+        let whole = String::from(doc.rope());
+        let defs_at = whole.find("[ref]: https://example.com").unwrap();
+        doc.apply(
+            vec![Edit::replace(defs_at..whole.len(), "")],
+            Selection::caret(defs_at),
+            Selection::caret(defs_at),
+            EditKind::Other,
+        )
+        .unwrap();
+        counter.reset_local();
+        state.update(&doc);
+        state.output().map.validate(doc.len()).unwrap();
+        assert!(!state.is_settled());
+        assert!(counter.local_calls() > 1);
+        assert!(counter.local_calls() < count / 2);
+        // Nearby block loses styles immediately; distant block waits.
+        assert!(!has_style_in(state.output(), last_link, crate::Style::LINK));
+        assert!(!has_style_in(
+            state.output(),
+            last_note,
+            crate::Style::FOOTNOTE
+        ));
+        assert!(has_style_in(
+            state.output(),
+            first_link.clone(),
+            crate::Style::LINK
+        ));
+        assert!(has_style_in(
+            state.output(),
+            first_note.clone(),
+            crate::Style::FOOTNOTE
+        ));
+
+        settle_state(&mut state, &doc);
+        assert_eq!(state.output(), &GfmParser.parse(&String::from(doc.rope())));
+        assert!(!has_style_in(
+            state.output(),
+            first_link,
+            crate::Style::LINK
+        ));
+        assert!(!has_style_in(
+            state.output(),
+            first_note,
+            crate::Style::FOOTNOTE
+        ));
+    }
+
+    #[test]
+    fn restyle_references_bounds_many_tiny_blocks() {
+        use std::fmt::Write as _;
+
+        // 2,000 tiny 9-byte paragraphs (~18 KiB raw bytes, under LOCAL_REPARSE_LIMIT
+        // by byte count alone, but 2,000 separate parser invocations without a
+        // per-block floor).
+        let mut src = String::new();
+        for _ in 0..2_000 {
+            let _ = writeln!(src, "See [a].\n");
+        }
+        src.push_str("End.\n");
+
+        let mut doc = Document::from_text(&src);
+        let counter = CountingParser::new();
+        let mut state = ParseState::new(counter.clone(), &doc, || {});
+        settle_state(&mut state, &doc);
+
+        let at = doc.len();
+        doc.apply(
+            vec![Edit::insert(at, "\n[a]: https://example.com\n")],
+            Selection::caret(at),
+            Selection::caret(at),
+            EditKind::Other,
+        )
+        .unwrap();
+        counter.reset_local();
+        state.update(&doc);
+        state.output().map.validate(doc.len()).unwrap();
+
+        let max_restyle_calls = LOCAL_REPARSE_LIMIT / RESTYLE_MIN_BLOCK_COST;
+        assert!(
+            counter.local_calls() <= 1 + max_restyle_calls,
+            "expected <= {} local calls, got {}",
+            1 + max_restyle_calls,
+            counter.local_calls()
+        );
+        assert!(counter.local_calls() > 1);
+
+        settle_state(&mut state, &doc);
+        assert_eq!(state.output(), &GfmParser.parse(&String::from(doc.rope())));
+    }
+
+    #[test]
+    fn restyle_references_unclosed_bracket_blocks_are_bounded_and_settle() {
+        use std::fmt::Write as _;
+
+        // 1) Under budget: a nested `[` block like `[![alt](u)][ref]` still
+        //    restyles immediately when `[ref]` starts resolving.
+        let small = "Look [![alt](img.png)][ref] here.\n\nSpacer.\n\nSpacer.\n\nEnd.\n";
+        let mut small_doc = Document::from_text(small);
+        let mut small_out = GfmParser.parse(small);
+        let since = small_doc.epoch();
+        let end = small_doc.len();
+        small_doc
+            .apply(
+                vec![Edit::insert(end, "\n[ref]: https://example.com\n")],
+                Selection::caret(end),
+                Selection::caret(end),
+                EditKind::Other,
+            )
+            .unwrap();
+        assert!(small_out.catch_up(&GfmParser, &small_doc, since));
+        assert_eq!(small_out, GfmParser.parse(&String::from(small_doc.rope())));
+
+        // 2) Over budget: 200 ~1 KiB blocks with an unclosed `[` (which
+        //    `mentions` conservatively matches) do not trigger an unbounded
+        //    reparse storm, and the deferred real reference settles cleanly.
+        let pad = "word ".repeat(190);
+        let mut src = String::from("Top real reference [ref] here.\n\n");
+        for i in 0..200 {
+            let _ = writeln!(src, "Block {i:03} has an unclosed [bracket {pad}\n");
+        }
+        src.push_str("Tail.\n");
+
+        let mut doc = Document::from_text(&src);
+        let counter = CountingParser::new();
+        let mut state = ParseState::new(counter.clone(), &doc, || {});
+        settle_state(&mut state, &doc);
+
+        let at = doc.len();
+        doc.apply(
+            vec![Edit::insert(at, "\n[ref]: https://example.com\n")],
+            Selection::caret(at),
+            Selection::caret(at),
+            EditKind::Other,
+        )
+        .unwrap();
+        counter.reset_local();
+        state.update(&doc);
+        state.output().map.validate(doc.len()).unwrap();
+
+        assert!(
+            counter.local_calls() < 100,
+            "expected unclosed-[ restyles to be bounded, got {} calls ({} bytes)",
+            counter.local_calls(),
+            counter.local_bytes()
+        );
+        // The real reference at byte 0 was beyond the budget of unclosed-[ blocks.
+        let top_ref = src.find("[ref]").unwrap()..src.find("[ref]").unwrap() + "[ref]".len();
+        assert!(!has_style_in(
+            state.output(),
+            top_ref.clone(),
+            crate::Style::LINK
+        ));
+
+        settle_state(&mut state, &doc);
+        assert_eq!(state.output(), &GfmParser.parse(&String::from(doc.rope())));
+        assert!(has_style_in(state.output(), top_ref, crate::Style::LINK));
+    }
+
+    #[test]
+    fn restyle_references_large_nonmatching_document_bounds_scan_and_settles() {
+        use std::fmt::Write as _;
+
+        // Put > RESTYLE_SCAN_LIMIT of plain prose between the definition at the
+        // top and a single `[ref]` at the bottom, so the scan budget stops
+        // before reaching the far-away reference.
+        let mut src = String::from("Lead paragraph.\n\n");
+        let chunk = "Plain prose without any brackets at all in this sentence. ".repeat(16);
+        while src.len() < RESTYLE_SCAN_LIMIT + 128 * 1024 {
+            let _ = writeln!(src, "{chunk}\n");
+        }
+        let far_ref_at = src.len() + "Far ".len();
+        src.push_str("Far [ref] paragraph.\n");
+        let far_ref = far_ref_at..far_ref_at + "[ref]".len();
+
+        let mut doc = Document::from_text(&src);
+        let counter = CountingParser::new();
+        let mut state = ParseState::new(counter.clone(), &doc, || {});
+        settle_state(&mut state, &doc);
+
+        let insert = "[ref]: https://example.com\n\n";
+        doc.apply(
+            vec![Edit::insert(0, insert)],
+            Selection::caret(0),
+            Selection::caret(insert.len()),
+            EditKind::Other,
+        )
+        .unwrap();
+        let shifted_far_ref = far_ref.start + insert.len()..far_ref.end + insert.len();
+
+        counter.reset_local();
+        state.update(&doc);
+        state.output().map.validate(doc.len()).unwrap();
+        // Only the edited region was parsed locally; the far block past
+        // RESTYLE_SCAN_LIMIT was deferred.
+        assert_eq!(counter.local_calls(), 1);
+        assert!(!has_style_in(
+            state.output(),
+            shifted_far_ref.clone(),
+            crate::Style::LINK
+        ));
+
+        settle_state(&mut state, &doc);
+        assert_eq!(state.output(), &GfmParser.parse(&String::from(doc.rope())));
+        assert!(has_style_in(
+            state.output(),
+            shifted_far_ref,
+            crate::Style::LINK
+        ));
+    }
+
+    #[test]
+    fn accept_catch_up_with_over_budget_restyle_bounds_work_and_settles() {
+        use std::fmt::Write as _;
+        use std::sync::{Condvar, Mutex};
+
+        struct GatedCountingParser {
+            local_calls: std::sync::atomic::AtomicUsize,
+            worker_calls: std::sync::atomic::AtomicUsize,
+            hold_call: usize,
+            entered: Mutex<bool>,
+            released: Mutex<bool>,
+            cv: Condvar,
+        }
+
+        impl MarkdownParser for GatedCountingParser {
+            fn parse(&self, src: &str) -> ParseOutput {
+                if std::thread::current().name() == Some("inkmark-parse") {
+                    let n = self.worker_calls.fetch_add(1, Ordering::SeqCst);
+                    if n == self.hold_call {
+                        *self.entered.lock().unwrap() = true;
+                        self.cv.notify_all();
+                        let mut released = self.released.lock().unwrap();
+                        while !*released {
+                            released = self.cv.wait(released).unwrap();
+                        }
+                    }
+                } else {
+                    self.local_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                GfmParser.parse(src)
+            }
+        }
+
+        let pad = "word ".repeat(190);
+        let mut src = String::from("Top [ref] [^n] here.\n\n");
+        for i in 0..200 {
+            let _ = writeln!(src, "Block {i:03} [ref] [^n] {pad}\n");
+        }
+        src.push_str("Tail.\n");
+
+        // Worker call 0 settles epoch 0; worker call 1 (epoch 1) is held in flight.
+        let parser = Arc::new(GatedCountingParser {
+            local_calls: Default::default(),
+            worker_calls: Default::default(),
+            hold_call: 1,
+            entered: Mutex::new(false),
+            released: Mutex::new(false),
+            cv: Condvar::new(),
+        });
+
+        let mut doc = Document::from_text(&src);
+        let mut state = ParseState::new(parser.clone(), &doc, || {});
+        settle_state(&mut state, &doc);
+
+        // Epoch 1: benign edit near the top; dispatch to worker and wait until
+        // the worker is mid-parse on epoch 1.
+        doc.apply(
+            vec![Edit::insert(0, "X")],
+            Selection::caret(0),
+            Selection::caret(1),
+            EditKind::Typing,
+        )
+        .unwrap();
+        state.update(&doc);
+        std::thread::sleep(DEBOUNCE + Duration::from_millis(10));
+        state.update(&doc);
+        {
+            let mut entered = parser.entered.lock().unwrap();
+            while !*entered {
+                entered = parser.cv.wait(entered).unwrap();
+            }
+        }
+
+        // Epoch 2 (while epoch 1 is in flight): add link + footnote definitions
+        // at the end so catching up epoch 1 -> epoch 2 triggers restyle_references.
+        let end = doc.len();
+        doc.apply(
+            vec![Edit::insert(
+                end,
+                "\n[ref]: https://example.com\n\n[^n]: Footnote.\n",
+            )],
+            Selection::caret(end),
+            Selection::caret(end),
+            EditKind::Other,
+        )
+        .unwrap();
+        state.update(&doc);
+        assert!(!state.is_settled());
+
+        // Release epoch 1 and wait until `accept` consumes it (calling `catch_up`
+        // from epoch 1 to epoch 2, which runs `restyle_references` under budget).
+        parser.local_calls.store(0, Ordering::SeqCst);
+        *parser.released.lock().unwrap() = true;
+        parser.cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while state.full_epoch != Some(1) {
+            assert!(Instant::now() < deadline, "epoch 1 result never accepted");
+            // Keep epoch 2 debounced until epoch 1 lands, so `accept` catches
+            // epoch 1 up through epoch 2 before epoch 2 is even dispatched.
+            state.last_change = Instant::now();
+            state.update(&doc);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let accept_calls = parser.local_calls.load(Ordering::SeqCst);
+        assert!(
+            accept_calls > 1 && accept_calls < 100,
+            "expected bounded restyle calls in accept catch_up, got {accept_calls}"
+        );
+        // Epoch 1 is older than epoch 2, so the state is NOT settled yet and
+        // must still schedule the full parse for epoch 2.
+        assert!(!state.is_settled());
+
+        settle_state(&mut state, &doc);
+        assert_eq!(state.output(), &GfmParser.parse(&String::from(doc.rope())));
+    }
+
+    #[test]
+    fn restyle_references_preserves_other_definitions_and_case_folded_footnotes() {
+        use std::fmt::Write as _;
+
+        // Many unrelated definitions plus a case-folded footnote and a
+        // self-contained definition inside a blockquote block.
+        let mut src = String::from(
+            "Keep [other] and [^Note] alongside [target].\n\n\
+             > [local]: https://local.example\n>\n> Use [local] and [target].\n\n\
+             [^NOTE]: Existing footnote.\n\n",
+        );
+        for i in 0..200 {
+            let _ = writeln!(src, "[d{i}]: https://example.com/{i}");
+        }
+        src.push_str("\n[other]: https://other.example\n\nEnd.\n");
+
+        let mut doc = Document::from_text(&src);
+        let mut out = GfmParser.parse(&src);
+        let end = doc.len();
+        let since = doc.epoch();
+        doc.apply(
+            vec![Edit::insert(end, "\n[target]: https://target.example\n")],
+            Selection::caret(end),
+            Selection::caret(end),
+            EditKind::Other,
+        )
+        .unwrap();
+        assert!(out.catch_up(&GfmParser, &doc, since));
+        assert_eq!(out, GfmParser.parse(&String::from(doc.rope())));
     }
 }
