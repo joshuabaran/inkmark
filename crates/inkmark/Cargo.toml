@@ -22,6 +22,9 @@ rustix = { workspace = true, features = ["stdio"] }
 log = "0.4.34"
 tracing = "0.1.44"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
+
 [features]
 # Fallback renderer (PLAN.md, Locked decisions); wgpu is the default.
 glow = ["eframe/glow"]

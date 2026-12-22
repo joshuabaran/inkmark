@@ -26,13 +26,14 @@ disk are the only source of truth: no accounts, sync or plugins.
   `.mdx`), and read-only previewed text/source files are highlighted locally
   using the active Omarchy or built-in theme palette, with a one-click **Copy**
   button on fenced code blocks in the live pane.
-- **HTML & PDF export, and Copy as HTML**: export any Markdown note to a single
-  self-contained HTML file (tables as `<table>`, math rendered to inline SVG,
-  local images base64-inlined, print CSS, zero network requests) or a paginated
-  PDF (`krilla` + `cosmic-text`) from the status bar **Export** menu
-  (**Export HTML…**, **Export PDF…**) or headlessly via
-  `inkmark --export-html` / `inkmark --export-pdf`, or copy the inner HTML
-  fragment to the clipboard with **Copy as HTML**.
+- **HTML & PDF export, native print, and Copy as HTML**: export any Markdown
+  note to a single self-contained HTML file (tables as `<table>`, math rendered
+  to inline SVG, local images base64-inlined, print CSS, zero network requests)
+  or a paginated PDF (`krilla` + `cosmic-text`) from the status bar **Export**
+  menu (**Export HTML…**, **Export PDF…**, **Print…** / `Ctrl+P` through
+  `xdg-desktop-portal`) or headlessly via `inkmark --export-html` /
+  `inkmark --export-pdf`, or copy the inner HTML fragment to the clipboard with
+  **Copy as HTML**.
 - **Per-pane minimaps**, images (PNG, JPEG, GIF, WebP, BMP, SVG), recent files.
 - **Your desktop's look**: on [Omarchy](https://omarchy.org) it uses the
   current theme's colors and follows `omarchy theme set` live. Elsewhere it
@@ -234,6 +235,7 @@ inkmark                                # browses the current directory and shows
 | Ctrl+0 | Reset zoom to 100% (`zoom_reset`) |
 | Ctrl+Shift+P | Open the command palette (`command_palette`) |
 | Ctrl+Shift+K | Quick switcher (files and headings) (`quick_switcher`) |
+| Ctrl+P | Print (`print`) |
 
 Ctrl+Shift+/ opens this list of Markdown syntax. Each row shows the source in the code font and the same text rendered as in the live pane. Escape closes it, and clicking a row inserts that snippet at the caret.
 
