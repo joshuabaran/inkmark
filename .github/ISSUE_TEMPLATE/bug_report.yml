@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a bug in inkmark.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Describe what happened and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: List the steps needed to trigger the bug.
+      placeholder: |
+        1. Open a Markdown file.
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (`inkmark --bug-report`)
+      description: Run `inkmark --bug-report` in a terminal and paste the full output below. It includes your inkmark version, OS, display server, renderer, and recent session log.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Add a minimal Markdown sample, screenshot, or any other detail that helps reproduce the issue.
+    validations:
+      required: false

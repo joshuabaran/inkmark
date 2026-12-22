@@ -133,6 +133,7 @@ with `INKMARK_RENDERER=glow` to use OpenGL.
 ```sh
 inkmark --help                         # usage; inkmark --version prints the version
 inkmark --list-keys                    # the key bindings below, as config.toml
+inkmark --bug-report                   # print system info and session log for a bug report
 inkmark --export-html note.md -o note.html  # export standalone HTML headlessly (- for stdin/stdout)
 inkmark --export-pdf note.md -o note.pdf    # export PDF headlessly (- for stdin/stdout)
 inkmark notes.md                       # browses that file's folder; a missing path is a new file there
@@ -431,6 +432,11 @@ and the folder sidebar), `inkmark-files` (folder tree, listing and
 watching), `inkmark-minimap`, `inkmark-bench` (benchmark fixtures and reports), and
 the `inkmark` app. Large test documents are generated, not committed;
 `scripts/measure.sh` also takes any big `.md` file.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, local checks, and pull
+request guidelines, and include the output of `inkmark --bug-report` when
+filing a bug. Report security issues privately as described in
+[SECURITY.md](SECURITY.md).
 
 ## License
 
