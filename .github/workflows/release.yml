@@ -62,7 +62,16 @@ jobs:
           fi
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: |
+          # Container jobs run as root, which bypasses chmod 000. Compile as root
+          # so target/, CARGO_HOME, and rust-cache keep normal ownership, and run
+          # test binaries as nobody (65534:65534) via Cargo's target runner.
+          test_home=$(mktemp -d)
+          chmod 700 "$test_home"
+          chown 65534:65534 "$test_home"
+          trap 'rm -rf "$test_home"' EXIT
+          cargo test --workspace --locked \
+            --config "target.'cfg(unix)'.runner=['setpriv', '--reuid=65534', '--regid=65534', '--clear-groups', '--', 'env', '-u', 'XDG_CONFIG_HOME', '-u', 'XDG_STATE_HOME', '-u', 'XDG_DATA_HOME', '-u', 'XDG_CACHE_HOME', '-u', 'TMPDIR', 'HOME=$test_home']"
 
       - name: Package
         run: scripts/package.sh dist
