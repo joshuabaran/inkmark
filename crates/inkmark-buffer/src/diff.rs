@@ -867,6 +867,20 @@ impl DiffState {
         self.drain_stale_results();
     }
 
+    /// Adopts an explicit `baseline` against `doc` (e.g. an async save snapshot
+    /// while newer edits exist in `doc`), cancels stale work, and schedules an
+    /// immediate diff with no debounce.
+    pub fn set_baseline(&mut self, baseline: Rope, doc: &Document) {
+        self.baseline = baseline;
+        self.generation.fetch_add(1, Ordering::Release);
+        self.changes = LineChanges::default();
+        self.epoch = doc.epoch();
+        self.settled_epoch = None;
+        self.requested_epoch = None;
+        self.last_change = None;
+        self.drain_stale_results();
+    }
+
     /// Notes that `doc` was replaced by a reload while keeping the existing
     /// baseline so external edits remain visible in the gutter.
     pub fn document_reloaded(&mut self, doc: &Document) {
@@ -1859,5 +1873,49 @@ mod tests {
         wait_settled(&mut state, &doc);
         assert_eq!(state.changes().mark(0), added());
         assert_eq!(state.changes().mark(2), modified());
+    }
+
+    #[test]
+    fn diff_state_set_baseline_diffs_immediately_against_saved_snapshot() {
+        let mut doc = Document::from_text("base\n");
+        let mut state = DiffState::new(&doc, || {});
+
+        // Edit #1 (captured in save snapshot).
+        let end = doc.len();
+        doc.apply(
+            vec![Edit::insert(end, "saved\n")],
+            Selection::caret(end),
+            Selection::caret(end + 6),
+            EditKind::Other,
+        )
+        .unwrap();
+        let snapshot_rope = doc.rope().clone();
+
+        // Edit #2 happens while save is still in flight.
+        let end = doc.len();
+        doc.apply(
+            vec![Edit::insert(end, "in-flight\n")],
+            Selection::caret(end),
+            Selection::caret(end + 10),
+            EditKind::Other,
+        )
+        .unwrap();
+        wait_settled(&mut state, &doc);
+        assert_eq!(state.changes().mark(1), added());
+        assert_eq!(state.changes().mark(2), added());
+
+        // Async save commits snapshot_rope while doc still holds the in-flight edit.
+        state.set_baseline(snapshot_rope, &doc);
+        assert!(!state.is_settled());
+        assert_eq!(state.update(&doc), None);
+        wait_settled(&mut state, &doc);
+        assert!(state.changes().mark(0).is_empty());
+        assert!(state.changes().mark(1).is_empty());
+        assert_eq!(state.changes().mark(2), added());
+
+        // Undoing the in-flight edit returns to the saved snapshot and clears marks.
+        assert!(doc.undo().is_some());
+        wait_settled(&mut state, &doc);
+        assert!(state.changes().is_empty());
     }
 }

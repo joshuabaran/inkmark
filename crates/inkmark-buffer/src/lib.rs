@@ -11,7 +11,7 @@ mod log;
 pub use diff::{
     DIFF_DEBOUNCE, DiffState, LineChanges, LineKind, LineMark, MarkedLine, diff_ropes, diff_str,
 };
-pub use document::{Document, EditError};
+pub use document::{Document, EditError, SaveReceipt, SaveSnapshot, SaveToken};
 pub use edit::{Bias, Change, Edit, LineChange, Selection};
 pub use file::{DiskStamp, DiskStatus, Encoding, LineEnding, OpenError};
 pub use history::EditKind;
