@@ -4,7 +4,7 @@ inkmark is a fast, local Markdown editor for Linux and Wayland. Plain `.md` file
 
 ## Reporting bugs
 
-Run `inkmark --bug-report` in a terminal and paste the full output into the [bug report form](https://github.com/joshuabaran/inkmark/issues/new?template=bug_report.yml). Include exact steps to reproduce the issue and a minimal Markdown sample when one applies.
+Run `inkmark --bug-report` in a terminal, review the output, and redact any private file names or paths before pasting it into the [bug report form](https://github.com/joshuabaran/inkmark/issues/new?template=bug_report.yml). Include exact steps to reproduce the issue and a minimal Markdown sample when one applies.
 
 Do not report security vulnerabilities in public issues. Follow [SECURITY.md](SECURITY.md) instead.
 

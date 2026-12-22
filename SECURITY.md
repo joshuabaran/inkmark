@@ -6,7 +6,9 @@ Security fixes apply to the latest release and the `master` branch.
 
 ## Reporting a vulnerability
 
-Report security vulnerabilities privately through [GitHub security advisories](https://github.com/joshuabaran/inkmark/security/advisories/new). Do not open a public issue, pull request, or discussion for an undisclosed vulnerability.
+Do not open a public issue, pull request, or discussion for an undisclosed security vulnerability.
+
+Contact the maintainer privately using the contact details on the [repository owner's GitHub profile](https://github.com/joshuabaran). If GitHub private vulnerability reporting is enabled for this repository, you may also submit a private report from the [repository Security tab](https://github.com/joshuabaran/inkmark/security).
 
 Include the following details in your report:
 

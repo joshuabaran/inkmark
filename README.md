@@ -434,9 +434,9 @@ the `inkmark` app. Large test documents are generated, not committed;
 `scripts/measure.sh` also takes any big `.md` file.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, local checks, and pull
-request guidelines, and include the output of `inkmark --bug-report` when
-filing a bug. Report security issues privately as described in
-[SECURITY.md](SECURITY.md).
+request guidelines. Include the output of `inkmark --bug-report` when
+filing a bug, and redact any private file names or paths before posting.
+Report security issues privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 

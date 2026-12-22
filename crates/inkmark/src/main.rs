@@ -402,7 +402,10 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         Ok(Command::BugReport) => {
-            print!("{}", bug_report::collect_and_format());
+            if let Err(err) = bug_report::write_to_stdout(&bug_report::collect_and_format()) {
+                eprintln!("inkmark: failed to write bug report: {err}");
+                std::process::exit(1);
+            }
             return Ok(());
         }
         Err(message) => {

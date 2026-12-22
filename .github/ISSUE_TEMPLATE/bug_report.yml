@@ -26,7 +26,7 @@ body:
     id: diagnostics
     attributes:
       label: Diagnostics (`inkmark --bug-report`)
-      description: Run `inkmark --bug-report` in a terminal and paste the full output below. It includes your inkmark version, OS, display server, renderer, and recent session log.
+      description: Run `inkmark --bug-report` in a terminal, review the output, and redact any private file names or paths before pasting it below. The report includes your inkmark version, OS, display server, renderer backend, and recent session log (or the file in `INKMARK_LOG` if set).
     validations:
       required: true
 

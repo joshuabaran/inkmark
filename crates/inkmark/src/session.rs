@@ -207,7 +207,7 @@ fn rotate_if_over(path: &Path, file: &mut File, cap: u64) {
     }
 }
 
-fn backup_path(path: &Path) -> PathBuf {
+pub(crate) fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".1");
     path.with_file_name(name)
