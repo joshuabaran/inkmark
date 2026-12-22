@@ -1,0 +1,32 @@
+name: Feature request
+description: Propose a new feature or improvement for inkmark.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        inkmark is a fast, local Markdown editor for Linux and Wayland. Plain `.md` files on disk are the only source of truth, with no accounts, sync, or plugins. Keep proposals aligned with that scope.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow
+      description: Describe the problem or workflow that this request solves.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how you expect the feature to work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and tradeoffs
+      description: Describe any workarounds, alternatives, or tradeoffs you considered.
+    validations:
+      required: false

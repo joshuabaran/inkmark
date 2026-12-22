@@ -42,6 +42,7 @@ enum Pane {
     Live,
 }
 
+mod bug_report;
 mod config;
 mod findbar;
 mod folder_search;
@@ -82,6 +83,7 @@ Options:
   -h, --help             show this help
   -V, --version          show the version
   --list-keys            print key bindings, as config.toml
+  --bug-report           print system info and session log for a bug report
   --                     treat what follows as a path, even if it starts with -";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +113,7 @@ enum Command {
     Help,
     Version,
     ListKeys,
+    BugReport,
 }
 
 fn set_export_flag(
@@ -145,6 +148,7 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comm
                 "-h" | "--help" => return Ok(Command::Help),
                 "-V" | "--version" => return Ok(Command::Version),
                 "--list-keys" => return Ok(Command::ListKeys),
+                "--bug-report" => return Ok(Command::BugReport),
                 "--export-html" | "--export-pdf" => {
                     let format = if text == "--export-pdf" {
                         ExportFormat::Pdf
@@ -397,6 +401,13 @@ fn main() -> eframe::Result {
             }
             return Ok(());
         }
+        Ok(Command::BugReport) => {
+            if let Err(err) = bug_report::write_to_stdout(&bug_report::collect_and_format()) {
+                eprintln!("inkmark: failed to write bug report: {err}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Err(message) => {
             eprintln!("inkmark: {message}\n\n{USAGE}");
             std::process::exit(2);
@@ -431,7 +442,9 @@ fn main() -> eframe::Result {
     // Built with `--features glow`, INKMARK_RENDERER=glow picks OpenGL over wgpu.
     #[cfg(feature = "glow")]
     let options = eframe::NativeOptions {
-        renderer: if std::env::var("INKMARK_RENDERER").as_deref() == Ok("glow") {
+        renderer: if bug_report::renderer_uses_glow(
+            std::env::var("INKMARK_RENDERER").ok().as_deref(),
+        ) {
             eframe::Renderer::Glow
         } else {
             eframe::Renderer::Wgpu
@@ -9871,6 +9884,16 @@ mod tests {
         assert_eq!(parse(&["notes.md", "-V"]), Ok(Command::Version));
         assert_eq!(parse(&["--version"]), Ok(Command::Version));
         assert_eq!(parse(&["--list-keys"]), Ok(Command::ListKeys));
+        assert_eq!(parse(&["--bug-report"]), Ok(Command::BugReport));
+        assert_eq!(parse(&["notes.md", "--bug-report"]), Ok(Command::BugReport));
+        assert_eq!(
+            parse(&["bug-report"]),
+            Ok(Command::Run(vec!["bug-report".into()]))
+        );
+        assert_eq!(
+            parse(&["--", "--bug-report"]),
+            Ok(Command::Run(vec!["--bug-report".into()]))
+        );
         // Files whose names start with `-`, after `--`; a lone `-` is a name.
         assert_eq!(
             parse(&["--", "--help", "-draft.md"]),
