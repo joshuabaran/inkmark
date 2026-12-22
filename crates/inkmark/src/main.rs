@@ -759,6 +759,9 @@ struct Tab {
     dirty_seen_epoch: u64,
     /// Opt-in autosave timer and attempt state for this tab.
     autosave: AutosaveState,
+    /// True after the user dismissed a missing-file banner while the path is
+    /// still absent on disk; pauses autosave until a manual save or new stamp.
+    acknowledged_missing: bool,
     /// When the next debounced swap write is due.
     recovery_due: Option<Instant>,
     /// When the buffer first became dirty since the last swap write (for max checkpoint interval).
@@ -1164,6 +1167,7 @@ impl App {
                 recovery_epoch: 0,
                 dirty_seen_epoch: 0,
                 autosave: AutosaveState::Idle,
+                acknowledged_missing: false,
                 recovery_due: None,
                 recovery_first_dirty: None,
                 recovery_id: None,
@@ -2064,6 +2068,7 @@ impl App {
             recovery_epoch: epoch,
             dirty_seen_epoch: epoch,
             autosave: AutosaveState::Idle,
+            acknowledged_missing: false,
             recovery_due: None,
             recovery_first_dirty: None,
             recovery_id: None,
@@ -2156,6 +2161,7 @@ impl App {
         tab.banner = None;
         tab.disk = None;
         tab.failed_reload_stamp = None;
+        tab.acknowledged_missing = false;
         tab.find.reset_matches();
         tab.clear_recovery(true);
         self.error = None;
@@ -2233,10 +2239,12 @@ impl App {
         } else {
             ConflictCheck::None
         };
+        let epoch = self.tab().doc.epoch();
         let snapshot = self.tab_mut().doc.prepare_save_as(path);
         self.saves.enqueue(SaveRequest {
             tab_id,
             doc_gen,
+            epoch,
             save_as: false,
             conflict_check,
             snapshot,
@@ -2293,10 +2301,12 @@ impl App {
             return;
         }
         let doc_gen = self.tab().doc_gen;
+        let epoch = self.tab().doc.epoch();
         let snapshot = self.tab_mut().doc.prepare_save_as(path);
         self.saves.enqueue(SaveRequest {
             tab_id,
             doc_gen,
+            epoch,
             save_as: true,
             conflict_check,
             snapshot,
@@ -2350,6 +2360,7 @@ impl App {
                     tab.banner = None;
                     tab.disk = None;
                     tab.failed_reload_stamp = None;
+                    tab.acknowledged_missing = false;
                     if !tab.doc.is_dirty() {
                         tab.clear_recovery(true);
                     } else if old_path
@@ -2402,9 +2413,14 @@ impl App {
             }
             SaveResult::Err(e) => {
                 if let Some(index) = index {
-                    self.tabs[index].autosave = AutosaveState::Attempted {
-                        epoch: self.tabs[index].doc.epoch(),
-                    };
+                    let tab = &mut self.tabs[index];
+                    let same_target = !outcome.save_as
+                        && tab.doc.path().is_some_and(|p| same_file(p, &outcome.path));
+                    if same_target && tab.doc.epoch() == outcome.epoch {
+                        tab.autosave = AutosaveState::Attempted {
+                            epoch: outcome.epoch,
+                        };
+                    }
                 }
                 self.error = Some(if outcome.save_as {
                     format!("Couldn't save {}: {e}", outcome.path.display())
@@ -3074,6 +3090,7 @@ impl App {
                 tab.banner = None;
                 tab.disk = None;
                 tab.failed_reload_stamp = None;
+                tab.acknowledged_missing = false;
                 tab.find.reset_matches();
                 tab.clear_recovery(true);
                 let lines = tab.doc.line_count();
@@ -3131,6 +3148,7 @@ impl App {
             && !tab.is_read_only()
             && tab.doc.is_dirty()
             && tab.doc.path().is_some()
+            && !(tab.acknowledged_missing && !tab.doc.has_disk_stamp())
             && tab.disk.is_none()
             && tab.recovery.is_none()
             && !tab.is_composing()
@@ -3222,6 +3240,12 @@ impl App {
                     if now >= due {
                         if !self.saves.is_saving(self.tabs[index].id) {
                             self.enqueue_autosave(index);
+                        } else {
+                            let retry = now + save::AUTOSAVE_BUSY_RETRY;
+                            earliest_due = Some(match earliest_due {
+                                Some(prev) => prev.min(retry),
+                                None => retry,
+                            });
                         }
                     } else {
                         earliest_due = Some(match earliest_due {
@@ -3275,8 +3299,9 @@ impl App {
                 ConflictCheck::ExpectedAbsent,
                 ConflictCheck::ExpectedPresent,
             ),
-            Err(_) => {
+            Err(e) => {
                 self.tabs[index].autosave = AutosaveState::Attempted { epoch };
+                self.error = Some(format!("Couldn't save {}: {e}", path.display()));
                 return;
             }
         };
@@ -3285,6 +3310,7 @@ impl App {
         self.saves.enqueue(SaveRequest {
             tab_id,
             doc_gen,
+            epoch,
             save_as: false,
             conflict_check,
             snapshot,
@@ -4545,11 +4571,23 @@ impl App {
             Some("dismiss") => self.error = None,
             Some("reload") => self.reload(),
             Some("keep") => {
+                let was_missing = banner == Banner::DiskMissing
+                    || matches!(self.tab().disk, Some(Banner::DiskMissing));
                 self.tab_mut().banner = None;
                 self.tab_mut().disk = None;
                 self.tab_mut().failed_reload_stamp = None;
-                if let Err(e) = self.tab_mut().doc.acknowledge_disk_state() {
-                    self.error = Some(format!("Couldn't check the file: {e}"));
+                match self.tab_mut().doc.acknowledge_disk_state() {
+                    Ok(()) => {
+                        let tab = self.tab_mut();
+                        tab.acknowledged_missing =
+                            tab.doc.path().is_some() && !tab.doc.has_disk_stamp();
+                    }
+                    Err(e) => {
+                        if was_missing {
+                            self.tab_mut().acknowledged_missing = true;
+                        }
+                        self.error = Some(format!("Couldn't check the file: {e}"));
+                    }
                 }
             }
             Some("recovery_restore") => self.restore_active_recovery(),
@@ -18733,5 +18771,372 @@ mod tests {
         assert!(!r.app.saves.has_pending());
         assert_eq!(fs::read_to_string(&path_reload).unwrap(), "disk-reload\n");
         assert_eq!(fs::read_to_string(&path_close).unwrap(), "disk-close\n");
+    }
+
+    #[test]
+    fn autosave_retries_newer_edits_after_in_flight_save_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "base\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.app.settings.autosave = true;
+        let ctx = r.app.ctx.clone();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let attempts = Arc::new(std::sync::Mutex::new(0usize));
+        {
+            let attempts = Arc::clone(&attempts);
+            r.app.saves.set_writer(move |snap| {
+                let n = {
+                    let mut guard = attempts.lock().unwrap();
+                    *guard += 1;
+                    *guard
+                };
+                if n == 1 {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    return Err(std::io::Error::other("transient write error"));
+                }
+                snap.write()
+            });
+        }
+
+        // Edit #1 starts autosave #1, which blocks in the worker and will fail.
+        type_into(&mut r.app, "v1\n");
+        let t0 = Instant::now();
+        r.app.sync_dirty_buffers_at(&ctx, t0);
+        let t1 = t0 + save::AUTOSAVE_DEBOUNCE;
+        r.app.sync_dirty_buffers_at(&ctx, t1);
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Edit #2 arrives while save #1 is still in flight.
+        type_into(&mut r.app, "v2\n");
+        let edit2_epoch = r.app.tab().doc.epoch();
+        let t2 = t1 + Duration::from_millis(100);
+        r.app.sync_dirty_buffers_at(&ctx, t2);
+        assert!(matches!(
+            r.app.tab().autosave,
+            AutosaveState::Pending { epoch, .. } if epoch == edit2_epoch
+        ));
+
+        // Save #1 fails: error is surfaced, but edit #2's Pending state is not
+        // overwritten with Attempted { epoch: edit2_epoch }.
+        release_tx.send(()).unwrap();
+        r.app.flush_saves();
+        assert!(r.app.error.is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "base\n");
+        assert!(matches!(
+            r.app.tab().autosave,
+            AutosaveState::Pending { epoch, .. } if epoch == edit2_epoch
+        ));
+
+        // Once edit #2's debounce elapses, autosave writes the newer edits.
+        r.app
+            .sync_dirty_buffers_at(&ctx, t2 + save::AUTOSAVE_DEBOUNCE);
+        assert!(r.app.saves.has_pending());
+        r.app.flush_saves();
+        assert_eq!(*attempts.lock().unwrap(), 2);
+        assert!(r.app.error.is_none());
+        assert!(!r.app.tab().doc.is_dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "base\nv1\nv2\n");
+
+        // When a same-path failure has no newer edits, Attempted suppresses
+        // spinning retries until the user edits again.
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = dir2.path().join("fail.md");
+        fs::write(&path2, "orig\n").unwrap();
+        let mut r2 = Run::new(dir2.path(), Some(path2.clone()));
+        r2.app.settings.autosave = true;
+        let ctx2 = r2.app.ctx.clone();
+        let attempts2 = Arc::new(std::sync::Mutex::new(0usize));
+        {
+            let attempts2 = Arc::clone(&attempts2);
+            r2.app.saves.set_writer(move |_snap| {
+                *attempts2.lock().unwrap() += 1;
+                Err(std::io::Error::other("disk full"))
+            });
+        }
+        type_into(&mut r2.app, "x");
+        let epoch_fail = r2.app.tab().doc.epoch();
+        let tf0 = Instant::now();
+        r2.app.sync_dirty_buffers_at(&ctx2, tf0);
+        r2.app
+            .sync_dirty_buffers_at(&ctx2, tf0 + save::AUTOSAVE_DEBOUNCE);
+        r2.app.flush_saves();
+        assert_eq!(*attempts2.lock().unwrap(), 1);
+        assert_eq!(
+            r2.app.tab().autosave,
+            AutosaveState::Attempted { epoch: epoch_fail }
+        );
+        r2.app.sync_dirty_buffers_at(
+            &ctx2,
+            tf0 + save::AUTOSAVE_DEBOUNCE + Duration::from_secs(10),
+        );
+        assert!(!r2.app.saves.has_pending());
+        assert_eq!(*attempts2.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn autosave_is_not_blocked_by_failed_save_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_path = dir.path().join("real.md");
+        let other_path = dir.path().join("other.md");
+        fs::write(&real_path, "base\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(real_path.clone()));
+        r.app.settings.autosave = true;
+        let ctx = r.app.ctx.clone();
+
+        let fail_target = other_path.clone();
+        r.app.saves.set_writer(move |snap| {
+            if same_file(snap.path(), &fail_target) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "read-only destination",
+                ));
+            }
+            snap.write()
+        });
+
+        type_into(&mut r.app, "edited\n");
+        let edit_epoch = r.app.tab().doc.epoch();
+        let t0 = Instant::now();
+        r.app.sync_dirty_buffers_at(&ctx, t0);
+        assert!(matches!(
+            r.app.tab().autosave,
+            AutosaveState::Pending { epoch, .. } if epoch == edit_epoch
+        ));
+
+        // Save As to an unwritable path fails, but must not stamp Attempted on
+        // the tab's real file.
+        r.app.save_as(other_path.clone());
+        r.app.flush_saves();
+        assert!(r.app.error.is_some());
+        assert!(!other_path.exists());
+        assert!(matches!(
+            r.app.tab().autosave,
+            AutosaveState::Pending { epoch, .. } if epoch == edit_epoch
+        ));
+
+        // Debounce elapses: autosave still writes the tab's real file.
+        r.app
+            .sync_dirty_buffers_at(&ctx, t0 + save::AUTOSAVE_DEBOUNCE);
+        assert!(r.app.saves.has_pending());
+        r.app.flush_saves();
+        assert!(r.app.error.is_none());
+        assert!(!r.app.tab().doc.is_dirty());
+        assert_eq!(fs::read_to_string(&real_path).unwrap(), "base\nedited\n");
+    }
+
+    #[test]
+    fn autosave_surfaces_disk_status_error_without_spinning() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let path = sub.join("note.md");
+        fs::write(&path, "base\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.app.settings.autosave = true;
+        let ctx = r.app.ctx.clone();
+
+        type_into(&mut r.app, "edited\n");
+        let epoch1 = r.app.tab().doc.epoch();
+        let t0 = Instant::now();
+        r.app.sync_dirty_buffers_at(&ctx, t0);
+
+        // Replace parent directory with a regular file so disk_status() returns
+        // an IO error (ENOTDIR) rather than NotFound.
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&sub).unwrap();
+        fs::write(&sub, "not a directory").unwrap();
+
+        let t1 = t0 + save::AUTOSAVE_DEBOUNCE;
+        r.app.sync_dirty_buffers_at(&ctx, t1);
+        assert!(!r.app.saves.has_pending());
+        assert_eq!(
+            r.app.tab().autosave,
+            AutosaveState::Attempted { epoch: epoch1 }
+        );
+        let err = r.app.error.as_deref().expect("error banner should be set");
+        assert!(err.contains("Couldn't save"), "unexpected error: {err}");
+
+        // Clearing the banner and advancing without further edits must not spin.
+        r.app.error = None;
+        r.app
+            .sync_dirty_buffers_at(&ctx, t1 + Duration::from_secs(10));
+        assert!(r.app.error.is_none());
+        assert!(!r.app.saves.has_pending());
+
+        // A new edit bumps the epoch and surfaces the error once for that epoch.
+        type_into(&mut r.app, "more\n");
+        let epoch2 = r.app.tab().doc.epoch();
+        let t2 = t1 + Duration::from_secs(11);
+        r.app.sync_dirty_buffers_at(&ctx, t2);
+        r.app
+            .sync_dirty_buffers_at(&ctx, t2 + save::AUTOSAVE_DEBOUNCE);
+        assert!(r.app.error.is_some());
+        assert_eq!(
+            r.app.tab().autosave,
+            AutosaveState::Attempted { epoch: epoch2 }
+        );
+    }
+
+    #[test]
+    fn autosave_stays_paused_after_dismissing_disk_missing_but_creates_new_cli_path() {
+        // 1. Deleted file + Dismiss banner: autosave stays paused across edits
+        // until manual save or a new disk stamp.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "orig\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.app.settings.autosave = true;
+        let ctx = r.app.ctx.clone();
+
+        type_into(&mut r.app, "edit1");
+        fs::remove_file(&path).unwrap();
+        r.check_disk_now();
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskMissing)));
+
+        r.click_text("Dismiss");
+        assert!(r.app.tab().banner.is_none());
+        assert!(r.app.tab().disk.is_none());
+        assert!(!r.app.tab().doc.has_disk_stamp());
+        assert!(r.app.tab().acknowledged_missing);
+
+        let t0 = Instant::now();
+        r.app.sync_dirty_buffers_at(&ctx, t0);
+        r.app
+            .sync_dirty_buffers_at(&ctx, t0 + save::AUTOSAVE_DEBOUNCE + Duration::from_secs(1));
+        assert!(!r.app.saves.has_pending());
+        assert!(!path.exists());
+
+        // Further edits still do not recreate the deleted file via autosave.
+        type_into(&mut r.app, " edit2");
+        let t1 = t0 + save::AUTOSAVE_DEBOUNCE + Duration::from_secs(2);
+        r.app.sync_dirty_buffers_at(&ctx, t1);
+        r.app
+            .sync_dirty_buffers_at(&ctx, t1 + save::AUTOSAVE_DEBOUNCE + Duration::from_secs(1));
+        assert!(!r.app.saves.has_pending());
+        assert!(!path.exists());
+
+        // Manual save recreates the file and resumes autosave for later edits.
+        r.app.save();
+        r.wait_saves();
+        assert!(path.exists());
+        assert!(!r.app.tab().acknowledged_missing);
+        assert!(r.app.tab().doc.has_disk_stamp());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "orig\nedit1 edit2");
+
+        type_into(&mut r.app, " edit3");
+        let t2 = t1 + save::AUTOSAVE_DEBOUNCE + Duration::from_secs(2);
+        r.app.sync_dirty_buffers_at(&ctx, t2);
+        r.app
+            .sync_dirty_buffers_at(&ctx, t2 + save::AUTOSAVE_DEBOUNCE);
+        assert!(r.app.saves.has_pending());
+        r.wait_saves();
+        assert!(!r.app.tab().doc.is_dirty());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "orig\nedit1 edit2 edit3"
+        );
+
+        // 2. Dismissed DiskMissing followed by external recreation + "Keep mine"
+        // establishes a fresh disk stamp and resumes autosave.
+        fs::remove_file(&path).unwrap();
+        r.check_disk_now();
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskMissing)));
+        r.click_text("Dismiss");
+        type_into(&mut r.app, " mine");
+        assert!(r.app.tab().acknowledged_missing);
+
+        fs::write(&path, "recreated externally\n").unwrap();
+        r.check_disk_now();
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
+        r.click_text("Keep mine");
+        assert!(r.app.tab().doc.has_disk_stamp());
+        assert!(!r.app.tab().acknowledged_missing);
+
+        let t3 = t2 + save::AUTOSAVE_DEBOUNCE + Duration::from_secs(2);
+        r.app.sync_dirty_buffers_at(&ctx, t3);
+        r.app
+            .sync_dirty_buffers_at(&ctx, t3 + save::AUTOSAVE_DEBOUNCE);
+        assert!(r.app.saves.has_pending());
+        r.wait_saves();
+        assert!(!r.app.tab().doc.is_dirty());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "orig\nedit1 edit2 edit3 mine"
+        );
+
+        // 3. Brand-new non-existent CLI path still creates the file via autosave.
+        let new_path = dir.path().join("brand-new.md");
+        assert!(!new_path.exists());
+        let mut r_new = Run::new(dir.path(), Some(new_path.clone()));
+        r_new.app.settings.autosave = true;
+        let ctx_new = r_new.app.ctx.clone();
+        assert!(!r_new.app.tab().doc.has_disk_stamp());
+        assert!(!r_new.app.tab().acknowledged_missing);
+
+        type_into(&mut r_new.app, "hello new file\n");
+        let tn0 = Instant::now();
+        r_new.app.sync_dirty_buffers_at(&ctx_new, tn0);
+        r_new
+            .app
+            .sync_dirty_buffers_at(&ctx_new, tn0 + save::AUTOSAVE_DEBOUNCE);
+        assert!(r_new.app.saves.has_pending());
+        r_new.wait_saves();
+        assert!(!r_new.app.tab().doc.is_dirty());
+        assert_eq!(fs::read_to_string(&new_path).unwrap(), "hello new file\n");
+    }
+
+    #[test]
+    fn autosave_overdue_pending_schedules_short_retry_while_save_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "base\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        r.app.settings.autosave = true;
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut first = true;
+        r.app.saves.set_writer(move |snap| {
+            if first {
+                first = false;
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            snap.write()
+        });
+
+        type_into(&mut r.app, "v1\n");
+        let t0 = Instant::now();
+        r.app.sync_autosave_at(t0);
+        let t1 = t0 + save::AUTOSAVE_DEBOUNCE;
+        r.app.sync_autosave_at(t1);
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        type_into(&mut r.app, "v2\n");
+        let t2 = t1 + Duration::from_millis(50);
+        let _ = r.app.sync_autosave_at(t2);
+
+        // Overdue while save #1 is still in flight: registers a short retry due
+        // timestamp rather than returning None.
+        let t3 = t2 + save::AUTOSAVE_DEBOUNCE + Duration::from_secs(1);
+        assert_eq!(
+            r.app.sync_autosave_at(t3),
+            Some(t3 + save::AUTOSAVE_BUSY_RETRY)
+        );
+
+        release_tx.send(()).unwrap();
+        r.app.flush_saves();
+        assert_eq!(r.app.sync_autosave_at(t3), None);
+        r.app.flush_saves();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "base\nv1\nv2\n");
     }
 }
