@@ -2,6 +2,7 @@
 //! contents are read on a worker thread, the same way a full parse is:
 //! the UI only sends the query and draws whatever has come back.
 
+use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -11,8 +12,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, FontId, Key, Modifiers, RichText, ScrollArea, Sense, TextEdit};
-use inkmark_buffer::Document;
 use inkmark_buffer::find::{Finder, SearchOptions};
+use inkmark_buffer::{Document, Rope};
 use inkmark_files::{NoteFile, walk_notes_bounded};
 use inkmark_view::keys::{Action, KeyMap, Scope};
 use inkmark_view::theme;
@@ -28,6 +29,14 @@ const MATCH_CAP: usize = 50_000;
 /// A note larger than this is still a file-name hit, and its text is not read.
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Maximum characters shown in a content-hit preview snippet.
+const PREVIEW_MAX_CHARS: usize = 80;
+
+/// Maximum bytes stored in `ContentHit::text` (floored to a UTF-8 char boundary).
+/// Bounds memory on megabyte matches (e.g. `(?s).*`) while `locate_match` uses
+/// the prefix plus `range.len()` to locate truncated hits.
+const MAX_HIT_TEXT_BYTES: usize = 256;
+
 const ROW_H: f32 = 22.0;
 
 /// ScrollArea salt for the result list. Arrow-key scrolling reads the same id.
@@ -40,7 +49,8 @@ pub(crate) enum SearchOpen {
     Match {
         path: PathBuf,
         range: Range<usize>,
-        /// The bytes the match covered when it was found.
+        /// Prefix of the bytes the match covered when it was found (capped at
+        /// `MAX_HIT_TEXT_BYTES` on a UTF-8 boundary).
         text: String,
     },
 }
@@ -68,7 +78,8 @@ struct ContentHit {
     path: PathBuf,
     relative: String,
     range: Range<usize>,
-    /// The matched bytes. A later edit can move the range; the text stays.
+    /// Matched bytes, capped at `MAX_HIT_TEXT_BYTES` on a UTF-8 boundary. A
+    /// later edit can move the range; this prefix and `range.len()` locate it.
     text: String,
     preview: String,
 }
@@ -783,7 +794,7 @@ fn scan_contents(
         let mut hits = Vec::new();
         for range in found.into_iter().take(room) {
             let preview = preview(&doc, &range);
-            let text = doc.slice(range.clone()).into_owned();
+            let text = capped_match_text(&doc, &range);
             hits.push(ContentHit {
                 path: note.path.clone(),
                 relative: note.relative.clone(),
@@ -846,32 +857,49 @@ fn read_note(path: &Path) -> Option<Document> {
     Document::open(path).ok()
 }
 
-fn preview(doc: &Document, range: &Range<usize>) -> String {
-    let at = range.start.min(doc.len());
-    let line = doc.byte_to_line(at);
-    let span = doc.line_range(line);
-    let end = span.end.min(doc.len());
-    let start = span.start.min(end);
-    let text = doc.slice(start..end);
-    let text = text.as_ref();
-    const MAX: usize = 80;
-    let count = text.chars().count();
-    if count <= MAX {
-        return text.trim().to_string();
+fn capped_match_text(doc: &Document, range: &Range<usize>) -> String {
+    let end = range.end.min(doc.len());
+    let start = range.start.min(end);
+    let capped_end = if end - start > MAX_HIT_TEXT_BYTES {
+        doc.floor_char_boundary(start.saturating_add(MAX_HIT_TEXT_BYTES))
+            .max(start)
+    } else {
+        end
+    };
+    if !doc.is_char_boundary(start) || !doc.is_char_boundary(capped_end) {
+        return String::new();
     }
-    let local = text
-        .get(..at.saturating_sub(start))
-        .map(|prefix| prefix.chars().count())
-        .unwrap_or(0);
-    let from = local.saturating_sub(MAX / 2);
-    let snippet: String = text.chars().skip(from).take(MAX).collect();
-    let snippet = snippet.trim();
-    let mut out = String::new();
+    doc.slice(start..capped_end).into_owned()
+}
+
+fn preview(doc: &Document, range: &Range<usize>) -> String {
+    let rope = doc.rope();
+    let at = range.start.min(rope.len_bytes());
+    let line = rope.byte_to_line(at);
+    let line_start = rope.line_to_char(line);
+    let line_end = if line + 1 < rope.len_lines() {
+        rope.line_to_char(line + 1)
+            .saturating_sub(1)
+            .max(line_start)
+    } else {
+        rope.len_chars()
+    };
+    let count = line_end - line_start;
+    if count <= PREVIEW_MAX_CHARS {
+        let slice: Cow<'_, str> = rope.slice(line_start..line_end).into();
+        return slice.trim().to_string();
+    }
+    let local = rope.byte_to_char(at).clamp(line_start, line_end) - line_start;
+    let from = local.saturating_sub(PREVIEW_MAX_CHARS / 2);
+    let to = (from + PREVIEW_MAX_CHARS).min(count);
+    let window: Cow<'_, str> = rope.slice(line_start + from..line_start + to).into();
+    let snippet = window.trim();
+    let mut out = String::with_capacity(snippet.len() + 6);
     if from > 0 {
         out.push('…');
     }
     out.push_str(snippet);
-    if from + MAX < count {
+    if to < count {
         out.push('…');
     }
     out
@@ -1121,17 +1149,49 @@ fn hit_row(layout: &ListLayout, hit: usize) -> Option<usize> {
     }
 }
 
+fn rope_starts_with(rope: &Rope, range: Range<usize>, prefix: &str) -> bool {
+    if range.len() < prefix.len() {
+        return false;
+    }
+    let mut rest = prefix.as_bytes();
+    for chunk in rope.byte_slice(range).chunks() {
+        let n = chunk.len().min(rest.len());
+        if chunk.as_bytes()[..n] != rest[..n] {
+            return false;
+        }
+        rest = &rest[n..];
+        if rest.is_empty() {
+            return true;
+        }
+    }
+    rest.is_empty()
+}
+
+fn candidate_matches_hit(
+    doc: &Document,
+    candidate: &Range<usize>,
+    expected_len: usize,
+    text: &str,
+    truncated: bool,
+) -> bool {
+    let target_len = if truncated { expected_len } else { text.len() };
+    candidate.len() == target_len && rope_starts_with(doc.rope(), candidate.clone(), text)
+}
+
 fn locate_match(
     doc: &Document,
     finder: &Finder,
     range: Range<usize>,
     text: &str,
 ) -> Option<Range<usize>> {
+    let expected_len = range.len();
+    let truncated =
+        !text.is_empty() && expected_len > MAX_HIT_TEXT_BYTES && text.len() < expected_len;
     if range.end <= doc.len()
         && range.start <= range.end
         && doc.is_char_boundary(range.start)
         && doc.is_char_boundary(range.end)
-        && doc.slice(range.clone()).as_ref() == text
+        && candidate_matches_hit(doc, &range, expected_len, text, truncated)
         && finder.next(doc.rope(), range.start).as_ref() == Some(&range)
     {
         return Some(range);
@@ -1139,7 +1199,7 @@ fn locate_match(
     let mut best: Option<Range<usize>> = None;
     let mut best_dist = usize::MAX;
     for candidate in finder.first_matches(doc.rope(), MATCH_CAP) {
-        if doc.slice(candidate.clone()).as_ref() != text {
+        if !candidate_matches_hit(doc, &candidate, expected_len, text, truncated) {
             continue;
         }
         let dist = candidate.start.abs_diff(range.start);
@@ -1350,6 +1410,244 @@ mod tests {
         assert!(!doc.is_char_boundary(1));
         assert_eq!(locate_match(&doc, &finder, 1..7, "needle"), Some(5..11));
         assert_eq!(locate_match(&doc, &finder, 1..3, "missing"), None);
+    }
+
+    #[test]
+    fn preview_handles_short_and_long_lines_at_start_middle_and_end() {
+        assert_eq!(preview(&Document::from_text(""), &(0..0)), "");
+        assert_eq!(
+            preview(&Document::from_text("  hello world  \n"), &(2..7)),
+            "hello world"
+        );
+
+        let exact = "x".repeat(PREVIEW_MAX_CHARS);
+        let exact_doc = Document::from_text(&exact);
+        assert_eq!(preview(&exact_doc, &(0..1)), exact);
+
+        let one_over: String = (0..=PREVIEW_MAX_CHARS)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let one_over_doc = Document::from_text(&one_over);
+        assert_eq!(
+            preview(&one_over_doc, &(0..1)),
+            format!("{}…", &one_over[..PREVIEW_MAX_CHARS])
+        );
+        assert_eq!(
+            preview(
+                &one_over_doc,
+                &(PREVIEW_MAX_CHARS / 2..PREVIEW_MAX_CHARS / 2 + 1)
+            ),
+            format!("{}…", &one_over[..PREVIEW_MAX_CHARS])
+        );
+        assert_eq!(
+            preview(
+                &one_over_doc,
+                &(PREVIEW_MAX_CHARS / 2 + 1..PREVIEW_MAX_CHARS / 2 + 2)
+            ),
+            format!("…{}", &one_over[1..=PREVIEW_MAX_CHARS])
+        );
+
+        let pad = "p".repeat(100_000);
+        let huge_line = format!("START{pad}MIDDLE{pad}END\n");
+        let huge_doc = Document::from_text(&huge_line);
+
+        let at_start = preview(&huge_doc, &(0..5));
+        assert!(at_start.starts_with("START"));
+        assert!(!at_start.starts_with('…'));
+        assert!(at_start.ends_with('…'));
+        assert_eq!(at_start.chars().count(), PREVIEW_MAX_CHARS + 1);
+
+        let mid_pos = huge_line.find("MIDDLE").unwrap();
+        let at_mid = preview(&huge_doc, &(mid_pos..mid_pos + 6));
+        assert!(at_mid.starts_with('…'));
+        assert!(at_mid.ends_with('…'));
+        assert!(at_mid.contains("MIDDLE"));
+        assert_eq!(at_mid.chars().count(), PREVIEW_MAX_CHARS + 2);
+
+        let end_pos = huge_line.find("END").unwrap();
+        let at_end = preview(&huge_doc, &(end_pos..end_pos + 3));
+        assert!(at_end.starts_with('…'));
+        assert!(!at_end.ends_with('…'));
+        assert!(at_end.ends_with("END"));
+
+        let nl_pos = huge_line.len() - 1;
+        let at_nl = preview(&huge_doc, &(nl_pos..nl_pos + 1));
+        assert!(at_nl.starts_with('…'));
+        assert!(!at_nl.ends_with('…'));
+        assert!(at_nl.ends_with("END"));
+    }
+
+    #[test]
+    fn preview_respects_multibyte_unicode_boundaries() {
+        let left = "é漢🎉".repeat(30); // 90 chars
+        let right = "🎉漢é".repeat(30); // 90 chars
+        let line = format!("{left}🎯{right}\n");
+        let doc = Document::from_text(&line);
+        let target = line.find('🎯').unwrap();
+
+        let start = preview(&doc, &(0..2));
+        assert!(!start.starts_with('…'));
+        assert!(start.ends_with('…'));
+        assert_eq!(start.chars().count(), PREVIEW_MAX_CHARS + 1);
+
+        let mid = preview(&doc, &(target..target + '🎯'.len_utf8()));
+        assert!(mid.starts_with('…'));
+        assert!(mid.ends_with('…'));
+        assert!(mid.contains('🎯'));
+        assert_eq!(mid.chars().count(), PREVIEW_MAX_CHARS + 2);
+
+        let tail_start = line.len() - 1 - 'é'.len_utf8();
+        let end = preview(&doc, &(tail_start..line.len() - 1));
+        assert!(end.starts_with('…'));
+        assert!(!end.ends_with('…'));
+        assert!(end.ends_with('é'));
+
+        // Mid-UTF-8 synthetic offset must not panic.
+        assert!(!doc.is_char_boundary(1));
+        let mid_char = preview(&doc, &(1..2));
+        assert!(!mid_char.starts_with('…'));
+        assert!(mid_char.ends_with('…'));
+    }
+
+    #[test]
+    fn preview_and_hit_text_handle_multiline_and_huge_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let multiline_body = format!("BEGIN {}\nsecond line\nthird line END\n", "m".repeat(120));
+        let emoji_body = format!("a{}", "🎉".repeat(200)); // 1 + 800 bytes; cap 256 falls mid-emoji
+        let exact_body = "z".repeat(MAX_HIT_TEXT_BYTES);
+
+        fs::write(dir.path().join("multi.md"), &multiline_body).unwrap();
+        fs::write(dir.path().join("emoji.md"), &emoji_body).unwrap();
+        fs::write(dir.path().join("exact.md"), &exact_body).unwrap();
+
+        let notes = walk_notes(dir.path(), false, None).unwrap();
+        let regex_opts = SearchOptions {
+            case_sensitive: true,
+            regex: true,
+        };
+
+        let multi_finder = Finder::compile(r"(?s)BEGIN.*END", regex_opts).unwrap();
+        let multi = content_hits(&notes, &multi_finder, 10, &|| false).unwrap();
+        assert_eq!(multi.hits.len(), 1);
+        let hit = &multi.hits[0];
+        assert!(!hit.preview.contains('\n'));
+        assert!(hit.preview.starts_with("BEGIN"));
+        assert!(hit.preview.ends_with('…'));
+        assert_eq!(hit.preview.chars().count(), PREVIEW_MAX_CHARS + 1);
+        assert_eq!(hit.range.len(), multiline_body.len() - 1);
+        assert!(hit.text.len() <= MAX_HIT_TEXT_BYTES);
+
+        let all_finder = Finder::compile(r"(?s).+", regex_opts).unwrap();
+        let emoji_notes: Vec<_> = notes
+            .iter()
+            .filter(|n| n.name == "emoji.md")
+            .cloned()
+            .collect();
+        let emoji = content_hits(&emoji_notes, &all_finder, 10, &|| false).unwrap();
+        assert_eq!(emoji.hits.len(), 1);
+        let hit = &emoji.hits[0];
+        assert_eq!(hit.range, 0..emoji_body.len());
+        // 1 byte 'a' + 63 four-byte emoji = 253 bytes (floored before the 64th emoji at 253..257).
+        assert_eq!(hit.text.len(), 253);
+        assert!(emoji_body.starts_with(&hit.text));
+
+        let exact_notes: Vec<_> = notes
+            .iter()
+            .filter(|n| n.name == "exact.md")
+            .cloned()
+            .collect();
+        let exact = content_hits(&exact_notes, &all_finder, 10, &|| false).unwrap();
+        assert_eq!(exact.hits.len(), 1);
+        assert_eq!(exact.hits[0].text.len(), MAX_HIT_TEXT_BYTES);
+        assert_eq!(exact.hits[0].text, exact_body);
+    }
+
+    #[test]
+    fn locate_match_works_with_truncated_huge_match_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = format!("BEGIN-{}-END", "🎉x".repeat(400)); // > 2000 bytes, spans rope chunks
+        let original = format!("header\n{payload}\ntrailer\n");
+        fs::write(dir.path().join("big.md"), &original).unwrap();
+
+        let notes = walk_notes(dir.path(), false, None).unwrap();
+        let finder = Finder::compile(
+            r"(?s)BEGIN-.*?-END",
+            SearchOptions {
+                case_sensitive: true,
+                regex: true,
+            },
+        )
+        .unwrap();
+        let found = content_hits(&notes, &finder, 10, &|| false).unwrap();
+        assert_eq!(found.hits.len(), 1);
+        let hit = &found.hits[0];
+        assert!(hit.text.len() <= MAX_HIT_TEXT_BYTES);
+        assert!(hit.text.len() < hit.range.len());
+
+        // Unchanged document locates the full original range.
+        let doc = Document::from_text(&original);
+        assert_eq!(
+            locate_match(&doc, &finder, hit.range.clone(), &hit.text),
+            Some(hit.range.clone())
+        );
+
+        // Inserted text before the match shifts it; locate_match finds the shifted full range.
+        let prefix = "inserted line\n";
+        let moved = Document::from_text(&format!("{prefix}{original}"));
+        let expected_moved = (hit.range.start + prefix.len())..(hit.range.end + prefix.len());
+        assert_eq!(
+            locate_match(&moved, &finder, hit.range.clone(), &hit.text),
+            Some(expected_moved)
+        );
+
+        // Length change inside the huge match drops it instead of selecting a different span.
+        let shortened = Document::from_text(&original.replacen("🎉x", "🎉", 1));
+        assert_eq!(
+            locate_match(&shortened, &finder, hit.range.clone(), &hit.text),
+            None
+        );
+
+        // Prefix change of identical length also drops it.
+        let reworded = Document::from_text(&original.replacen("BEGIN-🎉", "BEGIN-Z", 1));
+        assert_eq!(
+            locate_match(&reworded, &finder, hit.range.clone(), &hit.text),
+            None
+        );
+
+        // Distinguishes a truncated match from a shorter match with the same prefix.
+        let shared = "a".repeat(MAX_HIT_TEXT_BYTES);
+        let two = Document::from_text(&format!("{shared}\n{shared}bbbb\n"));
+        let word_finder = Finder::compile(
+            r"a+b*",
+            SearchOptions {
+                case_sensitive: true,
+                regex: true,
+            },
+        )
+        .unwrap();
+        let short_range = 0..MAX_HIT_TEXT_BYTES;
+        let long_start = MAX_HIT_TEXT_BYTES + 1;
+        let long_range = long_start..(long_start + MAX_HIT_TEXT_BYTES + 4);
+        assert_eq!(
+            locate_match(&two, &word_finder, short_range.clone(), &shared),
+            Some(short_range)
+        );
+        assert_eq!(
+            locate_match(&two, &word_finder, long_range.clone(), &shared),
+            Some(long_range)
+        );
+    }
+
+    #[test]
+    fn preview_and_capped_text_handle_edge_ranges() {
+        let doc = Document::from_text("hello\n");
+        assert_eq!(preview(&doc, &(6..6)), "");
+        assert_eq!(preview(&doc, &(999..1200)), "");
+        assert_eq!(capped_match_text(&doc, &(999..1200)), "");
+
+        let utf8 = Document::from_text("éé");
+        assert!(!utf8.is_char_boundary(1));
+        assert_eq!(capped_match_text(&utf8, &(1..3)), "");
     }
 }
 
