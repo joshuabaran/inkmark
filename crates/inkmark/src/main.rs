@@ -6293,7 +6293,9 @@ impl App {
                     };
                     live.show(ui, doc, Some(parse), Some(changes.changes()));
                 });
-                self.update_active_changes(&ctx);
+                if self.tab().doc.epoch() != self.tab().changes.epoch() {
+                    self.update_active_changes(&ctx);
+                }
                 let hit_half = layout::SPLIT_HIT / 2.0;
                 let hit = Rect::from_min_max(
                     pos2(mid - hit_half, rect.top()),
