@@ -258,7 +258,7 @@ mod core {
     #[derive(Clone, Debug, PartialEq)]
     pub struct PreparedPrint {
         pub page: PageSpec,
-        pub token: Option<u32>,
+        pub token: u32,
     }
 
     /// Error returned by a [`PrintPortal`] implementation.
@@ -382,12 +382,7 @@ mod core {
             output_basename: Option<&str>,
         ) -> Result<PreparedPrint, PortalError>;
 
-        fn print(
-            &mut self,
-            title: &str,
-            pdf_bytes: &[u8],
-            token: Option<u32>,
-        ) -> Result<(), PortalError>;
+        fn print(&mut self, title: &str, pdf_bytes: &[u8], token: u32) -> Result<(), PortalError>;
     }
 
     /// Runs the two-step portal print workflow: negotiate page setup via
@@ -594,23 +589,16 @@ mod portal {
                     .call("PreparePrint", &("", title, settings, page_setup, options))
             })?;
 
-            Ok(parse_prepare_print_results(&results))
+            parse_prepare_print_results(&results)
         }
 
-        fn print(
-            &mut self,
-            title: &str,
-            pdf_bytes: &[u8],
-            token: Option<u32>,
-        ) -> Result<(), PortalError> {
+        fn print(&mut self, title: &str, pdf_bytes: &[u8], token: u32) -> Result<(), PortalError> {
             let fd = pdf_to_readonly_fd(pdf_bytes)?;
             let call_result = self.call_portal_request(PortalPhase::Print, |handle_token| {
                 let mut options: HashMap<&str, Value<'_>> = HashMap::new();
                 options.insert("handle_token", Value::from(handle_token));
                 options.insert("modal", Value::from(true));
-                if let Some(tok) = token {
-                    options.insert("token", Value::from(tok));
-                }
+                options.insert("token", Value::from(token));
                 if self.version >= 3 {
                     options.insert("supported_output_file_formats", Value::from(vec!["pdf"]));
                 }
@@ -665,8 +653,12 @@ mod portal {
 
     pub(super) fn parse_prepare_print_results(
         results: &HashMap<String, OwnedValue>,
-    ) -> PreparedPrint {
-        let token = results.get("token").and_then(value_as_u32);
+    ) -> Result<PreparedPrint, PortalError> {
+        let token = results.get("token").and_then(value_as_u32).ok_or_else(|| {
+            PortalError::Failed(
+                "Print portal PreparePrint response missing valid uint32 token".to_owned(),
+            )
+        })?;
         let mut setup = PortalPageSetup::default();
 
         if let Some(page_setup) = results.get("page-setup").and_then(value_as_dict) {
@@ -699,10 +691,10 @@ mod portal {
             }
         }
 
-        PreparedPrint {
+        Ok(PreparedPrint {
             page: setup.to_page_spec(),
             token,
-        }
+        })
     }
 
     fn unwrap_value<'a>(mut value: &'a Value<'a>) -> &'a Value<'a> {
@@ -777,7 +769,7 @@ mod portal {
         file.write_all(pdf_bytes)?;
         file.seek(SeekFrom::Start(0))?;
         let seals = SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL;
-        let _ = rustix::fs::fcntl_add_seals(&file, seals);
+        rustix::fs::fcntl_add_seals(&file, seals)?;
         let proc_path = format!("/proc/self/fd/{}", file.as_raw_fd());
         match File::open(proc_path) {
             Ok(readonly) => Ok(OwnedFd::from(readonly)),
@@ -785,7 +777,7 @@ mod portal {
         }
     }
 
-    fn pdf_to_unlinked_temp_fd(pdf_bytes: &[u8]) -> Result<OwnedFd, PortalError> {
+    pub(super) fn pdf_to_unlinked_temp_fd(pdf_bytes: &[u8]) -> Result<OwnedFd, PortalError> {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
         for _ in 0..32 {
@@ -1121,7 +1113,7 @@ mod tests {
         prepare_result: Option<Result<PreparedPrint, PortalError>>,
         print_result: Result<(), PortalError>,
         prepare_calls: Vec<(String, Option<String>)>,
-        print_calls: Vec<(String, Vec<u8>, Option<u32>)>,
+        print_calls: Vec<(String, Vec<u8>, u32)>,
     }
 
     impl PrintPortal for FakePortal {
@@ -1137,12 +1129,7 @@ mod tests {
                 .expect("prepare_result already consumed")
         }
 
-        fn print(
-            &mut self,
-            title: &str,
-            pdf_bytes: &[u8],
-            token: Option<u32>,
-        ) -> Result<(), PortalError> {
+        fn print(&mut self, title: &str, pdf_bytes: &[u8], token: u32) -> Result<(), PortalError> {
             self.print_calls
                 .push((title.to_owned(), pdf_bytes.to_vec(), token));
             self.print_result.clone()
@@ -1194,7 +1181,7 @@ mod tests {
         let mut portal = FakePortal {
             prepare_result: Some(Ok(PreparedPrint {
                 page: landscape_page,
-                token: Some(42),
+                token: 42,
             })),
             print_result: Ok(()),
             prepare_calls: Vec::new(),
@@ -1210,7 +1197,7 @@ mod tests {
         assert_eq!(portal.print_calls.len(), 1);
         let (title, pdf_bytes, token) = &portal.print_calls[0];
         assert_eq!(title, "Print notes.md");
-        assert_eq!(*token, Some(42));
+        assert_eq!(*token, 42);
         assert!(pdf_bytes.starts_with(b"%PDF-"), "missing PDF header");
 
         let (w, h) = extract_pdf_media_box(pdf_bytes).expect("MediaBox in generated PDF");
@@ -1265,7 +1252,7 @@ mod tests {
         let mut print_fail = FakePortal {
             prepare_result: Some(Ok(PreparedPrint {
                 page: PageSpec::letter(),
-                token: Some(9),
+                token: 9,
             })),
             print_result: Err(PortalError::Failed("spooler error".to_owned())),
             prepare_calls: Vec::new(),
@@ -1303,8 +1290,8 @@ mod tests {
             OwnedValue::try_from(Value::from(page_setup)).unwrap(),
         );
 
-        let parsed = portal::parse_prepare_print_results(&results);
-        assert_eq!(parsed.token, Some(77));
+        let parsed = portal::parse_prepare_print_results(&results).expect("valid prepare results");
+        assert_eq!(parsed.token, 77);
         assert!((parsed.page.width_pt - 297.0 * MM_TO_PT).abs() < 0.01);
         assert!((parsed.page.height_pt - 210.0 * MM_TO_PT).abs() < 0.01);
         assert!((parsed.page.margin_top_pt - 25.0 * MM_TO_PT).abs() < 0.01);
@@ -1330,24 +1317,85 @@ mod tests {
             OwnedValue::try_from(Value::from("iso_a5")).unwrap(),
         );
         let mut fallback_results: HashMap<String, OwnedValue> = HashMap::new();
+        fallback_results.insert("token".to_owned(), OwnedValue::from(88u32));
         fallback_results.insert(
             "settings".to_owned(),
             OwnedValue::try_from(Value::from(settings)).unwrap(),
         );
-        let fallback = portal::parse_prepare_print_results(&fallback_results);
-        assert_eq!(fallback.token, None);
+        let fallback =
+            portal::parse_prepare_print_results(&fallback_results).expect("valid settings results");
+        assert_eq!(fallback.token, 88);
         assert!((fallback.page.width_pt - 148.0 * MM_TO_PT).abs() < 0.01);
         assert!((fallback.page.height_pt - 210.0 * MM_TO_PT).abs() < 0.01);
 
-        let mut malformed: HashMap<String, OwnedValue> = HashMap::new();
-        malformed.insert(
+        let mut malformed_setup: HashMap<String, OwnedValue> = HashMap::new();
+        malformed_setup.insert("token".to_owned(), OwnedValue::from(99u32));
+        malformed_setup.insert("page-setup".to_owned(), OwnedValue::from(123u32));
+        let safe =
+            portal::parse_prepare_print_results(&malformed_setup).expect("valid token fallback");
+        assert_eq!(safe.token, 99);
+        assert_eq!(safe.page, PageSpec::letter());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_prepare_print_results_rejects_missing_or_wrong_type_token_without_printing() {
+        use std::collections::HashMap;
+        use zbus::zvariant::{OwnedValue, Value};
+
+        let mut missing_token: HashMap<String, OwnedValue> = HashMap::new();
+        let mut page_setup: HashMap<String, OwnedValue> = HashMap::new();
+        page_setup.insert("Width".to_owned(), OwnedValue::from(210.0f64));
+        page_setup.insert("Height".to_owned(), OwnedValue::from(297.0f64));
+        missing_token.insert(
+            "page-setup".to_owned(),
+            OwnedValue::try_from(Value::from(page_setup)).unwrap(),
+        );
+
+        let missing_err = portal::parse_prepare_print_results(&missing_token);
+        assert!(
+            matches!(missing_err, Err(PortalError::Failed(_))),
+            "expected Failed when PreparePrint omits token, got {missing_err:?}"
+        );
+        let mut missing_portal = FakePortal {
+            prepare_result: Some(missing_err),
+            print_result: Ok(()),
+            prepare_calls: Vec::new(),
+            print_calls: Vec::new(),
+        };
+        assert!(matches!(
+            run_print_job(&mut missing_portal, &sample_job()),
+            PrintOutcome::Failed(_)
+        ));
+        assert!(
+            missing_portal.print_calls.is_empty(),
+            "Print must not be called when PreparePrint omits token"
+        );
+
+        let mut wrong_type_token: HashMap<String, OwnedValue> = HashMap::new();
+        wrong_type_token.insert(
             "token".to_owned(),
             OwnedValue::try_from(Value::from("not-a-u32")).unwrap(),
         );
-        malformed.insert("page-setup".to_owned(), OwnedValue::from(123u32));
-        let safe = portal::parse_prepare_print_results(&malformed);
-        assert_eq!(safe.token, None);
-        assert_eq!(safe.page, PageSpec::letter());
+        let wrong_type_err = portal::parse_prepare_print_results(&wrong_type_token);
+        assert!(
+            matches!(wrong_type_err, Err(PortalError::Failed(_))),
+            "expected Failed when PreparePrint token has wrong type, got {wrong_type_err:?}"
+        );
+        let mut wrong_type_portal = FakePortal {
+            prepare_result: Some(wrong_type_err),
+            print_result: Ok(()),
+            prepare_calls: Vec::new(),
+            print_calls: Vec::new(),
+        };
+        assert!(matches!(
+            run_print_job(&mut wrong_type_portal, &sample_job()),
+            PrintOutcome::Failed(_)
+        ));
+        assert!(
+            wrong_type_portal.print_calls.is_empty(),
+            "Print must not be called when PreparePrint token has wrong type"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1369,6 +1417,34 @@ mod tests {
         assert!(
             write_err.is_err(),
             "writes to readonly print FD must fail, got {write_err:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pdf_to_unlinked_temp_fd_reads_exact_bytes_from_start_and_rejects_writes() {
+        use std::fs::File;
+        use std::io::{Read, Seek, Write};
+
+        let payload = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+        let fd = portal::pdf_to_unlinked_temp_fd(payload).expect("create unlinked temp fd");
+        let mut file = File::from(fd);
+
+        assert_eq!(
+            file.stream_position().expect("query initial offset"),
+            0,
+            "temp print FD must start at offset 0"
+        );
+
+        let mut read_back = Vec::new();
+        file.read_to_end(&mut read_back)
+            .expect("read temp print FD from offset 0");
+        assert_eq!(read_back, payload);
+
+        let write_err = file.write(b"mutated");
+        assert!(
+            write_err.is_err(),
+            "writes to unlinked temp print FD must fail, got {write_err:?}"
         );
     }
 }
