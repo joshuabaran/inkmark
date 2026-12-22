@@ -77,9 +77,9 @@ impl Split {
         );
         let mut out = self.ctx.run_ui(input, |ui| {
             if code {
-                code_view.show(ui, doc, Some(parse));
+                code_view.show(ui, doc, Some(parse), None);
             } else {
-                live.show(ui, doc, Some(parse));
+                live.show(ui, doc, Some(parse), None);
             }
         });
         out.textures_delta.clear();
@@ -108,10 +108,10 @@ impl Split {
             let left = Rect::from_min_max(SCREEN.min, pos2(LIVE_X, SCREEN.bottom()));
             let right = Rect::from_min_max(pos2(LIVE_X, 0.0), SCREEN.max);
             ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-                code.show(ui, doc, Some(parse));
+                code.show(ui, doc, Some(parse), None);
             });
             ui.scope_builder(UiBuilder::new().max_rect(right), |ui| {
-                live.show(ui, doc, Some(parse));
+                live.show(ui, doc, Some(parse), None);
             });
         });
         out.textures_delta.clear();

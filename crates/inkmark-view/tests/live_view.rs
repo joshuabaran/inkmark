@@ -7,10 +7,10 @@ use egui::{
     Event, FullOutput, Id, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand,
     PointerButton, Pos2, RawInput, Rect, TouchPhase, pos2, vec2,
 };
-use inkmark_buffer::{Document, Edit, EditKind, Selection};
+use inkmark_buffer::{Document, Edit, EditKind, LineChanges, Selection, diff_str};
 use inkmark_minimap::Minimap;
 use inkmark_parse::{ParseState, PulldownParser};
-use inkmark_view::{LiveView, ScrollPos};
+use inkmark_view::{LiveView, ScrollPos, theme};
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(800.0, 600.0));
 
@@ -19,6 +19,7 @@ struct Harness {
     view: LiveView,
     doc: Document,
     parse: ParseState,
+    changes: Option<LineChanges>,
     time: f64,
     screen: Rect,
 }
@@ -37,6 +38,7 @@ impl Harness {
             ctx,
             doc,
             parse,
+            changes: None,
             time: 0.0,
             screen,
         };
@@ -58,9 +60,14 @@ impl Harness {
             events,
             ..Default::default()
         };
-        let (view, doc, parse) = (&mut self.view, &mut self.doc, &mut self.parse);
+        let (view, doc, parse, changes) = (
+            &mut self.view,
+            &mut self.doc,
+            &mut self.parse,
+            self.changes.as_ref(),
+        );
         let mut out = self.ctx.run_ui(input, |ui| {
-            view.show(ui, doc, Some(parse));
+            view.show(ui, doc, Some(parse), changes);
         });
         out.textures_delta.clear();
         out
@@ -254,6 +261,7 @@ fn image_paragraphs_show_the_loaded_image() {
         ctx,
         doc,
         parse,
+        changes: None,
         time: 0.0,
         screen: SCREEN,
     };
@@ -348,6 +356,7 @@ fn arrow_down_past_trailing_tall_image_without_newline_does_not_oscillate() {
         ctx,
         doc,
         parse,
+        changes: None,
         time: 0.0,
         screen: SCREEN,
     };
@@ -932,4 +941,91 @@ fn page_up_in_a_block_taller_than_the_view_stays_on_the_real_row() {
         "a page up inside the block: {expected}"
     );
     assert_eq!(key_after_rebuild(&src, at, Key::PageUp), expected);
+}
+
+fn count_gutter_shapes(
+    shapes: &[egui::epaint::ClippedShape],
+    theme: &theme::Theme,
+) -> (usize, usize, usize) {
+    let mut added = 0;
+    let mut modified = 0;
+    let mut deleted = 0;
+    fn walk(
+        shape: &egui::Shape,
+        theme: &theme::Theme,
+        added: &mut usize,
+        modified: &mut usize,
+        deleted: &mut usize,
+    ) {
+        match shape {
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, theme, added, modified, deleted);
+                }
+            }
+            egui::Shape::Rect(r) => {
+                if (r.rect.width() - 3.0).abs() < 0.1 {
+                    if r.fill == theme.change_added {
+                        *added += 1;
+                    } else if r.fill == theme.change_modified {
+                        *modified += 1;
+                    }
+                }
+            }
+            egui::Shape::Path(p)
+                if p.closed && p.points.len() == 3 && p.fill == theme.change_deleted =>
+            {
+                *deleted += 1;
+            }
+            _ => {}
+        }
+    }
+    for cs in shapes {
+        walk(&cs.shape, theme, &mut added, &mut modified, &mut deleted);
+    }
+    (added, modified, deleted)
+}
+
+#[test]
+fn live_gutter_paints_added_modified_deleted_and_unchanged_blocks() {
+    // Unchanged document paints zero change marks.
+    let mut h = Harness::new("# Title\n\nParagraph one.\n");
+    h.changes = Some(diff_str(
+        "# Title\n\nParagraph one.\n",
+        "# Title\n\nParagraph one.\n",
+    ));
+    let t = theme::current(&h.ctx);
+    let out = h.frame(vec![]);
+    assert_eq!(count_gutter_shapes(&out.shapes, &t), (0, 0, 0));
+
+    // Added paragraph (all lines added -> 1 Added bar on the paragraph leaf).
+    let base = "# Title\n\nFirst para.\n";
+    let added_doc = "# Title\n\nFirst para.\n\nNew line 1\nNew line 2\n";
+    let mut h = Harness::new(added_doc);
+    h.changes = Some(diff_str(base, added_doc));
+    let t = theme::current(&h.ctx);
+    let out = h.frame(vec![]);
+    let (added, modified, deleted) = count_gutter_shapes(&out.shapes, &t);
+    // Blank line between paragraphs + new 2-line paragraph leaf both Added.
+    assert!(added >= 1, "expected added marks, got {added}");
+    assert_eq!(modified, 0);
+    assert_eq!(deleted, 0);
+
+    // Multi-line paragraph where one line is unchanged and one is added summarizes as Modified.
+    let base = "line one\n";
+    let cur = "line one\nline two\n";
+    let mut h = Harness::new(cur);
+    h.changes = Some(diff_str(base, cur));
+    let t = theme::current(&h.ctx);
+    let out = h.frame(vec![]);
+    assert_eq!(count_gutter_shapes(&out.shapes, &t), (0, 1, 0));
+
+    // Pure deletions above and below a heading paint deleted triangles.
+    let base = "removed top\n\n# Keep\n\nremoved bottom\n";
+    let cur = "# Keep\n";
+    let mut h = Harness::new(cur);
+    h.changes = Some(diff_str(base, cur));
+    let t = theme::current(&h.ctx);
+    let out = h.frame(vec![]);
+    assert_eq!(count_gutter_shapes(&out.shapes, &t), (0, 0, 2));
 }

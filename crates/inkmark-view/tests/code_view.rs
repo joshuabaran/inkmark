@@ -4,10 +4,10 @@ use egui::{
     Event, FullOutput, Id, ImeEvent, Key, Modifiers, MouseWheelSource, MouseWheelUnit,
     OutputCommand, PointerButton, Pos2, RawInput, Rect, TouchPhase, pos2, vec2,
 };
-use inkmark_buffer::{Document, Edit, EditKind, Selection};
+use inkmark_buffer::{Document, Edit, EditKind, LineChanges, Selection, diff_str};
 use inkmark_minimap::Minimap;
 use inkmark_parse::{BlockKind, GfmParser, ParseState, PulldownParser};
-use inkmark_view::{CodeView, ScrollPos};
+use inkmark_view::{CodeView, ScrollPos, theme};
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(800.0, 600.0));
 
@@ -16,6 +16,7 @@ struct Harness {
     view: CodeView,
     doc: Document,
     parse: Option<ParseState>,
+    changes: Option<LineChanges>,
     time: f64,
 }
 
@@ -28,6 +29,7 @@ impl Harness {
             view,
             doc: Document::from_text(text),
             parse: None,
+            changes: None,
             time: 0.0,
         };
         h.view.request_focus(&h.ctx);
@@ -44,9 +46,14 @@ impl Harness {
             events,
             ..Default::default()
         };
-        let (view, doc, parse) = (&mut self.view, &mut self.doc, &mut self.parse);
+        let (view, doc, parse, changes) = (
+            &mut self.view,
+            &mut self.doc,
+            &mut self.parse,
+            self.changes.as_ref(),
+        );
         let mut out = self.ctx.run_ui(input, |ui| {
-            view.show(ui, doc, parse.as_mut());
+            view.show(ui, doc, parse.as_mut(), changes);
         });
         // No renderer here to apply texture uploads; egui asserts they're handled.
         out.textures_delta.clear();
@@ -1086,4 +1093,94 @@ fn read_only_hides_fold_markers_and_ignores_gutter_clicks() {
         h.view.hidden_ranges().is_empty(),
         "clicking gutter in read-only mode must not fold"
     );
+}
+
+fn count_gutter_shapes(
+    shapes: &[egui::epaint::ClippedShape],
+    theme: &theme::Theme,
+) -> (usize, usize, usize) {
+    let mut added = 0;
+    let mut modified = 0;
+    let mut deleted = 0;
+    fn walk(
+        shape: &egui::Shape,
+        theme: &theme::Theme,
+        added: &mut usize,
+        modified: &mut usize,
+        deleted: &mut usize,
+    ) {
+        match shape {
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, theme, added, modified, deleted);
+                }
+            }
+            egui::Shape::Rect(r) => {
+                if (r.rect.width() - 3.0).abs() < 0.1 {
+                    if r.fill == theme.change_added {
+                        *added += 1;
+                    } else if r.fill == theme.change_modified {
+                        *modified += 1;
+                    }
+                }
+            }
+            egui::Shape::Path(p)
+                if p.closed && p.points.len() == 3 && p.fill == theme.change_deleted =>
+            {
+                *deleted += 1;
+            }
+            _ => {}
+        }
+    }
+    for cs in shapes {
+        walk(&cs.shape, theme, &mut added, &mut modified, &mut deleted);
+    }
+    (added, modified, deleted)
+}
+
+#[test]
+fn gutter_paints_added_modified_deleted_combined_folded_and_unchanged() {
+    // Unchanged document paints zero change marks.
+    let mut h = Harness::new("one\ntwo\nthree\n");
+    h.changes = Some(diff_str("one\ntwo\nthree\n", "one\ntwo\nthree\n"));
+    let t = theme::current(&h.ctx);
+    let out = h.frame(vec![]);
+    assert_eq!(count_gutter_shapes(&out.shapes, &t), (0, 0, 0));
+
+    // Added, modified, deleted above, deleted below, and combined mod+deleted.
+    let baseline = "del_top\nkeep\nold1\nold2\nold_mid\nold_tail\n";
+    let current = "keep\nMOD\nnew_added\nold_tail\n";
+    let mut h = Harness::new(current);
+    h.changes = Some(diff_str(baseline, current));
+    let t = theme::current(&h.ctx);
+    let out = h.frame(vec![]);
+    let (added, modified, deleted) = count_gutter_shapes(&out.shapes, &t);
+    // line 0: deleted_above; line 1: Modified; line 2: Modified + deleted_below (3 old -> 2 new: old1,old2,old_mid -> MOD,new_added).
+    assert_eq!(added, 0);
+    assert_eq!(modified, 2);
+    assert_eq!(deleted, 2);
+
+    // Pure additions paint added bars.
+    let mut h = Harness::new("a\nadded1\nadded2\nb\n");
+    h.changes = Some(diff_str("a\nb\n", "a\nadded1\nadded2\nb\n"));
+    let t = theme::current(&h.ctx);
+    let out = h.frame(vec![]);
+    assert_eq!(count_gutter_shapes(&out.shapes, &t), (2, 0, 0));
+
+    // Folded heading summarizes hidden body changes onto the heading line.
+    let mut h = Harness::new("# Heading\nchanged body\nfooter\n");
+    settle_parse(&mut h);
+    h.changes = Some(diff_str(
+        "# Heading\noriginal body\nfooter\n",
+        "# Heading\nchanged body\nfooter\n",
+    ));
+    let t = theme::current(&h.ctx);
+    let unfolded = h.frame(vec![]);
+    assert_eq!(count_gutter_shapes(&unfolded.shapes, &t), (0, 1, 0));
+
+    // Fold the heading: line 1 is hidden, heading line 0 summarizes 0..=2 as Modified.
+    h.click(pos2(4.0, 10.0));
+    let folded = h.frame(vec![]);
+    assert!(!h.view.hidden_ranges().is_empty());
+    assert_eq!(count_gutter_shapes(&folded.shapes, &t), (0, 1, 0));
 }
