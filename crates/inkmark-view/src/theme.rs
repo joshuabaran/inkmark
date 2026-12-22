@@ -66,6 +66,11 @@ pub struct Theme {
     pub mini_viewport_hover: Color32,
     pub mini_viewport_edge: Color32,
 
+    // Change marks (gutter).
+    pub change_added: Color32,
+    pub change_modified: Color32,
+    pub change_deleted: Color32,
+
     // Sidebar and chrome.
     /// The open file's row in the sidebar (the selected row uses `selection`).
     pub current_row: Color32,
@@ -120,6 +125,9 @@ impl Theme {
             mini_viewport: Color32::from_rgba_premultiplied(18, 18, 18, 18),
             mini_viewport_hover: Color32::from_rgba_premultiplied(30, 30, 30, 30),
             mini_viewport_edge: Color32::from_rgba_premultiplied(40, 40, 40, 40),
+            change_added: Color32::from_rgb(115, 195, 115),
+            change_modified: Color32::from_rgb(225, 190, 100),
+            change_deleted: Color32::from_rgb(235, 115, 105),
             current_row: Color32::from_rgb(32, 40, 54),
             divider: Color32::from_gray(40),
             error: Color32::from_rgb(255, 140, 120),
@@ -171,6 +179,9 @@ impl Theme {
             mini_viewport: Color32::from_rgba_unmultiplied(0, 0, 0, 14),
             mini_viewport_hover: Color32::from_rgba_unmultiplied(0, 0, 0, 24),
             mini_viewport_edge: Color32::from_rgba_unmultiplied(0, 0, 0, 40),
+            change_added: Color32::from_rgb(40, 135, 55),
+            change_modified: Color32::from_rgb(175, 115, 10),
+            change_deleted: Color32::from_rgb(195, 50, 40),
             current_row: Color32::from_rgb(226, 233, 245),
             divider: Color32::from_gray(218),
             error: Color32::from_rgb(185, 45, 35),
@@ -495,6 +506,9 @@ impl Theme {
             mini_viewport: fg.gamma_multiply(0.07),
             mini_viewport_hover: fg.gamma_multiply(0.12),
             mini_viewport_edge: fg.gamma_multiply(0.2),
+            change_added: readable(green, 3.0),
+            change_modified: readable(yellow, 3.0),
+            change_deleted: readable(pick(p.red, base.change_deleted), 3.0),
             current_row: tint(accent, 0.15),
             divider: shade(0.15),
             error: readable(pick(p.red, base.error), 4.5),
@@ -608,6 +622,9 @@ mod tests {
             ("syn_function", t.syn_function, 4.5),
             ("syn_property", t.syn_property, 4.5),
             ("syn_punctuation", t.syn_punctuation, 3.0),
+            ("change_added", t.change_added, 3.0),
+            ("change_modified", t.change_modified, 3.0),
+            ("change_deleted", t.change_deleted, 3.0),
         ];
         let mut failures = Vec::new();
         for (name, color, min) in roles {

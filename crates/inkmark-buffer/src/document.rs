@@ -68,6 +68,10 @@ impl SaveSnapshot {
         self.token
     }
 
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
+
     /// Writes the snapshot atomically to disk and returns the receipt to pass
     /// back to [`Document::commit_save`] on the UI thread.
     pub fn write(self) -> io::Result<SaveReceipt> {
