@@ -10,7 +10,7 @@ use egui::{
     Align2, CursorIcon, Event, FontId, IMEPurpose, Id, ImeEvent, Key, Modifiers, Pos2, Rect,
     Response, Sense, Ui, pos2, vec2,
 };
-use inkmark_buffer::{Bias, Change, Document, Edit, EditKind, Selection};
+use inkmark_buffer::{Bias, Change, Document, Edit, EditKind, LineChanges, Selection};
 use inkmark_parse::{ParseOutput, ParseState};
 use inkmark_text::{
     GlyphMeshes, LineGeometry, RichLine, ScrollAnchor, SharedFonts, TextConfig, TextRenderer,
@@ -34,6 +34,7 @@ use crate::theme::{self, Theme};
 const MAX_SYNTAX_STATE_LINES: usize = 20_000;
 
 const PADDING: f32 = 12.0;
+const GUTTER_WIDTH: f32 = 16.0;
 const CARET_WIDTH: f32 = 2.0;
 /// Width of the highlight drawn for a selected newline.
 const NEWLINE_WIDTH: f32 = 6.0;
@@ -493,6 +494,7 @@ impl CodeView {
         ui: &mut Ui,
         doc: &mut Document,
         mut parse: Option<&mut ParseState>,
+        changes: Option<&LineChanges>,
     ) -> Response {
         self.theme = theme::current(ui.ctx());
         let rect = ui.available_rect_before_wrap();
@@ -505,7 +507,7 @@ impl CodeView {
         };
         let frame = Frame {
             rect,
-            text_left: rect.left() + PADDING,
+            text_left: rect.left() + GUTTER_WIDTH,
             text_right,
             bar_left,
             minimap: self.show_minimap.then(|| {
@@ -622,7 +624,14 @@ impl CodeView {
             self.refresh_regions(doc, parse);
         }
         let parse = parse.map(|p| &*p);
-        let caret = self.paint(ui, doc, parse.map(ParseState::output), frame, focused);
+        let caret = self.paint(
+            ui,
+            doc,
+            parse.map(ParseState::output),
+            changes,
+            frame,
+            focused,
+        );
 
         if focused && !self.read_only {
             let to_global = ui
@@ -1741,6 +1750,7 @@ impl CodeView {
         ui: &Ui,
         doc: &Document,
         parse: Option<&ParseOutput>,
+        changes: Option<&LineChanges>,
         frame: Frame,
         focused: bool,
     ) -> Option<Rect> {
@@ -1782,6 +1792,24 @@ impl CodeView {
                 let last = ((rect.bottom() - y) / row_h).ceil().max(0.0) as usize + 1;
                 first.min(rows.count())..last.min(rows.count())
             });
+            if let Some(changes) = changes
+                && !changes.is_empty()
+            {
+                let mark = if let Some(next) = self.folds.hidden_until(doc, line + 1) {
+                    changes.summarize_range(line..=next - 1)
+                } else {
+                    changes.mark(line)
+                };
+                crate::gutter::paint_change_mark(
+                    &painter,
+                    rect.left() + 1.0,
+                    y,
+                    y + height,
+                    rect,
+                    mark,
+                    &self.theme,
+                );
+            }
             if !self.read_only
                 && let Some((body, child)) = self.marker_for(line)
             {
@@ -1791,14 +1819,14 @@ impl CodeView {
                     "▾"
                 };
                 painter.text(
-                    pos2(rect.left() + 1.0, y + height * 0.5),
+                    pos2(rect.left() + 6.0, y + height * 0.5),
                     Align2::LEFT_CENTER,
                     mark,
                     FontId::proportional(12.0),
                     self.theme.text,
                 );
                 self.marker_hits.push(MarkerHit {
-                    rect: Rect::from_min_size(pos2(rect.left(), y), vec2(PADDING, height)),
+                    rect: Rect::from_min_size(pos2(rect.left(), y), vec2(GUTTER_WIDTH, height)),
                     body,
                     child,
                 });
@@ -2380,7 +2408,7 @@ mod tests {
         // Focus the code view first.
         let mut out = ctx.run_ui(input.clone(), |ui| {
             view.request_focus(ui.ctx());
-            view.show(ui, &mut doc, None);
+            view.show(ui, &mut doc, None, None);
         });
         out.textures_delta.clear();
 
@@ -2389,7 +2417,7 @@ mod tests {
             after_chars: 1,
         })];
         let mut out = ctx.run_ui(input, |ui| {
-            view.show(ui, &mut doc, None);
+            view.show(ui, &mut doc, None, None);
         });
         out.textures_delta.clear();
 

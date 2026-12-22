@@ -157,17 +157,17 @@ impl Panes {
                 let left = Rect::from_min_max(ui.max_rect().min, pos2(w, ui.max_rect().bottom()));
                 let right = Rect::from_min_max(pos2(w, ui.max_rect().top()), ui.max_rect().max);
                 ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-                    code.show(ui, doc, Some(parse));
+                    code.show(ui, doc, Some(parse), None);
                 });
                 ui.scope_builder(UiBuilder::new().max_rect(right), |ui| {
-                    live.show(ui, doc, Some(parse));
+                    live.show(ui, doc, Some(parse), None);
                 });
             }
             Mode::Code => {
-                code.show(ui, doc, Some(parse));
+                code.show(ui, doc, Some(parse), None);
             }
             Mode::Live => {
-                live.show(ui, doc, Some(parse));
+                live.show(ui, doc, Some(parse), None);
             }
         });
         let shapes = std::mem::take(&mut out.shapes);

@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use eframe::egui;
-use inkmark_buffer::{DiskStamp, DiskStatus, SaveReceipt, SaveSnapshot, SaveToken};
+use inkmark_buffer::{DiskStamp, DiskStatus, Rope, SaveReceipt, SaveSnapshot, SaveToken};
 
 use crate::same_file;
 
@@ -41,7 +41,7 @@ pub(crate) enum ConflictCheck {
 }
 
 pub(crate) enum SaveResult {
-    Saved(SaveReceipt),
+    Saved { receipt: SaveReceipt, rope: Rope },
     DiskChanged,
     DiskMissing,
     Err(io::Error),
@@ -143,7 +143,7 @@ impl SaveQueue {
                         && same_file(&r.path, req.snapshot.path())
                 }) {
                     match &prior.result {
-                        SaveResult::Saved(receipt) => {
+                        SaveResult::Saved { receipt, .. } => {
                             req.conflict_check = ConflictCheck::ExpectedStamp(receipt.stamp());
                         }
                         SaveResult::DiskChanged | SaveResult::DiskMissing | SaveResult::Err(_) => {
@@ -299,7 +299,7 @@ impl SaveQueue {
 
     fn apply_post_outcome(&mut self, outcome: &SaveOutcome) {
         match &outcome.result {
-            SaveResult::Saved(receipt) => {
+            SaveResult::Saved { receipt, .. } => {
                 // Propagate the just-written stamp to the next queued save to
                 // the same target so an external write landing in the meantime
                 // is detected instead of silently overwritten.
@@ -451,6 +451,7 @@ fn execute_save(job: SaveRequest, #[cfg(test)] custom_writer: Option<&mut WriteF
     let result = match precheck {
         Some(early) => early,
         None => {
+            let rope = job.snapshot.rope().clone();
             #[cfg(test)]
             let res = match custom_writer {
                 Some(w) => w(job.snapshot),
@@ -459,7 +460,7 @@ fn execute_save(job: SaveRequest, #[cfg(test)] custom_writer: Option<&mut WriteF
             #[cfg(not(test))]
             let res = job.snapshot.write();
             match res {
-                Ok(receipt) => SaveResult::Saved(receipt),
+                Ok(receipt) => SaveResult::Saved { receipt, rope },
                 Err(e) => SaveResult::Err(e),
             }
         }
@@ -583,7 +584,7 @@ mod tests {
         assert_eq!(outcomes.len(), 2);
         for outcome in outcomes {
             match outcome.result {
-                SaveResult::Saved(receipt) => doc.commit_save(receipt),
+                SaveResult::Saved { receipt, .. } => doc.commit_save(receipt),
                 _ => panic!("expected Saved"),
             }
         }
@@ -652,7 +653,7 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         assert_eq!(*writes.lock().unwrap(), 1);
         assert!(outcomes[0].save_as);
-        assert!(matches!(outcomes[0].result, SaveResult::Saved(_)));
+        assert!(matches!(outcomes[0].result, SaveResult::Saved { .. }));
     }
 
     #[test]
@@ -734,7 +735,7 @@ mod tests {
         assert_eq!(outcomes[0].tab_id, 1);
         assert!(matches!(outcomes[0].result, SaveResult::Err(_)));
         assert_eq!(outcomes[1].tab_id, 2);
-        assert!(matches!(outcomes[1].result, SaveResult::Saved(_)));
+        assert!(matches!(outcomes[1].result, SaveResult::Saved { .. }));
         assert_eq!(std::fs::read_to_string(&path_a).unwrap(), "a0");
         assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "b0-ok");
     }
@@ -893,7 +894,7 @@ mod tests {
         });
         let outcomes = queue.flush();
         assert_eq!(outcomes.len(), 1);
-        assert!(matches!(outcomes[0].result, SaveResult::Saved(_)));
+        assert!(matches!(outcomes[0].result, SaveResult::Saved { .. }));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "draft");
     }
 }

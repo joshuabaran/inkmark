@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use eframe::egui::{
     self, Key, Modifiers, Rect, RichText, Stroke, UiBuilder, ViewportCommand, pos2,
 };
-use inkmark_buffer::{DiskStamp, DiskStatus, Document, LineEnding, OpenError, Selection};
+use inkmark_buffer::{
+    DiffState, DiskStamp, DiskStatus, Document, LineEnding, OpenError, Rope, Selection,
+};
 use inkmark_files::{
     Launch, NewFileError, NewFolderError, SystemTrash, Trash, choose_root, create_new_file,
     create_new_folder, move_into, rename,
@@ -40,6 +42,12 @@ const CLOSED_TABS: usize = 10;
 enum Pane {
     Code,
     Live,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaselinePolicy {
+    Reset,
+    Keep,
 }
 
 mod bug_report;
@@ -730,6 +738,7 @@ struct Tab {
     doc: Document,
     code: CodeView,
     kind: TabKind,
+    changes: DiffState,
     /// The pane with keyboard focus (or that last had it).
     focus: Pane,
     banner: Option<Banner>,
@@ -1117,17 +1126,18 @@ impl App {
         let live_minimap = layout.live_minimap;
         let search_ctx = ctx.clone();
         let parse_ctx = ctx.clone();
+        let diff_ctx = ctx.clone();
+        let initial_doc = Document::default();
         let mut app = Self {
             tabs: vec![Tab {
                 id: 1,
                 doc_gen: 0,
-                doc: Document::default(),
-                code: CodeView::with_fonts(fonts.clone(), egui::Id::unique(("code_view", 1u64))),
+                changes: DiffState::new(&initial_doc, move || diff_ctx.request_repaint()),
                 kind: TabKind::Markdown {
                     // GitHub Flavored Markdown; PulldownParser is plain CommonMark.
                     parse: Box::new(ParseState::new(
                         Arc::new(GfmParser),
-                        &Document::default(),
+                        &initial_doc,
                         move || parse_ctx.request_repaint(),
                     )),
                     live: Box::new(LiveView::with_fonts(
@@ -1135,6 +1145,8 @@ impl App {
                         egui::Id::unique(("live_view", 1u64)),
                     )),
                 },
+                doc: initial_doc,
+                code: CodeView::with_fonts(fonts.clone(), egui::Id::unique(("code_view", 1u64))),
                 // Live-only must be the focus before the first restore.
                 // Focusing the code pane from here switches the mode to
                 // code and writes that into the layout file.
@@ -1409,7 +1421,7 @@ impl App {
                 self.tabs[index].preview = false;
             } else {
                 self.activate(index);
-                self.replace_document(doc);
+                self.replace_document(doc, BaselinePolicy::Reset);
                 self.tabs[self.active].preview = true;
                 self.check_recovery_for_tab(self.active);
                 self.focus_active();
@@ -1417,7 +1429,7 @@ impl App {
             }
         }
         if self.sole_blank_tab() {
-            self.replace_document(doc);
+            self.replace_document(doc, BaselinePolicy::Reset);
             self.tabs[self.active].preview = !pin;
             self.note_mru(self.active);
             self.check_recovery_for_tab(self.active);
@@ -1734,7 +1746,7 @@ impl App {
             self.recent.add(path);
         }
         if self.sole_blank_tab() {
-            self.replace_document(doc);
+            self.replace_document(doc, BaselinePolicy::Reset);
             self.tabs[self.active].preview = false;
             self.note_mru(self.active);
             self.check_recovery_for_tab(self.active);
@@ -2033,12 +2045,15 @@ impl App {
             }
         };
         let epoch = doc.epoch();
+        let diff_ctx = self.ctx.clone();
+        let changes = DiffState::new(&doc, move || diff_ctx.request_repaint());
         self.tabs.push(Tab {
             id,
             doc_gen: 0,
             doc,
             code,
             kind,
+            changes,
             focus,
             banner: None,
             disk: None,
@@ -2117,7 +2132,7 @@ impl App {
         }
     }
 
-    fn replace_document(&mut self, doc: Document) {
+    fn replace_document(&mut self, doc: Document, baseline: BaselinePolicy) {
         let active = self.active;
         let id = self.tabs[active].id;
         let was_plain_text = self.tabs[active].is_plain_text();
@@ -2133,6 +2148,10 @@ impl App {
         if !was_plain_text && let TabKind::Markdown { parse, live } = &mut tab.kind {
             live.reset();
             parse.reset(&tab.doc);
+        }
+        match baseline {
+            BaselinePolicy::Reset => tab.changes.reset_baseline(&tab.doc),
+            BaselinePolicy::Keep => tab.changes.document_reloaded(&tab.doc),
         }
         tab.banner = None;
         tab.disk = None;
@@ -2151,7 +2170,7 @@ impl App {
             return;
         };
         match Document::open(&path) {
-            Ok(doc) => self.replace_document(doc),
+            Ok(doc) => self.replace_document(doc, BaselinePolicy::Keep),
             Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.tab_mut().banner = Some(Banner::DiskMissing);
                 self.tab_mut().disk = Some(Banner::DiskMissing);
@@ -2317,12 +2336,17 @@ impl App {
             .index_of_tab(outcome.tab_id)
             .filter(|&i| self.tabs[i].doc_gen == outcome.doc_gen);
         match outcome.result {
-            SaveResult::Saved(receipt) => {
+            SaveResult::Saved { receipt, rope } => {
                 let mut saved_config = false;
                 if let Some(index) = index {
                     let tab = &mut self.tabs[index];
                     let old_path = tab.doc.path().map(Path::to_path_buf);
                     tab.doc.commit_save(receipt);
+                    if tab.doc.is_dirty() {
+                        tab.changes.set_baseline(rope, &tab.doc);
+                    } else {
+                        tab.changes.reset_baseline(&tab.doc);
+                    }
                     tab.banner = None;
                     tab.disk = None;
                     tab.failed_reload_stamp = None;
@@ -3046,6 +3070,7 @@ impl App {
                     live.reset();
                     parse.reset(&tab.doc);
                 }
+                tab.changes.document_reloaded(&tab.doc);
                 tab.banner = None;
                 tab.disk = None;
                 tab.failed_reload_stamp = None;
@@ -3401,7 +3426,7 @@ impl App {
                         let mut doc = Document::default();
                         doc.set_path(&path);
                         if self.sole_blank_tab() {
-                            self.replace_document(doc);
+                            self.replace_document(doc, BaselinePolicy::Reset);
                             self.note_mru(self.active);
                         } else {
                             self.push_tab(doc);
@@ -3425,13 +3450,17 @@ impl App {
                         continue;
                     }
                     if self.sole_blank_tab() {
-                        self.replace_document(doc);
+                        self.replace_document(doc, BaselinePolicy::Reset);
                         self.note_mru(self.active);
                     } else {
                         self.push_tab(doc);
                     }
                     let index = self.active;
+                    let diff_ctx = self.ctx.clone();
                     let tab = &mut self.tabs[index];
+                    tab.changes = DiffState::with_baseline(Rope::new(), &tab.doc, move || {
+                        diff_ctx.request_repaint()
+                    });
                     tab.recovery_id = Some(id);
                     tab.recovery_path = Some(entry.swap_path.clone());
                     tab.recovery = Some(PendingRecovery::Untitled {
@@ -3533,6 +3562,7 @@ impl App {
                 live.reset();
                 parse.reset(&tab.doc);
             }
+            tab.changes.diff_immediately(&tab.doc);
             tab.find.reset_matches();
             tab.recovery = None;
             tab.banner = None;
@@ -6494,6 +6524,14 @@ impl App {
                     parse.park_if_idle();
                 }
             }
+            tab.changes.set_awake(index == active);
+        }
+    }
+
+    fn update_active_changes(&mut self, ctx: &egui::Context) {
+        let tab = self.tab_mut();
+        if let Some(wait) = tab.changes.update(&tab.doc) {
+            ctx.request_repaint_after(wait);
         }
     }
 
@@ -6588,9 +6626,16 @@ impl App {
                 self.hint = None;
             }
         }
+        self.update_active_changes(&ctx);
         if self.tab().is_plain_text() {
             let tab = self.tab_mut();
-            tab.code.show(ui, &mut tab.doc, None);
+            let Tab {
+                doc, code, changes, ..
+            } = tab;
+            code.show(ui, doc, None, Some(changes.changes()));
+            if let Some(wait) = changes.update(doc) {
+                ctx.request_repaint_after(wait);
+            }
             if tab.code.has_focus(&ctx) {
                 tab.focus = Pane::Code;
             }
@@ -6609,20 +6654,32 @@ impl App {
             Mode::Code => {
                 let tab = self.tab_mut();
                 let Tab {
-                    doc, code, kind, ..
+                    doc,
+                    code,
+                    kind,
+                    changes,
+                    ..
                 } = tab;
                 let TabKind::Markdown { parse, .. } = kind else {
                     unreachable!("read-only tab returned early");
                 };
-                code.show(ui, doc, Some(parse));
+                code.show(ui, doc, Some(parse), Some(changes.changes()));
+                if let Some(wait) = changes.update(doc) {
+                    ctx.request_repaint_after(wait);
+                }
             }
             Mode::Live => {
                 let tab = self.tab_mut();
-                let Tab { doc, kind, .. } = tab;
+                let Tab {
+                    doc, kind, changes, ..
+                } = tab;
                 let TabKind::Markdown { parse, live } = kind else {
                     unreachable!("read-only tab returned early");
                 };
-                live.show(ui, doc, Some(parse));
+                live.show(ui, doc, Some(parse), Some(changes.changes()));
+                if let Some(wait) = changes.update(doc) {
+                    ctx.request_repaint_after(wait);
+                }
             }
             Mode::Split => {
                 let rect = ui.available_rect_before_wrap();
@@ -6634,21 +6691,33 @@ impl App {
                 ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
                     let tab = self.tab_mut();
                     let Tab {
-                        doc, code, kind, ..
+                        doc,
+                        code,
+                        kind,
+                        changes,
+                        ..
                     } = tab;
                     let TabKind::Markdown { parse, .. } = kind else {
                         unreachable!("read-only tab returned early");
                     };
-                    code.show(ui, doc, Some(parse));
+                    code.show(ui, doc, Some(parse), Some(changes.changes()));
                 });
+                if self.tab().doc.epoch() != self.tab().changes.epoch() {
+                    self.update_active_changes(&ctx);
+                }
                 ui.scope_builder(UiBuilder::new().max_rect(right), |ui| {
                     let tab = self.tab_mut();
-                    let Tab { doc, kind, .. } = tab;
+                    let Tab {
+                        doc, kind, changes, ..
+                    } = tab;
                     let TabKind::Markdown { parse, live } = kind else {
                         unreachable!("read-only tab returned early");
                     };
-                    live.show(ui, doc, Some(parse));
+                    live.show(ui, doc, Some(parse), Some(changes.changes()));
                 });
+                if self.tab().doc.epoch() != self.tab().changes.epoch() {
+                    self.update_active_changes(&ctx);
+                }
                 let hit_half = layout::SPLIT_HIT / 2.0;
                 let hit = Rect::from_min_max(
                     pos2(mid - hit_half, rect.top()),
@@ -17301,6 +17370,424 @@ mod tests {
             assert_eq!(r.app.confirm, Some(Confirm::CloseTab(r.app.tabs[0].id)));
             release_tx.send(()).unwrap();
             r.wait_saves();
+        }
+    }
+
+    fn settle_changes(run: &mut Run) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            run.frame(vec![]);
+            if run.app.tab().changes.is_settled() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "change marks never settled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn change_marks_track_open_edit_undo_save_and_save_as() {
+        use inkmark_buffer::{LineKind, LineMark};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        fs::write(&file, "line 1\nline 2\nline 3\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(file.clone()));
+        assert!(run.app.tab().changes.is_settled());
+        assert!(run.app.tab().changes.changes().is_empty());
+
+        // Edit: append line 4 and verify mark settles as Added.
+        type_into(&mut run.app, "line 4\n");
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(3),
+            LineMark {
+                kind: Some(LineKind::Added),
+                deleted_above: false,
+                deleted_below: false,
+            }
+        );
+
+        // Undo back to baseline clears all marks.
+        assert!(run.app.tab_mut().doc.undo().is_some());
+        settle_changes(&mut run);
+        assert!(run.app.tab().changes.changes().is_empty());
+
+        // Re-apply via redo, then Save resets baseline and clears marks.
+        assert!(run.app.tab_mut().doc.redo().is_some());
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(3).kind,
+            Some(LineKind::Added)
+        );
+        run.app.save();
+        run.wait_saves();
+        assert!(run.app.tab().changes.is_settled());
+        assert!(run.app.tab().changes.changes().is_empty());
+
+        // Edit again and Save As resets baseline on the new file.
+        type_into(&mut run.app, "line 5\n");
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(4).kind,
+            Some(LineKind::Added)
+        );
+        let copy = dir.path().join("copy.md");
+        run.app.save_as(copy);
+        run.wait_saves();
+        assert!(run.app.tab().changes.is_settled());
+        assert!(run.app.tab().changes.changes().is_empty());
+    }
+
+    #[test]
+    fn change_marks_persist_across_silent_reloads_and_accumulate_agent_edits() {
+        use inkmark_buffer::LineKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("agent.md");
+        let original = "alpha\nbeta\ngamma\n";
+        fs::write(&file, original).unwrap();
+
+        let mut run = Run::new(dir.path(), Some(file.clone()));
+        assert!(run.app.tab().changes.changes().is_empty());
+
+        // First external edit (agent modifies line 1).
+        fs::write(&file, "alpha\nBETA\ngamma\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(1).kind,
+            Some(LineKind::Modified)
+        );
+        assert!(run.app.tab().changes.changes().mark(2).is_empty());
+
+        // Second external edit (agent adds line 3): both line 1 and line 3 stay marked vs. original load.
+        fs::write(&file, "alpha\nBETA\ngamma\ndelta\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(1).kind,
+            Some(LineKind::Modified)
+        );
+        assert_eq!(
+            run.app.tab().changes.changes().mark(3).kind,
+            Some(LineKind::Added)
+        );
+
+        // No-op rewrite / revert back to original baseline clears marks.
+        fs::write(&file, original).unwrap();
+        run.app.poll_tabs_on_disk();
+        settle_changes(&mut run);
+        assert!(run.app.tab().changes.changes().is_empty());
+    }
+
+    #[test]
+    fn change_marks_work_for_read_only_silent_reload_ask_mode_and_dirty_banner() {
+        use inkmark_buffer::LineKind;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Read-only tab silent reload keeps baseline and marks external changes.
+        let log_file = dir.path().join("app.log");
+        fs::write(&log_file, "boot\nok\n").unwrap();
+        let mut run = Run::new(dir.path(), Some(log_file.clone()));
+        assert!(run.app.tab().is_read_only());
+        assert!(run.app.tab().changes.changes().is_empty());
+
+        fs::write(&log_file, "boot\nok\nwarn\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(2).kind,
+            Some(LineKind::Added)
+        );
+
+        // 2. reload = "ask" + banner Reload keeps baseline and shows diff marks.
+        let ask_file = dir.path().join("ask.md");
+        fs::write(&ask_file, "one\ntwo\n").unwrap();
+        let mut run = Run::new(dir.path(), Some(ask_file.clone()));
+        run.app.settings.reload = config::ReloadMode::Ask;
+        fs::write(&ask_file, "one\nTWO\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskChanged)));
+        run.app.reload();
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(1).kind,
+            Some(LineKind::Modified)
+        );
+
+        // 3. Dirty tab: "Keep mine" preserves baseline (user's edits remain marked),
+        //    and "Reload" preserves baseline (reloaded disk edits vs. last load are marked).
+        let dirty_file = dir.path().join("dirty.md");
+        fs::write(&dirty_file, "a\nb\n").unwrap();
+        let mut run = Run::new(dir.path(), Some(dirty_file.clone()));
+        type_into(&mut run.app, "mine\n");
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(2).kind,
+            Some(LineKind::Added)
+        );
+
+        fs::write(&dirty_file, "a\nTHEIRS\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        assert!(matches!(run.app.tab().banner, Some(Banner::DiskChanged)));
+        // Keep mine (acknowledge_disk_state): baseline untouched, "mine" still Added.
+        run.app.tab_mut().doc.acknowledge_disk_state().unwrap();
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(2).kind,
+            Some(LineKind::Added)
+        );
+
+        // Banner Reload: keeps original load baseline, shows disk change ("THEIRS" Modified).
+        run.app.reload();
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(1).kind,
+            Some(LineKind::Modified)
+        );
+        assert!(run.app.tab().changes.changes().mark(2).is_empty());
+    }
+
+    #[test]
+    fn change_marks_handle_recovery_rename_and_background_tab_sleep() {
+        use inkmark_buffer::LineKind;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. File swap Restore keeps disk baseline and diffs immediately; Keep disk stays empty.
+        let file_a = dir.path().join("rec_restore.md");
+        fs::write(&file_a, "first\nsecond\n").unwrap();
+        let file_b = dir.path().join("rec_keep.md");
+        fs::write(&file_b, "disk only\n").unwrap();
+
+        let rec_dir = dir.path().join("recovery");
+        let mut modified_doc = Document::from_text("first\nSECOND\nthird\n");
+        modified_doc.set_path(&file_a);
+        recovery::write_file_swap(&rec_dir, &file_a, &modified_doc).unwrap();
+        let mut other_swap = Document::from_text("discard me\n");
+        other_swap.set_path(&file_b);
+        recovery::write_file_swap(&rec_dir, &file_b, &other_swap).unwrap();
+        let untitled_doc = Document::from_text("draft line 1\ndraft line 2\n");
+        recovery::write_untitled_swap(&rec_dir, "draftid01", &untitled_doc).unwrap();
+
+        let mut run = Run::new(dir.path(), [file_a.clone(), file_b.clone()]);
+        run.app.recovery_dir = Some(rec_dir);
+        run.app.restore_recovery();
+
+        // Find each tab and verify its recovery marks.
+        let idx_a = run.app.tab_index(&file_a).unwrap();
+        run.app.activate(idx_a);
+        assert!(matches!(run.app.tab().banner, Some(Banner::Recovery)));
+        run.app.restore_active_recovery();
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(1).kind,
+            Some(LineKind::Modified)
+        );
+        assert_eq!(
+            run.app.tab().changes.changes().mark(2).kind,
+            Some(LineKind::Added)
+        );
+
+        let idx_b = run.app.tab_index(&file_b).unwrap();
+        run.app.activate(idx_b);
+        run.app.keep_disk_active_recovery();
+        settle_changes(&mut run);
+        assert!(run.app.tab().changes.changes().is_empty());
+
+        // Untitled draft recovered with empty baseline -> all lines Added until saved.
+        let idx_u = run
+            .app
+            .tabs
+            .iter()
+            .position(|t| t.doc.path().is_none())
+            .expect("untitled recovered tab");
+        run.app.activate(idx_u);
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(0).kind,
+            Some(LineKind::Added)
+        );
+        assert_eq!(
+            run.app.tab().changes.changes().mark(1).kind,
+            Some(LineKind::Added)
+        );
+        let saved_draft = dir.path().join("draft_saved.md");
+        run.app.save_as(saved_draft);
+        run.wait_saves();
+        assert!(run.app.tab().changes.changes().is_empty());
+
+        // 2. Sidebar rename/move leaves baseline untouched.
+        run.app.activate(idx_a);
+        let renamed = dir.path().join("rec_renamed.md");
+        fs::rename(&file_a, &renamed).unwrap();
+        run.app.tab_mut().doc.moved_to(&renamed, false);
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(1).kind,
+            Some(LineKind::Modified)
+        );
+
+        // 3. Background tab sleeps during silent reload and settles upon switching to it.
+        let bg = dir.path().join("bg.md");
+        let fg = dir.path().join("fg.md");
+        fs::write(&bg, "bg1\n").unwrap();
+        fs::write(&fg, "fg1\n").unwrap();
+        let mut run = Run::new(dir.path(), [bg.clone(), fg.clone()]);
+        let idx_bg = run.app.tab_index(&bg).unwrap();
+        let idx_fg = run.app.tab_index(&fg).unwrap();
+        run.app.activate(idx_fg);
+        run.frame(vec![]);
+
+        fs::write(&bg, "bg1\nbg2\n").unwrap();
+        run.app.poll_tabs_on_disk();
+        run.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(40));
+        run.frame(vec![]);
+        // Background tab stayed asleep and did not diff yet.
+        assert!(!run.app.tabs[idx_bg].changes.is_settled());
+
+        // Switching to the background tab wakes it and settles the diff.
+        run.app.activate(idx_bg);
+        settle_changes(&mut run);
+        assert_eq!(
+            run.app.tab().changes.changes().mark(1).kind,
+            Some(LineKind::Added)
+        );
+    }
+
+    #[test]
+    fn change_marks_keep_in_flight_edits_against_saved_snapshot_and_preserve_on_error() {
+        use inkmark_buffer::LineKind;
+
+        // 1. Save with an in-flight edit resets baseline to the saved snapshot,
+        //    so saved lines clear while post-save edits remain marked.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("note.md");
+            fs::write(&path, "base\n").unwrap();
+
+            let mut run = Run::new(dir.path(), Some(path.clone()));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let mut first = true;
+            run.app.saves.set_writer(move |snap| {
+                if first {
+                    first = false;
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                snap.write()
+            });
+
+            type_into(&mut run.app, "saved\n");
+            settle_changes(&mut run);
+            assert_eq!(
+                run.app.tab().changes.changes().mark(1).kind,
+                Some(LineKind::Added)
+            );
+
+            run.app.save();
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            // Edit while the save is still in flight.
+            type_into(&mut run.app, "in-flight\n");
+            settle_changes(&mut run);
+            assert_eq!(
+                run.app.tab().changes.changes().mark(1).kind,
+                Some(LineKind::Added)
+            );
+            assert_eq!(
+                run.app.tab().changes.changes().mark(2).kind,
+                Some(LineKind::Added)
+            );
+
+            // Complete save: baseline must be "base\nsaved\n", not the live buffer.
+            release_tx.send(()).unwrap();
+            run.wait_saves();
+            settle_changes(&mut run);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "base\nsaved\n");
+            assert!(run.app.tab().doc.is_dirty());
+            assert!(run.app.tab().changes.changes().mark(0).is_empty());
+            assert!(run.app.tab().changes.changes().mark(1).is_empty());
+            assert_eq!(
+                run.app.tab().changes.changes().mark(2).kind,
+                Some(LineKind::Added)
+            );
+
+            // Undoing the in-flight edit matches the saved snapshot and clears marks.
+            assert!(run.app.tab_mut().doc.undo().is_some());
+            settle_changes(&mut run);
+            assert!(!run.app.tab().doc.is_dirty());
+            assert!(run.app.tab().changes.changes().is_empty());
+        }
+
+        // 2. Save As with an in-flight edit also uses the saved snapshot as baseline.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig = dir.path().join("orig.md");
+            let dest = dir.path().join("dest.md");
+            fs::write(&orig, "orig\n").unwrap();
+
+            let mut run = Run::new(dir.path(), Some(orig));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            run.app.saves.set_writer(move |snap| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                snap.write()
+            });
+
+            type_into(&mut run.app, "copied\n");
+            run.app.save_as(dest.clone());
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            type_into(&mut run.app, "after-save-as\n");
+
+            release_tx.send(()).unwrap();
+            run.wait_saves();
+            settle_changes(&mut run);
+            assert_eq!(run.app.tab().doc.path(), Some(dest.as_path()));
+            assert_eq!(fs::read_to_string(&dest).unwrap(), "orig\ncopied\n");
+            assert!(run.app.tab().doc.is_dirty());
+            assert!(run.app.tab().changes.changes().mark(1).is_empty());
+            assert_eq!(
+                run.app.tab().changes.changes().mark(2).kind,
+                Some(LineKind::Added)
+            );
+        }
+
+        // 3. Failed save does not reset the baseline.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ro.md");
+            fs::write(&path, "base\n").unwrap();
+
+            let mut run = Run::new(dir.path(), Some(path));
+            run.app.saves.set_writer(|_snap| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "read-only",
+                ))
+            });
+
+            type_into(&mut run.app, "unsaved\n");
+            settle_changes(&mut run);
+            assert_eq!(
+                run.app.tab().changes.changes().mark(1).kind,
+                Some(LineKind::Added)
+            );
+
+            run.app.save();
+            run.wait_saves();
+            settle_changes(&mut run);
+            assert!(run.app.tab().doc.is_dirty());
+            assert_eq!(
+                run.app.tab().changes.changes().mark(1).kind,
+                Some(LineKind::Added)
+            );
         }
     }
 

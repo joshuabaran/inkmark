@@ -372,7 +372,10 @@ inkmark keeps your line endings (LF/CRLF) and byte-order mark, saves
 atomically, and never overwrites changes made by other programs on save
 without asking. Autosave is off by default; set `[editor] autosave = true`
 to save dirty files 1.5 seconds after typing stops, pausing when a file
-changes or disappears on disk. When another program edits an existing file on disk, a
+changes or disappears on disk. Both the code and live panes mark added,
+modified, and deleted lines in the left gutter against the document's
+baseline from its last open or save; saving resets the baseline, while
+reloading keeps it so external edits remain visible across reloads. When another program edits an existing file on disk, a
 clean open Markdown or editable plain-text tab reloads silently (up to 4 MiB), keeping its
 caret and scroll line; larger changes, unsaved edits, a previously
 deleted file, or `[editor] reload = "ask"` show a **Reload** / **Keep

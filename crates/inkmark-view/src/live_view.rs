@@ -13,7 +13,7 @@ use egui::{
     Align2, Color32, CursorIcon, Event, FontId, IMEPurpose, Id, ImeEvent, Key, Modifiers, Pos2,
     Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
-use inkmark_buffer::{Bias, Document, Edit, EditKind, Selection};
+use inkmark_buffer::{Bias, Document, Edit, EditKind, LineChanges, Selection};
 use inkmark_parse::{
     BlockKind, Leaf, ParseOutput, ParseState, SourceMap, SpanKind, Style, Syntax, leaf_images,
 };
@@ -680,6 +680,7 @@ impl LiveView {
         ui: &mut Ui,
         doc: &mut Document,
         parse: Option<&mut ParseState>,
+        changes: Option<&LineChanges>,
     ) -> Response {
         let new_theme = theme::current(ui.ctx());
         if !std::sync::Arc::ptr_eq(&self.theme, &new_theme) {
@@ -885,7 +886,7 @@ impl LiveView {
             self.scrolled = true;
             self.settle(doc, parse, frame.width, viewport, 0.0);
         }
-        let caret = self.paint(&painter, doc, parse, frame);
+        let caret = self.paint(&painter, doc, parse, changes, frame);
         self.frame_placed_guard = None;
         self.frame_placed.clear();
         self.lines.paint_scrollbar(&painter, bar, &self.theme);
@@ -3302,6 +3303,7 @@ impl LiveView {
         painter: &egui::Painter,
         doc: &Document,
         parse: &ParseOutput,
+        changes: Option<&LineChanges>,
         frame: Frame,
     ) -> Option<Rect> {
         let rect = frame.rect;
@@ -3369,6 +3371,19 @@ impl LiveView {
                     self.text
                         .draw_line(&mut meshes, &text, pos2(frame.left, y), self.theme.markup);
                 }
+                if let Some(changes) = changes
+                    && !changes.is_empty()
+                {
+                    crate::gutter::paint_change_mark(
+                        painter,
+                        rect.left() + 4.0,
+                        y,
+                        y + height,
+                        rect,
+                        changes.mark(line),
+                        &self.theme,
+                    );
+                }
                 self.lines.heights.set_measured(line, height);
                 if line == caret_line {
                     caret = Some(if let Some(geom) = &raw_geom {
@@ -3405,6 +3420,19 @@ impl LiveView {
                 &selection,
                 true,
             );
+            if let Some(changes) = changes
+                && !changes.is_empty()
+            {
+                crate::gutter::paint_change_mark(
+                    painter,
+                    rect.left() + 4.0,
+                    y,
+                    y + p.height,
+                    rect,
+                    changes.summarize_range(p.first_line..=p.last_line),
+                    &self.theme,
+                );
+            }
             if (p.first_line..=p.last_line).contains(&caret_line) {
                 let upstream = self.upstream();
                 let r = self.placed_caret_rect(doc, parse, &p, self.selection.head, upstream);
@@ -4881,7 +4909,7 @@ mod tests {
                 },
                 |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        view.show(ui, doc, Some(state));
+                        view.show(ui, doc, Some(state), None);
                     });
                     if show_modal {
                         egui::Modal::new(Id::unique("blocking-overlay")).show(ui.ctx(), |ui| {
@@ -5262,7 +5290,7 @@ mod tests {
                     let rect = ui.available_rect_before_wrap();
                     let (_, text_right, _) = view.pane_bounds(rect);
                     avail = (text_right - rect.left() - 2.0 * PADDING).max(80.0);
-                    view.show(ui, doc, Some(state));
+                    view.show(ui, doc, Some(state), None);
                 });
             },
         );
