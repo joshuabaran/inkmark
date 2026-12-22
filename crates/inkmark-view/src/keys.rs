@@ -475,11 +475,15 @@ pub struct Chord {
 }
 
 impl Chord {
+    pub fn matches_exact(self, key: Key, modifiers: Modifiers) -> bool {
+        self.key == key && modifiers.matches_exact(self.modifiers)
+    }
+
     pub fn matches(self, key: Key, modifiers: Modifiers) -> bool {
         if self.key != key {
             return false;
         }
-        if modifiers.matches_exact(self.modifiers) {
+        if self.matches_exact(key, modifiers) {
             return true;
         }
         // On a US keyboard, `+` is Shift+=, so egui-winit emits Key::Plus
@@ -494,9 +498,25 @@ impl Chord {
             .matches_exact(self.modifiers)
     }
 
-    /// Removes every press of one of `chords`. Matching is exact, the same
-    /// rule as [`KeyMap::find`], so an extra Shift or Alt does not count.
-    /// `true` when at least one press was removed.
+    /// Canonical key for clash detection. An unshifted `Key::Plus` chord
+    /// also matches `Shift+Plus`, so both land in the same bucket.
+    fn clash_key(self) -> Self {
+        if self.key == Key::Plus {
+            Self {
+                modifiers: Modifiers {
+                    shift: false,
+                    ..self.modifiers
+                },
+                key: self.key,
+            }
+        } else {
+            self
+        }
+    }
+
+    /// Removes every press of one of `chords`. Matching is exact except for
+    /// an unshifted `Key::Plus` chord, which also accepts Shift on US
+    /// layouts. `true` when at least one press was removed.
     pub fn consume(input: &mut egui::InputState, chords: &[Self]) -> bool {
         let mut hit = false;
         input.events.retain(|event| {
@@ -724,9 +744,6 @@ fn parse_key(part: &str) -> Option<Key> {
         "esc" => return Some(Key::Escape),
         "del" => return Some(Key::Delete),
         "," => return Some(Key::Comma),
-        "=" => return Some(Key::Equals),
-        "-" => return Some(Key::Minus),
-        "+" => return Some(Key::Plus),
         _ => {}
     }
     if let Some(key) = Key::from_name(part) {
@@ -861,20 +878,41 @@ impl KeyMap {
     }
 
     /// The action whose row in `scope` names this chord. Reads [`Self::bindings`].
+    /// An exact match wins over a shift-tolerant `Key::Plus` match.
     pub fn find(&self, key: Key, modifiers: Modifiers, scope: Scope) -> Option<Action> {
-        self.rows.iter().find_map(|row| {
-            (row.scope == scope && row.chords.iter().any(|chord| chord.matches(key, modifiers)))
-                .then_some(row.action)
-        })
+        self.find_in(key, modifiers, |row| row.scope == scope)
     }
 
     /// Editor chords and table chords, which the focused pane both sees.
     pub fn find_editing(&self, key: Key, modifiers: Modifiers) -> Option<Action> {
-        self.rows.iter().find_map(|row| {
-            (matches!(row.scope, Scope::Editor | Scope::Table)
-                && row.chords.iter().any(|chord| chord.matches(key, modifiers)))
-            .then_some(row.action)
+        self.find_in(key, modifiers, |row| {
+            matches!(row.scope, Scope::Editor | Scope::Table)
         })
+    }
+
+    fn find_in(
+        &self,
+        key: Key,
+        modifiers: Modifiers,
+        in_scope: impl Fn(&Binding) -> bool,
+    ) -> Option<Action> {
+        let mut fallback = None;
+        for row in &self.rows {
+            if !in_scope(row) {
+                continue;
+            }
+            if row
+                .chords
+                .iter()
+                .any(|chord| chord.matches_exact(key, modifiers))
+            {
+                return Some(row.action);
+            }
+            if fallback.is_none() && row.chords.iter().any(|chord| chord.matches(key, modifiers)) {
+                fallback = Some(row.action);
+            }
+        }
+        fallback
     }
 
     /// The editing action for this press.
@@ -928,7 +966,7 @@ impl KeyMap {
 
     /// Removes presses of this one action and leaves every other key.
     /// Folder search uses it so a rebound pin chord is the key the field
-    /// actually reads. Matching is exact, the same rule as [`Self::find`].
+    /// actually reads. Uses the same chord match rule as [`Chord::matches`].
     pub fn consume_action(&self, input: &mut egui::InputState, action: Action) -> bool {
         Chord::consume(input, self.chords(action))
     }
@@ -1022,7 +1060,8 @@ impl KeyMap {
                 // those owners. `pin_search_result = "Ctrl+B"` stays even
                 // if `insert_table = "Ctrl+B"` loses to bold.
                 let clash = chords.iter().find_map(|chord| {
-                    let (_, owners) = clashes.iter().find(|(have, _)| have == chord)?;
+                    let key = chord.clash_key();
+                    let (_, owners) = clashes.iter().find(|(have, _)| *have == key)?;
                     if !owners.contains(&action) {
                         return None;
                     }
@@ -1077,10 +1116,13 @@ impl KeyMap {
         let mut found: Vec<(Chord, Vec<Action>)> = Vec::new();
         for row in &self.rows {
             for chord in &row.chords {
-                if let Some((_, owners)) = found.iter_mut().find(|(have, _)| have == chord) {
-                    owners.push(row.action);
+                let key = chord.clash_key();
+                if let Some((_, owners)) = found.iter_mut().find(|(have, _)| *have == key) {
+                    if !owners.contains(&row.action) {
+                        owners.push(row.action);
+                    }
                 } else {
-                    found.push((*chord, vec![row.action]));
+                    found.push((key, vec![row.action]));
                 }
             }
         }
@@ -2633,5 +2675,83 @@ mod tests {
             ),
             Some(Action::ZoomIn)
         );
+    }
+
+    #[test]
+    fn exact_shift_plus_wins_over_unshifted_plus_and_clashes_detect_overlap() {
+        // When both Ctrl++ (earlier row) and Ctrl+Shift++ (later row) exist
+        // in the same scope, an exact Shift+Plus press hits Ctrl+Shift++,
+        // while an unshifted Plus press still hits Ctrl++.
+        let mut map = KeyMap::builtin();
+        map.set(Action::ZoomOut, vec![Chord::parse("Ctrl+Shift++").unwrap()]);
+        assert_eq!(
+            map.find(
+                Key::Plus,
+                Modifiers::COMMAND.plus(Modifiers::SHIFT),
+                Scope::App
+            ),
+            Some(Action::ZoomOut)
+        );
+        assert_eq!(
+            map.find(Key::Plus, Modifiers::COMMAND, Scope::App),
+            Some(Action::ZoomIn)
+        );
+        // Shift-tolerant Key::Plus must never match other shifted keys.
+        assert_eq!(
+            map.find(
+                Key::P,
+                Modifiers::COMMAND.plus(Modifiers::SHIFT),
+                Scope::App
+            ),
+            None
+        );
+        assert!(!map.clashes().is_empty());
+
+        // Same exact-match preference for find_editing (Editor/Table scopes).
+        let mut edit_map = KeyMap::builtin();
+        edit_map.set(Action::Bold, vec![Chord::parse("Ctrl++").unwrap()]);
+        edit_map.set(
+            Action::InsertTable,
+            vec![Chord::parse("Ctrl+Shift++").unwrap()],
+        );
+        assert_eq!(
+            edit_map.find_editing(Key::Plus, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
+            Some(Action::InsertTable)
+        );
+        assert_eq!(
+            edit_map.find_editing(Key::Plus, Modifiers::COMMAND),
+            Some(Action::Bold)
+        );
+
+        // Config rejects binding Ctrl+Shift++ while zoom_in still owns Ctrl++.
+        let conflicted = KeyMap::apply(&[entry("zoom_out", &["Ctrl+Shift++"])]);
+        let text = conflicted.errors.join("\n");
+        assert!(text.contains("zoom_out"), "{text}");
+        assert!(text.contains("zoom_in"), "{text}");
+        assert_eq!(conflicted.map.shortcut_text(Action::ZoomOut), "Ctrl+-");
+
+        // Moving zoom_in off Ctrl++ lets another action take Ctrl+Shift++.
+        let moved = KeyMap::apply(&[
+            entry("zoom_in", &["Ctrl+="]),
+            entry("zoom_out", &["Ctrl+Shift++"]),
+        ]);
+        assert!(moved.errors.is_empty(), "{:?}", moved.errors);
+        assert_eq!(moved.map.shortcut_text(Action::ZoomOut), "Ctrl+Shift++");
+
+        // Non-conflicting scopes (Editor + Search) may hold Ctrl++ and Ctrl+Shift++.
+        let non_conflicting = KeyMap::apply(&[
+            entry("zoom_in", &["Ctrl+="]),
+            entry("bold", &["Ctrl++"]),
+            entry("pin_search_result", &["Ctrl+Shift++"]),
+        ]);
+        assert!(
+            non_conflicting.errors.is_empty(),
+            "{:?}",
+            non_conflicting.errors
+        );
+
+        // One action holding both Ctrl++ and Ctrl+Shift++ does not self-clash.
+        let both_on_one = KeyMap::apply(&[entry("zoom_in", &["Ctrl++", "Ctrl+Shift++"])]);
+        assert!(both_on_one.errors.is_empty(), "{:?}", both_on_one.errors);
     }
 }

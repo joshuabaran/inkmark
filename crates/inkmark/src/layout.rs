@@ -152,6 +152,9 @@ impl Layout {
         }
         let prev = self.zoom;
         let raw = prev + steps * ZOOM_STEP;
+        // Integer steps snap off-grid zoom (from pinch or point-scroll) onto
+        // the 0.1 grid so repeated keyboard steps never drift; the snap error
+        // is at most 0.05, so a full ±0.1 step never reverses direction.
         let snapped = if (steps - steps.round()).abs() < 1e-4 && steps.abs() >= 1.0 {
             (raw * 10.0).round() / 10.0
         } else {

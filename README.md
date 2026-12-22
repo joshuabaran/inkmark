@@ -234,7 +234,8 @@ table, so they can't be rebound; the Ctrl and Alt chords of them can, and
 are listed above. Delete in a pane deletes a character. In the sidebar it
 moves the selected file or folder to the trash, which is the binding in
 the table. Ctrl+click follows a link (a note, `#heading`, footnote, or web
-page), and Ctrl+scroll (or pinch) zooms in or out; neither is a binding. In the live pane, Enter continues a
+page). Ctrl+scroll zooms in or out on Linux and Wayland, and touchpad
+pinch also zooms on macOS. These gestures are not key bindings. In the live pane, Enter continues a
 list item or quote and leaves an empty one; Shift+Enter inserts a hard
 line break. In a table, Tab and Shift+Tab move to the next and previous
 cell, and Enter moves to the cell below, adding a row on the last. Outside

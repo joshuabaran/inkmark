@@ -26,6 +26,8 @@ const TEXT_LINE: f32 = 26.0 / 16.0;
 
 /// How long a key hint stays in the status bar.
 const HINT_TIME: Duration = Duration::from_secs(4);
+/// Quiet period before a continuous zoom gesture writes the layout file.
+const ZOOM_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// How often we look for changes made to the file by other programs.
 const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -851,8 +853,10 @@ struct App {
     empty_recent: usize,
     browser: FileBrowser,
     sidebar: sidebar::Sidebar,
-    /// Mode, minimaps, the split, and the outline width, restored on open.
+    /// Mode, minimaps, the split, the outline width, and zoom, restored on open.
     layout: layout::Layout,
+    /// Deferred layout write after a continuous zoom gesture (pinch or Ctrl+scroll).
+    zoom_save_due: Option<Instant>,
     /// `$XDG_STATE_HOME/inkmark/tabs`, beside the layout file.
     session_store: Option<PathBuf>,
     /// The session file as last written, or as it was when we left it alone.
@@ -1031,9 +1035,12 @@ impl App {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .unwrap_or_default();
         let layout = layout::Layout::load(layout_store);
-        if (layout.zoom - ctx.zoom_factor()).abs() > 1e-5 {
-            ctx.set_zoom_factor(layout.zoom);
-        }
+        // Write `options.zoom_factor` directly before the first pass so egui
+        // keeps the first real window `screen_rect` instead of scaling the
+        // default 10000x10000 placeholder rect through `new_zoom_factor`.
+        ctx.options_mut(|options| {
+            options.zoom_factor = layout.zoom;
+        });
         let mode = layout.mode;
         let code_minimap = layout.code_minimap;
         let live_minimap = layout.live_minimap;
@@ -1115,6 +1122,7 @@ impl App {
             browser: FileBrowser::new(root.clone()),
             sidebar: sidebar::Sidebar::load(sidebar_store),
             layout,
+            zoom_save_due: None,
             session_store,
             session_saved,
             session_adopted: false,
@@ -3248,6 +3256,7 @@ impl App {
             }
         }
         self.layout.mode = self.mode;
+        self.zoom_save_due = None;
         self.layout.save();
     }
 
@@ -3298,22 +3307,44 @@ impl App {
             }
             return;
         }
-        // App chords are taken before a pane sees the key. Matching is
-        // exact, so a pane chord that adds Shift or Alt (Ctrl+Alt+1 is a
-        // heading, Alt+Shift+Left moves a table column) is left for the pane.
+        // App chords are taken before a pane sees the key. Matching is exact
+        // (except an unshifted `Key::Plus` chord, which also accepts Shift on
+        // US layouts when no exact `Shift+Plus` chord matches), so a pane
+        // chord that adds Shift or Alt (Ctrl+Alt+1 is a heading,
+        // Alt+Shift+Left moves a table column) is left for the pane.
         let actions = ctx.input_mut(|i| self.keys.consume(i, Scope::App));
         for action in actions {
             self.run_app_action(ctx, action);
         }
     }
 
-    fn apply_zoom(&mut self, ctx: &egui::Context, changed: bool) {
+    fn apply_zoom(&mut self, ctx: &egui::Context, changed: bool, save_now: bool) {
         if !changed {
             return;
         }
         ctx.set_zoom_factor(self.layout.zoom);
-        self.remember_layout();
+        if save_now {
+            self.remember_layout();
+        } else {
+            self.zoom_save_due = Some(Instant::now() + ZOOM_SAVE_DEBOUNCE);
+            ctx.request_repaint_after(ZOOM_SAVE_DEBOUNCE);
+        }
         self.show_hint(format!("Zoom {}%", self.layout.zoom_percent()));
+    }
+
+    fn flush_zoom_save(&mut self, ctx: &egui::Context) {
+        self.flush_zoom_save_at(ctx, Instant::now());
+    }
+
+    fn flush_zoom_save_at(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(due) = self.zoom_save_due else {
+            return;
+        };
+        if now >= due {
+            self.remember_layout();
+        } else {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
+        }
     }
 
     fn handle_zoom_gestures(&mut self, ctx: &egui::Context) {
@@ -3321,6 +3352,7 @@ impl App {
         let mut point_delta = 0.0_f32;
         let mut pinch_factor = 1.0_f32;
         let mut consumed_wheel = false;
+        let mut ended_wheel = false;
         ctx.input_mut(|i| {
             i.events.retain(|event| match event {
                 egui::Event::MouseWheel {
@@ -3331,15 +3363,20 @@ impl App {
                     ..
                 } if modifiers.command || modifiers.ctrl => {
                     consumed_wheel = true;
-                    if *phase == egui::TouchPhase::Move {
-                        match unit {
-                            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                    match phase {
+                        egui::TouchPhase::Move => match unit {
+                            egui::MouseWheelUnit::Line => {
                                 line_steps += delta.y;
                             }
                             egui::MouseWheelUnit::Point => {
                                 point_delta += delta.y;
                             }
+                            egui::MouseWheelUnit::Page => {}
+                        },
+                        egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                            ended_wheel = true;
                         }
+                        egui::TouchPhase::Start => {}
                     }
                     false
                 }
@@ -3374,7 +3411,12 @@ impl App {
         if (pinch_factor - 1.0).abs() > 1e-6 {
             changed |= self.layout.zoom_by_factor(pinch_factor);
         }
-        self.apply_zoom(ctx, changed);
+        if changed {
+            self.apply_zoom(ctx, true, ended_wheel);
+        } else if ended_wheel && self.zoom_save_due.is_some() {
+            self.remember_layout();
+        }
+        self.flush_zoom_save(ctx);
     }
 
     fn run_app_action(&mut self, ctx: &egui::Context, action: Action) {
@@ -3512,15 +3554,15 @@ impl App {
             Action::ShowSyntax => self.toggle_syntax(),
             Action::ZoomIn => {
                 let changed = self.layout.zoom_in();
-                self.apply_zoom(ctx, changed);
+                self.apply_zoom(ctx, changed, true);
             }
             Action::ZoomOut => {
                 let changed = self.layout.zoom_out();
-                self.apply_zoom(ctx, changed);
+                self.apply_zoom(ctx, changed, true);
             }
             Action::ZoomReset => {
                 let changed = self.layout.zoom_reset();
-                self.apply_zoom(ctx, changed);
+                self.apply_zoom(ctx, changed, true);
             }
             Action::Find => self.open_find(ctx, false),
             Action::Replace => {
@@ -3832,6 +3874,9 @@ impl App {
         if requested {
             // The one-second check may not have run since the last caret move.
             self.remember_session();
+            if self.zoom_save_due.is_some() {
+                self.remember_layout();
+            }
         }
         let dirty = self.dirty_count();
         if requested && !self.logged_close {
@@ -3857,6 +3902,9 @@ impl App {
             }
         }
         if self.close_allowed {
+            if self.zoom_save_due.is_some() {
+                self.remember_layout();
+            }
             if !self.logged_send {
                 session::line("sending close");
                 self.logged_send = true;
@@ -6215,6 +6263,20 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         if let Some(m) = &mut self.measure {
             m.input(raw_input);
+        }
+    }
+
+    #[cfg(feature = "glow")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.zoom_save_due.is_some() {
+            self.remember_layout();
+        }
+    }
+
+    #[cfg(not(feature = "glow"))]
+    fn on_exit(&mut self) {
+        if self.zoom_save_due.is_some() {
+            self.remember_layout();
         }
     }
 }
@@ -16146,5 +16208,102 @@ mod tests {
             .line;
         assert_eq!(code_after, target.line);
         assert_eq!(live_after, target.line);
+    }
+
+    #[test]
+    fn restored_zoom_preserves_first_frame_screen_rect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+        fs::write(&path, "# First frame rect\n").unwrap();
+        fs::write(dir.path().join("layout"), "split\n1\n1\n0.5\n200\n1\n1.3\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let recent = recent::Recent::from_store(Some(dir.path().join("recent")));
+        let mut app = App::with_recent(&ctx, vec![path], recent);
+        assert!((ctx.zoom_factor() - 1.3).abs() < 1e-4);
+
+        let expected_rect = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1000.0, 700.0));
+        let input = egui::RawInput {
+            screen_rect: Some(expected_rect),
+            time: Some(1.0 / 60.0),
+            ..Default::default()
+        };
+        let mut first_rect = egui::Rect::NOTHING;
+        let mut first_ppp = 0.0;
+        let mut out = ctx.run_ui(input, |ui| {
+            first_rect = ui.ctx().content_rect();
+            first_ppp = ui.ctx().pixels_per_point();
+            app.frame(ui);
+        });
+        out.textures_delta.clear();
+        assert_eq!(first_rect, expected_rect);
+        assert!((first_ppp - 1.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn zoom_gesture_saves_are_debounced_and_flushed_on_end_quiet_or_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+        fs::write(&path, "# Debounced zoom\n").unwrap();
+        let layout_path = dir.path().join("layout");
+
+        let mut run = Run::new(dir.path(), vec![path]);
+        assert!(!layout_path.exists());
+
+        // Continuous Ctrl+scroll Move frames zoom in memory without writing disk yet.
+        for _ in 0..3 {
+            run.frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 20.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Trackpad,
+                modifiers: egui::Modifiers::COMMAND.plus(egui::Modifiers::CTRL),
+            }]);
+        }
+        assert!(run.app.zoom_save_due.is_some());
+        assert!(!layout_path.exists());
+        let zoomed = run.app.layout.zoom;
+        assert!(zoomed > 1.0);
+
+        // TouchPhase::End flushes the pending gesture save immediately.
+        run.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::Vec2::ZERO,
+            phase: egui::TouchPhase::End,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: egui::Modifiers::COMMAND.plus(egui::Modifiers::CTRL),
+        }]);
+        assert!(run.app.zoom_save_due.is_none());
+        let saved = layout::Layout::load(Some(layout_path.clone()));
+        assert!((saved.zoom - zoomed).abs() < 1e-4);
+
+        // Pinch defers writing until the quiet period expires.
+        run.frame(vec![egui::Event::Zoom(1.2)]);
+        assert!(run.app.zoom_save_due.is_some());
+        let pinched = run.app.layout.zoom;
+        let before_due = layout::Layout::load(Some(layout_path.clone()));
+        assert!((before_due.zoom - zoomed).abs() < 1e-4);
+
+        let due = run.app.zoom_save_due.unwrap();
+        run.app.flush_zoom_save_at(&run.ctx, due);
+        assert!(run.app.zoom_save_due.is_none());
+        let after_due = layout::Layout::load(Some(layout_path.clone()));
+        assert!((after_due.zoom - pinched).abs() < 1e-4);
+
+        // Keyboard zoom saves immediately without waiting.
+        run.key(egui::Key::Num0, egui::Modifiers::COMMAND);
+        assert!(run.app.zoom_save_due.is_none());
+        let after_reset = layout::Layout::load(Some(layout_path.clone()));
+        assert!((after_reset.zoom - 1.0).abs() < 1e-4);
+
+        // Closing the window flushes a pending gesture save.
+        run.frame(vec![egui::Event::Zoom(1.5)]);
+        assert!(run.app.zoom_save_due.is_some());
+        let before_close = layout::Layout::load(Some(layout_path.clone()));
+        assert!((before_close.zoom - 1.0).abs() < 1e-4);
+        run.close_window();
+        assert!(run.app.zoom_save_due.is_none());
+        let after_close = layout::Layout::load(Some(layout_path));
+        assert!((after_close.zoom - 1.5).abs() < 1e-4);
     }
 }
