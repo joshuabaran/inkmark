@@ -1463,7 +1463,8 @@ impl CodeView {
                 | Action::ZoomOut
                 | Action::ZoomReset
                 | Action::CommandPalette
-                | Action::QuickSwitcher => return false,
+                | Action::QuickSwitcher
+                | Action::Print => return false,
             }
         }
         if let Some(command) = tables::command(action) {

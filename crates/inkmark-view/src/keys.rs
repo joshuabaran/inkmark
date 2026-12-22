@@ -314,9 +314,11 @@ pub enum Action {
     CommandPalette = 85,
     /// Open the quick switcher (files and `#headings`).
     QuickSwitcher = 86,
+    /// Print the active Markdown tab.
+    Print = 87,
 }
 
-const COUNT: usize = 87;
+const COUNT: usize = 88;
 
 impl Action {
     pub const ALL: [Action; COUNT] = [
@@ -407,6 +409,7 @@ impl Action {
         Action::ZoomReset,
         Action::CommandPalette,
         Action::QuickSwitcher,
+        Action::Print,
     ];
 
     pub const fn index(self) -> usize {
@@ -1937,6 +1940,14 @@ const TABLE: &[Builtin] = &[
         description: "Quick switcher (files and headings)",
         chords: &[chord(CTRL_SHIFT, Key::K)],
     },
+    Builtin {
+        action: Action::Print,
+        id: "print",
+        group: Group::File,
+        scope: Scope::App,
+        description: "Print",
+        chords: &[chord(CTRL, Key::P)],
+    },
 ];
 
 impl Listed {
@@ -2052,8 +2063,11 @@ mod tests {
         assert_eq!(map.shortcut_text(Action::SelectParagraph), "Ctrl+Alt+P");
         assert_eq!(map.shortcut_text(Action::CommandPalette), "Ctrl+Shift+P");
         assert_eq!(map.shortcut_text(Action::QuickSwitcher), "Ctrl+Shift+K");
-        // Ctrl+P is reserved for native Print (M8) and must remain unbound.
-        assert_eq!(map.find(Key::P, Modifiers::COMMAND, Scope::App), None);
+        // Ctrl+P triggers native Print (M8) in App scope without conflicting elsewhere.
+        assert_eq!(
+            map.find(Key::P, Modifiers::COMMAND, Scope::App),
+            Some(Action::Print)
+        );
         assert_eq!(map.find_editing(Key::P, Modifiers::COMMAND), None);
         assert_eq!(map.find(Key::P, Modifiers::COMMAND, Scope::Browser), None);
         assert_eq!(map.find(Key::P, Modifiers::COMMAND, Scope::Search), None);
@@ -2082,6 +2096,8 @@ mod tests {
         );
         assert_eq!(map.shortcut_text(Action::ZoomOut), "Ctrl+-");
         assert_eq!(map.shortcut_text(Action::ZoomReset), "Ctrl+0");
+        assert_eq!(map.shortcut_text(Action::Print), "Ctrl+P");
+        assert_eq!(Action::from_id("print"), Some(Action::Print));
     }
 
     #[test]
@@ -2625,6 +2641,8 @@ mod tests {
         assert!(hit("quick_switcher", Action::QuickSwitcher));
         assert!(hit("ctrl+shift+k", Action::QuickSwitcher));
         assert!(hit("ctrl+alt+p", Action::SelectParagraph));
+        assert!(hit("print", Action::Print));
+        assert!(hit("ctrl+p", Action::Print));
         assert!(!hit("cheatsheet", Action::ShowKeys));
         assert!(!hit("ctrl+/", Action::ShowSyntax));
         assert!(hit("", Action::Bold));
@@ -2667,6 +2685,8 @@ mod tests {
         assert_eq!(map.platform_text(mac, Action::ZoomOut), "Cmd+-");
         assert_eq!(map.platform_text(linux, Action::ZoomReset), "Ctrl+0");
         assert_eq!(map.platform_text(mac, Action::ZoomReset), "Cmd+0");
+        assert_eq!(map.platform_text(linux, Action::Print), "Ctrl+P");
+        assert_eq!(map.platform_text(mac, Action::Print), "Cmd+P");
         assert_eq!(map.platform_text(linux, Action::Back), "Alt+Left");
         assert_eq!(map.shortcut_text(Action::Bold), "Ctrl+B");
         assert_eq!(map.platform_text(mac, Action::Bold), "Cmd+B");

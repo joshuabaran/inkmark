@@ -61,6 +61,7 @@ mod measure;
 mod os_theme;
 mod outline;
 mod palette;
+mod print;
 mod recent;
 mod recovery;
 mod save;
@@ -595,6 +596,7 @@ enum DialogKind {
     ExportPdf {
         tab_id: u64,
         default_name: String,
+        open_after: bool,
     },
     Folder,
     /// Pick the folder to move this file or folder into.
@@ -606,10 +608,24 @@ enum DialogResult {
     /// The tab that opened Save As, and the path it chose.
     SaveAs(u64, Option<PathBuf>),
     ExportHtml(u64, Option<PathBuf>),
-    ExportPdf(u64, Option<PathBuf>),
+    ExportPdf(u64, Option<PathBuf>, bool),
     Folder(Option<PathBuf>),
     MoveTo(PathBuf, Option<PathBuf>),
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrintFallback {
+    tab_id: u64,
+    detail: String,
+}
+
+struct ExportDone {
+    label: String,
+    open_path: Option<PathBuf>,
+}
+
+#[cfg(test)]
+type PrintHook = Arc<dyn Fn(&print::PrintJob) -> print::PrintOutcome + Send + Sync>;
 
 /// A place in a document to come back to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -911,7 +927,9 @@ struct App {
     #[cfg(test)]
     opened_urls: Vec<String>,
     dialog: Option<Receiver<DialogResult>>,
-    export_task: Option<Receiver<Result<String, String>>>,
+    export_task: Option<Receiver<Result<ExportDone, String>>>,
+    print_task: Option<Receiver<(u64, print::PrintOutcome)>>,
+    print_fallback: Option<PrintFallback>,
     saves: SaveQueue,
     confirm: Option<Confirm>,
     after_save: AfterSave,
@@ -1027,6 +1045,8 @@ struct App {
     /// Tests receive the dialog kind instead of opening a portal window.
     #[cfg(test)]
     dialog_hook: Option<mpsc::Sender<DialogKind>>,
+    #[cfg(test)]
+    print_hook: Option<PrintHook>,
 }
 
 /// Caret offsets that still land on a character of `doc`.
@@ -1201,6 +1221,8 @@ impl App {
             opened_urls: Vec::new(),
             dialog: None,
             export_task: None,
+            print_task: None,
+            print_fallback: None,
             saves: SaveQueue::new(ctx.clone()),
             confirm: None,
             after_save: AfterSave::default(),
@@ -1259,6 +1281,8 @@ impl App {
             modal_was_open: false,
             #[cfg(test)]
             dialog_hook: None,
+            #[cfg(test)]
+            print_hook: None,
         };
         // No argument reopens the saved tabs, then offers recent files when
         // that list was empty. Files open beside those tabs. A folder
@@ -2534,12 +2558,14 @@ impl App {
                 DialogKind::ExportPdf {
                     tab_id,
                     default_name,
+                    open_after,
                 } => DialogResult::ExportPdf(
                     tab_id,
                     dialog
                         .add_filter("PDF", &["pdf"])
                         .set_file_name(&default_name)
                         .save_file(),
+                    open_after,
                 ),
                 DialogKind::Folder => DialogResult::Folder(dialog.pick_folder()),
                 DialogKind::MoveTo(path) => {
@@ -2565,8 +2591,10 @@ impl App {
             Ok(DialogResult::SaveAs(id, Some(path))) => self.finish_save_as(id, path),
             Ok(DialogResult::ExportHtml(id, Some(path))) => self.finish_export_html(id, path),
             Ok(DialogResult::ExportHtml(_, None)) => {}
-            Ok(DialogResult::ExportPdf(id, Some(path))) => self.finish_export_pdf(id, path),
-            Ok(DialogResult::ExportPdf(_, None)) => {}
+            Ok(DialogResult::ExportPdf(id, Some(path), open_after)) => {
+                self.finish_export_pdf(id, path, open_after)
+            }
+            Ok(DialogResult::ExportPdf(_, None, _)) => {}
             Ok(DialogResult::Folder(Some(path))) => {
                 self.browser.set_root(path);
                 // The picker can be opened while the sidebar is hidden.
@@ -2689,10 +2717,12 @@ impl App {
                 );
                 let result =
                     inkmark_buffer::file::write_atomic(&path, |w| w.write_all(html.as_bytes()))
-                        .map(|_| {
-                            path.file_name()
+                        .map(|_| ExportDone {
+                            label: path
+                                .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string())
+                                .unwrap_or_else(|| path.display().to_string()),
+                            open_path: None,
                         });
                 let _ = tx.send(result.map_err(|err| format!("Export HTML failed: {err}")));
             });
@@ -2706,30 +2736,40 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
+        let tab_id = self.tab().id;
+        self.begin_export_pdf_for(tab_id, false);
+    }
+
+    fn begin_export_pdf_for(&mut self, tab_id: u64, open_after: bool) -> bool {
+        if self.tabs.is_empty() {
+            return false;
+        }
         if self.export_task.is_some() {
             self.show_hint("Export already running");
-            return;
+            return false;
         }
-        if self.tab().is_plain_text() {
+        let index = self.index_of_tab(tab_id).unwrap_or(self.active);
+        let tab = &self.tabs[index];
+        if tab.is_plain_text() {
             self.show_hint("PDF export is for Markdown files");
-            return;
+            return false;
         }
-        let default_name = self
-            .tab()
+        let default_name = tab
             .doc
             .path()
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
             .map_or_else(|| "untitled.pdf".to_owned(), |s| format!("{s}.pdf"));
-        let tab_id = self.tab().id;
+        let target_id = tab.id;
         self.spawn_dialog(DialogKind::ExportPdf {
-            tab_id,
+            tab_id: target_id,
             default_name,
-        });
+            open_after,
+        })
     }
 
-    fn finish_export_pdf(&mut self, id: u64, path: PathBuf) {
+    fn finish_export_pdf(&mut self, id: u64, path: PathBuf, open_after: bool) {
         if self.export_task.is_some() {
             self.show_hint("Export already running");
             return;
@@ -2778,10 +2818,12 @@ impl App {
                 .map_err(|err| format!("Export PDF failed: {err}"))
                 .and_then(|pdf| {
                     inkmark_buffer::file::write_atomic(&path, |w| w.write_all(&pdf))
-                        .map(|_| {
-                            path.file_name()
+                        .map(|_| ExportDone {
+                            label: path
+                                .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string())
+                                .unwrap_or_else(|| path.display().to_string()),
+                            open_path: open_after.then(|| path.clone()),
                         })
                         .map_err(|err| format!("Export PDF failed: {err}"))
                 });
@@ -2802,14 +2844,108 @@ impl App {
                 self.export_task = Some(rx);
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
-            Ok(Ok(name)) => {
-                self.show_hint(format!("Exported {name}"));
+            Ok(Ok(ExportDone { label, open_path })) => {
+                self.show_hint(format!("Exported {label}"));
+                if let Some(path) = open_path {
+                    self.open_external(normalized_path(&path));
+                }
             }
             Ok(Err(message)) => {
                 self.error = Some(message);
             }
             Err(TryRecvError::Disconnected) => {
                 self.error = Some("Export failed unexpectedly".to_owned());
+            }
+        }
+    }
+
+    fn begin_print(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        if self.tab().is_plain_text() {
+            self.show_hint("Printing is for Markdown files");
+            return;
+        }
+        if self.print_task.is_some() {
+            self.show_hint("Print already in progress");
+            return;
+        }
+        self.print_fallback = None;
+        let tab = self.tab();
+        let tab_id = tab.id;
+        let doc = &tab.doc;
+        let file_name = doc
+            .path()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty());
+        let title = match file_name {
+            Some(name) => format!("Print {name}"),
+            None => "Print".to_owned(),
+        };
+        let output_basename = doc
+            .path()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let base_dir = doc
+            .path()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let fallback_title = output_basename.clone();
+        let job = print::PrintJob {
+            tab_id,
+            title,
+            output_basename,
+            markdown: doc.slice(0..doc.len()).into_owned(),
+            base_dir,
+            fallback_title,
+        };
+        let (tx, rx) = mpsc::channel();
+        #[cfg(test)]
+        if let Some(hook) = self.print_hook.clone() {
+            let outcome = hook(&job);
+            let _ = tx.send((job.tab_id, outcome));
+            self.print_task = Some(rx);
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("inkmark-print".into())
+            .stack_size(32 << 20)
+            .spawn(move || {
+                let outcome = print::print_document(&job);
+                let _ = tx.send((job.tab_id, outcome));
+            });
+        match spawned {
+            Ok(_) => self.print_task = Some(rx),
+            Err(err) => self.error = Some(format!("Print failed: {err}")),
+        }
+    }
+
+    fn poll_print(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.print_task.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => {
+                self.print_task = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Ok((_, print::PrintOutcome::Printed)) => {
+                self.show_hint("Sent to printer");
+            }
+            Ok((_, print::PrintOutcome::Cancelled)) => {}
+            Ok((tab_id, print::PrintOutcome::NoBackend { detail })) => {
+                self.print_fallback = Some(PrintFallback { tab_id, detail });
+            }
+            Ok((_, print::PrintOutcome::Failed(message))) => {
+                self.error = Some(message);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.error = Some("Print failed unexpectedly".to_owned());
             }
         }
     }
@@ -4042,6 +4178,7 @@ impl App {
             Action::OpenConfig => self.open_config(),
             Action::ExportHtml => self.begin_export_html(),
             Action::ExportPdf => self.begin_export_pdf(),
+            Action::Print => self.begin_print(),
             Action::CopyHtml => self.copy_as_html(ctx),
             Action::CloseTab => self.close_tab(self.active),
             Action::ReopenTab => self.reopen_closed(),
@@ -4539,27 +4676,54 @@ impl App {
     }
 
     fn banner_ui(&mut self, ui: &mut egui::Ui) {
-        let mut action = None;
+        let mut dismiss_error = false;
         if let Some(message) = &self.error {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(message).color(theme::current(ui.ctx()).error));
                 if ui.button("Dismiss").clicked() {
-                    action = Some("dismiss");
+                    dismiss_error = true;
                 }
             });
         }
-        if self.tabs.is_empty() {
-            if action == Some("dismiss") {
-                self.error = None;
+        let mut fallback_export = None;
+        let mut dismiss_fallback = false;
+        if let Some(fallback) = &self.print_fallback {
+            let can_export_pdf = self
+                .index_of_tab(fallback.tab_id)
+                .or_else(|| (!self.tabs.is_empty()).then_some(self.active))
+                .is_some_and(|i| !self.tabs[i].is_plain_text());
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label(
+                    "No Print portal backend is running (install xdg-desktop-portal-gtk or another Print portal). Export a PDF and open it in the default viewer instead?",
+                );
+                if !fallback.detail.is_empty() {
+                    label.on_hover_text(&fallback.detail);
+                }
+                if can_export_pdf && ui.button("Export PDF…").clicked() {
+                    fallback_export = Some(fallback.tab_id);
+                }
+                if ui.button("Dismiss").clicked() {
+                    dismiss_fallback = true;
+                }
+            });
+        }
+        if dismiss_error {
+            self.error = None;
+        }
+        if let Some(tab_id) = fallback_export {
+            if self.begin_export_pdf_for(tab_id, true) {
+                self.print_fallback = None;
             }
+        } else if dismiss_fallback {
+            self.print_fallback = None;
+        }
+        if self.tabs.is_empty() {
             return;
         }
         let Some(banner) = self.tab().banner else {
-            if action == Some("dismiss") {
-                self.error = None;
-            }
             return;
         };
+        let mut action = None;
         let recovery_state = self.tab().recovery.clone();
         ui.horizontal(|ui| match banner {
             Banner::DiskChanged => {
@@ -4627,7 +4791,6 @@ impl App {
             },
         });
         match action {
-            Some("dismiss") => self.error = None,
             Some("reload") => self.reload(),
             Some("keep") => {
                 let was_missing = banner == Banner::DiskMissing
@@ -4685,11 +4848,13 @@ impl App {
         let outline_tip = binding_tip(&self.keys, Action::ToggleOutline);
         let export_html_shortcut = self.keys.shortcut_text(Action::ExportHtml);
         let export_pdf_shortcut = self.keys.shortcut_text(Action::ExportPdf);
+        let print_shortcut = self.keys.shortcut_text(Action::Print);
         let copy_html_shortcut = self.keys.shortcut_text(Action::CopyHtml);
         let mut toggle_files = false;
         let mut toggle_outline = false;
         let mut do_export_html = false;
         let mut do_export_pdf = false;
+        let mut do_print = false;
         let mut do_copy_html = false;
         ui.horizontal(|ui| {
             // « and » are drawn by Hack. They sit at the outer edges.
@@ -4733,6 +4898,11 @@ impl App {
                             do_export_pdf = true;
                             ui.close();
                         }
+                        let print_btn = egui::Button::new("Print…").shortcut_text(&print_shortcut);
+                        if ui.add(print_btn).clicked() {
+                            do_print = true;
+                            ui.close();
+                        }
                         let copy_btn =
                             egui::Button::new("Copy as HTML").shortcut_text(&copy_html_shortcut);
                         if ui.add(copy_btn).clicked() {
@@ -4759,6 +4929,9 @@ impl App {
         }
         if do_export_pdf {
             self.begin_export_pdf();
+        }
+        if do_print {
+            self.begin_print();
         }
         if do_copy_html {
             self.copy_as_html(&ctx);
@@ -5621,6 +5794,7 @@ impl App {
                                 | Action::ExportHtml
                                 | Action::ExportPdf
                                 | Action::CopyHtml
+                                | Action::Print
                                 | Action::Bold
                                 | Action::Italic
                                 | Action::Code
@@ -7244,6 +7418,7 @@ impl App {
         self.handle_zoom_gestures(&ctx);
         self.poll_dialog(&ctx);
         self.poll_export(&ctx);
+        self.poll_print(&ctx);
         self.check_disk(&ctx);
         self.guard_close(&ctx);
         // Dialogs take the keyboard before the panes see it.
@@ -7254,6 +7429,7 @@ impl App {
         self.hold_focus_for_dialogs(&ctx);
 
         let show_banner = self.error.is_some()
+            || self.print_fallback.is_some()
             || self
                 .tabs
                 .get(self.active)
@@ -11961,12 +12137,12 @@ mod tests {
 
         run.app.keys.set(
             Action::PinSearchResult,
-            vec![keys::Chord::parse("Ctrl+P").unwrap()],
+            vec![keys::Chord::parse("Ctrl+J").unwrap()],
         );
         run.app.install_keys();
         assert_eq!(
             run.app.keys.shortcut_text(Action::PinSearchResult),
-            "Ctrl+P"
+            "Ctrl+J"
         );
         run.key(egui::Key::F, shift);
         run.frame(vec![]);
@@ -11985,7 +12161,7 @@ mod tests {
         );
         assert_eq!(run.app.tab().doc.path(), Some(beta.as_path()));
         assert_eq!(text(&run.app), "token\n");
-        run.key(egui::Key::P, egui::Modifiers::COMMAND);
+        run.key(egui::Key::J, egui::Modifiers::COMMAND);
         run.settle();
         assert_eq!(run.app.tab().doc.path(), Some(gamma.as_path()));
         assert!(!run.app.tab().preview);
@@ -11998,12 +12174,12 @@ mod tests {
             }
             run.frame(vec![]);
         }
-        run.frame(vec![egui::Event::Text("ctrl+p".into())]);
+        run.frame(vec![egui::Event::Text("ctrl+j".into())]);
         assert!(
             run.text_rect("Open the selected folder-search result in a pinned tab")
                 .is_some()
         );
-        assert!(run.text_rect("Ctrl+P").is_some());
+        assert!(run.text_rect("Ctrl+J").is_some());
         assert!(run.text_rect("Toggle the line's task checkbox").is_none());
     }
 
@@ -16817,11 +16993,13 @@ mod tests {
             DialogKind::ExportPdf {
                 tab_id: md_tab_id,
                 default_name: "hello.pdf".to_owned(),
+                open_after: false,
             }
         );
 
         let pdf_dest = dir.path().join("exported.pdf");
-        run.app.finish_export_pdf(md_tab_id, pdf_dest.clone());
+        run.app
+            .finish_export_pdf(md_tab_id, pdf_dest.clone(), false);
         let deadline = Instant::now() + Duration::from_secs(10);
         while run.app.export_task.is_some() {
             assert!(Instant::now() < deadline, "background PDF export timed out");
@@ -16832,6 +17010,10 @@ mod tests {
         assert!(pdf_bytes.starts_with(b"%PDF-"), "missing PDF header");
         assert!(!pdf_bytes.is_empty());
         assert_eq!(hint(&run.app), "Exported exported.pdf");
+        assert!(
+            run.app.opened_urls.is_empty(),
+            "normal Export PDF must not open external viewer"
+        );
 
         run.app.activate(1);
         run.app.run_app_action(&ctx, Action::CopyHtml);
@@ -16858,7 +17040,7 @@ mod tests {
         let md_tab_id = run.app.tab().id;
 
         // Refuses overwriting the exporting tab's own source file.
-        run.app.finish_export_pdf(md_tab_id, md_path.clone());
+        run.app.finish_export_pdf(md_tab_id, md_path.clone(), false);
         assert!(run.app.export_task.is_none());
         assert!(
             run.app
@@ -16872,7 +17054,8 @@ mod tests {
 
         // Refuses overwriting another open tab's file.
         run.app.error = None;
-        run.app.finish_export_pdf(md_tab_id, other_path.clone());
+        run.app
+            .finish_export_pdf(md_tab_id, other_path.clone(), false);
         assert!(run.app.export_task.is_none());
         assert!(
             run.app
@@ -16904,7 +17087,7 @@ mod tests {
         run.app.begin_export_pdf();
         assert_eq!(hint(&run.app), "Export already running");
         let dest = dir.path().join("second.pdf");
-        run.app.finish_export_pdf(md_tab_id, dest.clone());
+        run.app.finish_export_pdf(md_tab_id, dest.clone(), false);
         assert_eq!(hint(&run.app), "Export already running");
         assert!(!dest.exists());
     }
@@ -16930,6 +17113,157 @@ mod tests {
             run.text_rect("Export").is_none(),
             "Export menu should be hidden on plain-text tab"
         );
+    }
+
+    #[test]
+    fn ctrl_p_prints_markdown_handles_outcomes_and_guards_plain_text_and_concurrency() {
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("report.md");
+        let txt_path = dir.path().join("notes.txt");
+        fs::write(&md_path, "# Quarterly\n\nBody.\n").unwrap();
+        fs::write(&txt_path, "plain\n").unwrap();
+
+        let mut run = Run::new(dir.path(), vec![md_path.clone(), txt_path]);
+        let md_tab_id = run.app.tab().id;
+
+        let seen: Arc<Mutex<Vec<print::PrintJob>>> = Arc::new(Mutex::new(Vec::new()));
+        let next_outcome: Arc<Mutex<print::PrintOutcome>> =
+            Arc::new(Mutex::new(print::PrintOutcome::Printed));
+
+        let seen_hook = Arc::clone(&seen);
+        let outcome_hook = Arc::clone(&next_outcome);
+        run.app.print_hook = Some(Arc::new(move |job: &print::PrintJob| {
+            seen_hook.lock().unwrap().push(job.clone());
+            outcome_hook.lock().unwrap().clone()
+        }));
+
+        run.key(egui::Key::P, egui::Modifiers::COMMAND);
+        assert_eq!(hint(&run.app), "Sent to printer");
+        assert!(run.app.error.is_none());
+        assert!(run.app.print_fallback.is_none());
+        {
+            let jobs = seen.lock().unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].tab_id, md_tab_id);
+            assert_eq!(jobs[0].title, "Print report.md");
+            assert_eq!(jobs[0].output_basename.as_deref(), Some("report"));
+            assert_eq!(jobs[0].markdown, "# Quarterly\n\nBody.\n");
+            assert_eq!(jobs[0].base_dir.as_deref(), Some(dir.path()));
+            assert_eq!(jobs[0].fallback_title.as_deref(), Some("report"));
+        }
+
+        run.app.hint = None;
+        *next_outcome.lock().unwrap() = print::PrintOutcome::Cancelled;
+        run.key(egui::Key::P, egui::Modifiers::COMMAND);
+        assert_eq!(hint(&run.app), "");
+        assert!(run.app.error.is_none());
+        assert!(run.app.print_fallback.is_none());
+
+        *next_outcome.lock().unwrap() = print::PrintOutcome::Failed("CUPS offline".to_owned());
+        run.key(egui::Key::P, egui::Modifiers::COMMAND);
+        assert_eq!(run.app.error.as_deref(), Some("CUPS offline"));
+        run.app.error = None;
+
+        let (_tx, rx) = mpsc::channel();
+        run.app.print_task = Some(rx);
+        run.app.begin_print();
+        assert_eq!(hint(&run.app), "Print already in progress");
+        run.app.print_task = None;
+
+        run.app.activate(1);
+        run.key(egui::Key::P, egui::Modifiers::COMMAND);
+        assert_eq!(hint(&run.app), "Printing is for Markdown files");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn status_bar_export_menu_lists_print_on_markdown_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("doc.md");
+        fs::write(&md_path, "# Doc\n").unwrap();
+
+        let mut run = Run::new(dir.path(), vec![md_path]);
+        run.frame(vec![]);
+        run.click_text("Export");
+        run.frame(vec![]);
+        assert!(
+            run.text_rect("Print…").is_some(),
+            "Export menu should list Print… on Markdown tabs"
+        );
+    }
+
+    #[test]
+    fn print_no_backend_banner_offers_pdf_export_and_opens_viewer_or_dismisses() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("guide.md");
+        fs::write(&md_path, "# Guide\n\nFallback test.\n").unwrap();
+
+        let mut run = Run::new(dir.path(), vec![md_path]);
+        let md_tab_id = run.app.tab().id;
+        let (kinds_tx, kinds_rx) = mpsc::channel();
+        run.app.dialog_hook = Some(kinds_tx);
+        run.app.print_hook = Some(Arc::new(|_| print::PrintOutcome::NoBackend {
+            detail: "org.freedesktop.DBus.Error.ServiceUnknown".to_owned(),
+        }));
+
+        run.key(egui::Key::P, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!(run.app.print_fallback.is_some());
+        assert!(run.text_rect("Export PDF…").is_some());
+        assert!(run.text_rect("Dismiss").is_some());
+
+        run.click_text("Dismiss");
+        run.frame(vec![]);
+        assert!(run.app.print_fallback.is_none());
+        assert!(kinds_rx.try_recv().is_err());
+
+        run.key(egui::Key::P, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!(run.app.print_fallback.is_some());
+        run.click_text("Export PDF…");
+        run.frame(vec![]);
+        assert!(run.app.print_fallback.is_none());
+        assert_eq!(
+            kinds_rx.try_recv().unwrap(),
+            DialogKind::ExportPdf {
+                tab_id: md_tab_id,
+                default_name: "guide.pdf".to_owned(),
+                open_after: true,
+            }
+        );
+
+        let pdf_dest = dir.path().join("guide-fallback.pdf");
+        run.app.finish_export_pdf(md_tab_id, pdf_dest.clone(), true);
+        let result = run
+            .app
+            .export_task
+            .take()
+            .expect("background export task started")
+            .recv()
+            .expect("background export completed");
+        let (tx, rx) = mpsc::channel();
+        tx.send(result).unwrap();
+        run.app.export_task = Some(rx);
+        let ctx = run.ctx.clone();
+        run.app.poll_export(&ctx);
+
+        let pdf_bytes = fs::read(&pdf_dest).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"), "missing PDF header");
+        assert_eq!(hint(&run.app), "Exported guide-fallback.pdf");
+        let expected_open = normalized_path(&pdf_dest).to_string_lossy().into_owned();
+        assert_eq!(run.app.opened_urls, vec![expected_open]);
+
+        run.key(egui::Key::P, egui::Modifiers::COMMAND);
+        run.app.close_tab(0);
+        assert!(run.app.tabs.is_empty());
+        run.frame(vec![]);
+        assert!(run.app.print_fallback.is_some());
+        assert!(run.text_rect("Dismiss").is_some());
+        run.click_text("Dismiss");
+        run.frame(vec![]);
+        assert!(run.app.print_fallback.is_none());
     }
 
     #[test]
@@ -19574,7 +19908,8 @@ mod tests {
         let mut run = Run::new(dir.path(), Some(path.clone()));
         assert!(run.app.tab().code.has_focus(&run.ctx));
 
-        // Ctrl+P is reserved for native Print (M8) and must not open the palette.
+        // Ctrl+P triggers native Print (M8) and must not open the palette.
+        run.app.print_hook = Some(Arc::new(|_| print::PrintOutcome::Cancelled));
         run.key(egui::Key::P, egui::Modifiers::COMMAND);
         assert!(!run.app.palette.is_open());
 
