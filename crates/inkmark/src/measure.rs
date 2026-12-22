@@ -163,7 +163,13 @@ impl Measure {
     }
 
     /// Call at the end of every frame.
-    pub fn frame(&mut self, ctx: &egui::Context, settled: bool, line_count: usize) -> Step {
+    pub fn frame(
+        &mut self,
+        ctx: &egui::Context,
+        settled: bool,
+        saving: bool,
+        line_count: usize,
+    ) -> Step {
         let now = Instant::now();
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
         // Every phase but idle keeps frames coming.
@@ -226,6 +232,9 @@ impl Measure {
                 Step::Idle
             }
             Phase::Save { done } => {
+                if saving {
+                    return Step::Idle;
+                }
                 if *done >= SAVES {
                     self.phase = idle_phase(now);
                     return Step::Idle;

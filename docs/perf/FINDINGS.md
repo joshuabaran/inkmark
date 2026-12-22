@@ -259,6 +259,15 @@ any change to the live wrap width.
 
 ### 10. File open and save: Open rejected; save confirmed on real disks
 
+> **Fixed in CRO-122 (2026-12-22):** saving snapshots the rope (`O(1)`
+> shared nodes) and hands the atomic write + fsync off to a dedicated
+> save worker, preserving disk-stamp checks and dirty/history tracking
+> for edits made in flight. `micro/file/save_*` now times the UI-thread
+> handoff (disk check + snapshot): ~230 ns at 1, 5 and 10 MB (down from
+> 2.8, 6.4 and 11.3 ms). In the real window, `app/save_10mb` is 5.2 µs
+> p50 / 69 µs max (10 µs p50 / 60 µs max on NVMe btrfs, down from
+> 12.3 ms).
+
 - **Opening is fast.** `micro/file/open_5mb` is 3.4 ms and `open_10mb`
   6.8 ms (1.5 GB/s).
 - **Saving takes 6–13 ms on the UI thread.** On the NVMe (btrfs), fsync

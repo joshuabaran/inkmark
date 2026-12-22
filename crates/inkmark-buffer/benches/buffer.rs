@@ -146,10 +146,15 @@ fn files(c: &mut Criterion) {
         g.bench_function(format!("open_{name}"), |b| {
             b.iter(|| black_box(Document::open(&path).unwrap()))
         });
-        // Encode, write, fsync, rename and directory fsync on the disk
-        // under the temp dir.
+        // UI-thread share of a save: disk-stamp check and rope snapshot
+        // (`SaveSnapshot::write` runs off the UI thread).
         let mut doc = Document::open(&path).unwrap();
-        g.bench_function(format!("save_{name}"), |b| b.iter(|| doc.save().unwrap()));
+        g.bench_function(format!("save_{name}"), |b| {
+            b.iter(|| {
+                black_box(doc.disk_status().unwrap());
+                black_box(doc.prepare_save().unwrap())
+            })
+        });
         // The once-a-second disk check.
         g.throughput(Throughput::Elements(1));
         g.bench_function(format!("disk_status_{name}"), |b| {

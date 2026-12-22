@@ -123,10 +123,24 @@ impl History {
         self.done.push(t);
     }
 
-    pub(crate) fn mark_saved(&mut self) {
+    pub(crate) fn current_id(&self) -> Option<u64> {
+        self.done.last().map(|t| t.id)
+    }
+
+    pub(crate) fn save_token(&mut self) -> Option<u64> {
         self.seal();
-        self.saved_id = self.done.last().map(|t| t.id);
-        self.saved_unreachable = false;
+        self.current_id()
+    }
+
+    pub(crate) fn mark_saved_at(&mut self, token: Option<u64>) {
+        let reachable = match token {
+            None => true,
+            Some(id) => {
+                self.done.iter().any(|t| t.id == id) || self.undone.iter().any(|t| t.id == id)
+            }
+        };
+        self.saved_id = token;
+        self.saved_unreachable = !reachable;
     }
 
     pub(crate) fn is_dirty(&self) -> bool {

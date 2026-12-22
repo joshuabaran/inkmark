@@ -33,6 +33,77 @@ impl fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
+/// Opaque marker identifying the document's history point captured by a [`SaveSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaveToken(Option<u64>);
+
+/// An immutable snapshot of a [`Document`] ready to be written on a worker thread.
+///
+/// Cloning the underlying rope is O(1) (shared tree nodes), so capturing this
+/// on the UI thread stays well under 1 ms even for large documents.
+pub struct SaveSnapshot {
+    rope: Rope,
+    encoding: Encoding,
+    path: PathBuf,
+    token: SaveToken,
+}
+
+impl fmt::Debug for SaveSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveSnapshot")
+            .field("path", &self.path)
+            .field("len", &self.rope.len_bytes())
+            .field("encoding", &self.encoding)
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SaveSnapshot {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn token(&self) -> SaveToken {
+        self.token
+    }
+
+    /// Writes the snapshot atomically to disk and returns the receipt to pass
+    /// back to [`Document::commit_save`] on the UI thread.
+    pub fn write(self) -> io::Result<SaveReceipt> {
+        let stamp = file::write_atomic(&self.path, |out| {
+            file::encode(&self.rope, self.encoding, out)
+        })?;
+        Ok(SaveReceipt {
+            path: self.path,
+            stamp,
+            token: self.token,
+        })
+    }
+}
+
+/// Completed atomic write returned by [`SaveSnapshot::write`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveReceipt {
+    path: PathBuf,
+    stamp: DiskStamp,
+    token: SaveToken,
+}
+
+impl SaveReceipt {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn stamp(&self) -> DiskStamp {
+        self.stamp
+    }
+
+    pub fn token(&self) -> SaveToken {
+        self.token
+    }
+}
+
 /// The source of truth: a rope addressed by UTF-8 byte offsets, with one
 /// undo history and an epoch that bumps on every change.
 pub struct Document {
@@ -90,6 +161,42 @@ impl Document {
         })
     }
 
+    /// Captures an immutable snapshot for writing to the current path off the
+    /// UI thread. Errors with `NotFound` if the document has no path.
+    pub fn prepare_save(&mut self) -> io::Result<SaveSnapshot> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "document has no path"))?;
+        Ok(self.prepare_save_as(path))
+    }
+
+    /// Captures an immutable snapshot for writing to `path` off the UI thread.
+    /// Seals the current undo step so later typing never merges into the
+    /// snapshotted transaction.
+    pub fn prepare_save_as(&mut self, path: impl Into<PathBuf>) -> SaveSnapshot {
+        let token = SaveToken(self.history.save_token());
+        SaveSnapshot {
+            rope: self.rope.clone(),
+            encoding: self.encoding,
+            path: path.into(),
+            token,
+        }
+    }
+
+    /// Applies a completed [`SaveReceipt`] from [`SaveSnapshot::write`].
+    /// Keeps `is_dirty()` true if edits happened after the snapshot was taken.
+    pub fn commit_save(&mut self, receipt: SaveReceipt) {
+        self.path = Some(receipt.path);
+        self.disk_stamp = Some(receipt.stamp);
+        self.history.mark_saved_at(receipt.token.0);
+    }
+
+    /// The history token at the document's current state (without sealing).
+    pub fn current_save_token(&self) -> SaveToken {
+        SaveToken(self.history.current_id())
+    }
+
     /// Saves to the current path. Errors with `NotFound` if there isn't one.
     pub fn save(&mut self) -> io::Result<()> {
         let path = self
@@ -100,11 +207,8 @@ impl Document {
     }
 
     pub fn save_as(&mut self, path: impl Into<PathBuf>) -> io::Result<()> {
-        let path = path.into();
-        let stamp = file::write_atomic(&path, |out| file::encode(&self.rope, self.encoding, out))?;
-        self.path = Some(path);
-        self.disk_stamp = Some(stamp);
-        self.history.mark_saved();
+        let receipt = self.prepare_save_as(path).write()?;
+        self.commit_save(receipt);
         Ok(())
     }
 
@@ -214,6 +318,11 @@ impl Document {
     /// Whether this document has a recorded on-disk stamp from opening or saving.
     pub fn has_disk_stamp(&self) -> bool {
         self.disk_stamp.is_some()
+    }
+
+    /// The last on-disk stamp recorded when this document was opened or saved.
+    pub fn disk_stamp(&self) -> Option<DiskStamp> {
+        self.disk_stamp
     }
 
     pub fn encoding(&self) -> Encoding {
@@ -896,5 +1005,97 @@ mod tests {
             std::fs::read(&path).unwrap(),
             b"\xEF\xBB\xBFrecovered\r\ntext\r\n"
         );
+    }
+
+    #[test]
+    fn snapshot_save_preserves_dirty_when_edited_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "start\n").unwrap();
+
+        let t0 = Instant::now();
+        let mut doc = Document::open(&path).unwrap();
+        type_text(&mut doc, 6, "ab", t0);
+        assert!(doc.is_dirty());
+
+        let snap = doc.prepare_save().unwrap();
+        assert_eq!(doc.current_save_token(), snap.token());
+
+        // Typing right after prepare_save (within coalesce window) starts a new
+        // transaction so the snapshotted state stays intact.
+        type_text(&mut doc, 8, "c", t0 + Duration::from_millis(50));
+        assert_ne!(doc.current_save_token(), snap.token());
+
+        let receipt = snap.write().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "start\nab");
+
+        doc.commit_save(receipt);
+        assert!(doc.is_dirty());
+        assert_eq!(doc.disk_status().unwrap(), DiskStatus::Unchanged);
+
+        // Undoing the in-flight edit returns to the exact saved state (clean).
+        doc.undo();
+        assert_eq!(doc.slice(0..doc.len()), "start\nab");
+        assert!(!doc.is_dirty());
+        doc.redo();
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn snapshot_save_tracks_undo_and_branched_history_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "base\n").unwrap();
+
+        let t0 = Instant::now();
+        let mut doc = Document::open(&path).unwrap();
+        type_text(&mut doc, 5, "v1", t0);
+        let snap1 = doc.prepare_save().unwrap();
+
+        // Undo while snap1 is in flight (saved state is still reachable via redo).
+        doc.undo();
+        let receipt1 = snap1.write().unwrap();
+        doc.commit_save(receipt1);
+        assert!(doc.is_dirty());
+        doc.redo();
+        assert!(!doc.is_dirty());
+
+        // Now branch past the snapshotted state while snap2 is in flight.
+        type_text(&mut doc, 7, "v2", t0 + Duration::from_secs(1));
+        let snap2 = doc.prepare_save().unwrap();
+        doc.undo();
+        type_text(&mut doc, 7, "alt", t0 + Duration::from_secs(2));
+        let receipt2 = snap2.write().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "base\nv1v2");
+
+        doc.commit_save(receipt2);
+        // The snapshotted transaction was dropped on branch: stays dirty even after undo.
+        assert!(doc.is_dirty());
+        doc.undo();
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn snapshot_save_detects_external_write_after_rename_before_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "v1\n").unwrap();
+
+        let mut doc = Document::open(&path).unwrap();
+        doc.apply(
+            vec![Edit::insert(3, "v2\n")],
+            caret(3),
+            caret(6),
+            EditKind::Other,
+        )
+        .unwrap();
+        let snap = doc.prepare_save().unwrap();
+        let receipt = snap.write().unwrap();
+
+        // Another program modifies the file after our rename, before commit_save runs.
+        std::fs::write(&path, "external\n").unwrap();
+
+        doc.commit_save(receipt);
+        assert_eq!(doc.disk_status().unwrap(), DiskStatus::Modified);
     }
 }
