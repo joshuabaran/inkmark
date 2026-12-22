@@ -19,6 +19,12 @@ const DEFAULT_FRACTION: f32 = 0.5;
 const FRACTION_MIN: f32 = 0.02;
 const FRACTION_MAX: f32 = 0.98;
 
+pub(crate) const ZOOM_DEFAULT: f32 = 1.0;
+pub(crate) const ZOOM_MIN: f32 = 0.5;
+pub(crate) const ZOOM_MAX: f32 = 3.0;
+pub(crate) const ZOOM_STEP: f32 = 0.1;
+pub(crate) const SCROLL_ZOOM_SPEED: f32 = 1.0 / 200.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Split,
@@ -56,6 +62,8 @@ pub(crate) struct Layout {
     pub outline_width: f32,
     /// Whether the outline is showing. A hidden outline keeps its width.
     pub outline_visible: bool,
+    /// Interface zoom factor (`ZOOM_MIN..=ZOOM_MAX`, `1.0` = 100%).
+    pub zoom: f32,
 }
 
 impl Layout {
@@ -66,6 +74,7 @@ impl Layout {
         let mut code_fraction = DEFAULT_FRACTION;
         let mut outline_width = outline::PREFERRED_WIDTH;
         let mut outline_visible = true;
+        let mut zoom = ZOOM_DEFAULT;
         if let Some(path) = &store
             && let Ok(text) = std::fs::read_to_string(path)
         {
@@ -96,6 +105,12 @@ impl Layout {
             if let Some(flag) = lines.next() {
                 outline_visible = flag != "0";
             }
+            // A file written before zoom existed has no line here and stays at 100%.
+            if let Some(parsed) = lines.next().and_then(|line| line.parse::<f32>().ok())
+                && parsed.is_finite()
+            {
+                zoom = parsed.clamp(ZOOM_MIN, ZOOM_MAX);
+            }
         }
         Self {
             store,
@@ -105,6 +120,7 @@ impl Layout {
             code_fraction,
             outline_width,
             outline_visible,
+            zoom,
         }
     }
 
@@ -121,12 +137,60 @@ impl Layout {
         let _ = std::fs::write(
             store,
             format!(
-                "{}\n{code}\n{live}\n{}\n{}\n{outline}\n",
+                "{}\n{code}\n{live}\n{}\n{}\n{outline}\n{}\n",
                 self.mode.as_str(),
                 self.code_fraction,
                 self.outline_width,
+                self.zoom,
             ),
         );
+    }
+
+    pub(crate) fn zoom_by_steps(&mut self, steps: f32) -> bool {
+        if !steps.is_finite() || steps == 0.0 {
+            return false;
+        }
+        let prev = self.zoom;
+        let raw = prev + steps * ZOOM_STEP;
+        // Integer steps snap off-grid zoom (from pinch or point-scroll) onto
+        // the 0.1 grid so repeated keyboard steps never drift; the snap error
+        // is at most 0.05, so a full ±0.1 step never reverses direction.
+        let snapped = if (steps - steps.round()).abs() < 1e-4 && steps.abs() >= 1.0 {
+            (raw * 10.0).round() / 10.0
+        } else {
+            raw
+        };
+        let next = snapped.clamp(ZOOM_MIN, ZOOM_MAX);
+        self.zoom = next;
+        (next - prev).abs() > 1e-5
+    }
+
+    pub(crate) fn zoom_in(&mut self) -> bool {
+        self.zoom_by_steps(1.0)
+    }
+
+    pub(crate) fn zoom_out(&mut self) -> bool {
+        self.zoom_by_steps(-1.0)
+    }
+
+    pub(crate) fn zoom_reset(&mut self) -> bool {
+        let prev = self.zoom;
+        self.zoom = ZOOM_DEFAULT;
+        (self.zoom - prev).abs() > 1e-5
+    }
+
+    pub(crate) fn zoom_by_factor(&mut self, factor: f32) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        let prev = self.zoom;
+        let next = (prev * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+        self.zoom = next;
+        (next - prev).abs() > 1e-5
+    }
+
+    pub(crate) fn zoom_percent(&self) -> u32 {
+        (self.zoom * 100.0).round() as u32
     }
 
     /// Where to put the divider in an editor area `width` pixels wide.
@@ -201,15 +265,21 @@ mod tests {
         assert_eq!(missing.code_fraction, 0.5);
         assert_eq!(missing.outline_width, outline::PREFERRED_WIDTH);
         assert!(missing.outline_visible);
+        assert_eq!(missing.zoom, ZOOM_DEFAULT);
 
         let path = dir.path().join("layout");
-        std::fs::write(&path, "nope\nxyz\nabc\nnope\nwide\n").unwrap();
-        let garbage = Layout::load(Some(path));
+        std::fs::write(&path, "nope\nxyz\nabc\nnope\nwide\n1\nNaN\n").unwrap();
+        let garbage = Layout::load(Some(path.clone()));
         assert_eq!(garbage.mode, Mode::Split);
         assert!(garbage.code_minimap && garbage.live_minimap);
         assert_eq!(garbage.code_fraction, 0.5);
         assert_eq!(garbage.outline_width, outline::PREFERRED_WIDTH);
         assert!(garbage.outline_visible);
+        assert_eq!(garbage.zoom, ZOOM_DEFAULT);
+
+        std::fs::write(&path, "split\n1\n1\n0.5\n200\n1\ninf\n").unwrap();
+        let infinite = Layout::load(Some(path));
+        assert_eq!(infinite.zoom, ZOOM_DEFAULT);
     }
 
     #[test]
@@ -224,6 +294,7 @@ mod tests {
         assert_eq!(layout.code_fraction, FRACTION_MAX);
         assert_eq!(layout.outline_width, outline::MIN_WIDTH);
         assert!(layout.outline_visible);
+        assert_eq!(layout.zoom, ZOOM_DEFAULT);
         layout.save();
         let again = Layout::load(Some(path.clone()));
         assert_eq!(again.mode, layout.mode);
@@ -232,11 +303,102 @@ mod tests {
         assert_eq!(again.code_fraction, layout.code_fraction);
         assert_eq!(again.outline_width, layout.outline_width);
         assert!(again.outline_visible);
+        assert_eq!(again.zoom, ZOOM_DEFAULT);
 
+        // 6-line legacy file without zoom defaults to 1.0.
         std::fs::write(&path, "split\n1\n1\n0.5\n200\n0\n").unwrap();
-        let hidden = Layout::load(Some(path));
+        let hidden = Layout::load(Some(path.clone()));
         assert!(!hidden.outline_visible);
         assert_eq!(hidden.outline_width, 200.0);
+        assert_eq!(hidden.zoom, ZOOM_DEFAULT);
+
+        // Out-of-range zoom values clamp to ZOOM_MIN..=ZOOM_MAX and persist.
+        std::fs::write(&path, "split\n1\n1\n0.5\n200\n1\n9.5\n").unwrap();
+        let high = Layout::load(Some(path.clone()));
+        assert_eq!(high.zoom, ZOOM_MAX);
+        high.save();
+        assert_eq!(Layout::load(Some(path.clone())).zoom, ZOOM_MAX);
+
+        std::fs::write(&path, "split\n1\n1\n0.5\n200\n1\n0.1\n").unwrap();
+        let low = Layout::load(Some(path.clone()));
+        assert_eq!(low.zoom, ZOOM_MIN);
+        low.save();
+        assert_eq!(Layout::load(Some(path)).zoom, ZOOM_MIN);
+    }
+
+    #[test]
+    fn zoom_steps_factors_and_reset_stay_clamped_and_drift_free() {
+        let mut layout = Layout::load(None);
+        assert_eq!(layout.zoom, ZOOM_DEFAULT);
+        assert_eq!(layout.zoom_percent(), 100);
+        assert!(!layout.zoom_reset());
+
+        // 0.9 -> 1.0 -> 1.1 -> 1.0 has no floating-point drift.
+        assert!(layout.zoom_out());
+        assert_eq!(layout.zoom, 0.9);
+        assert_eq!(layout.zoom_percent(), 90);
+        assert!(layout.zoom_in());
+        assert_eq!(layout.zoom, 1.0);
+        assert!(layout.zoom_in());
+        assert_eq!(layout.zoom, 1.1);
+        assert_eq!(layout.zoom_percent(), 110);
+        assert!(layout.zoom_out());
+        assert_eq!(layout.zoom, 1.0);
+
+        // Step down to ZOOM_MIN and verify clamping.
+        for expected in [0.9, 0.8, 0.7, 0.6, 0.5] {
+            assert!(layout.zoom_out());
+            assert!(
+                (layout.zoom - expected).abs() < 1e-6,
+                "{} vs {expected}",
+                layout.zoom
+            );
+        }
+        assert!(!layout.zoom_out());
+        assert_eq!(layout.zoom, ZOOM_MIN);
+
+        // Step up across the entire range to ZOOM_MAX without drift.
+        for step in 6..=30 {
+            assert!(layout.zoom_in());
+            let expected = step as f32 / 10.0;
+            assert!(
+                (layout.zoom - expected).abs() < 1e-6,
+                "step {step}: {} vs {expected}",
+                layout.zoom
+            );
+        }
+        assert!(!layout.zoom_in());
+        assert_eq!(layout.zoom, ZOOM_MAX);
+        assert_eq!(layout.zoom_percent(), 300);
+
+        // Reset returns to 1.0.
+        assert!(layout.zoom_reset());
+        assert_eq!(layout.zoom, ZOOM_DEFAULT);
+        assert!(!layout.zoom_reset());
+
+        // Fractional steps accumulate without snapping away small increments.
+        for _ in 0..4 {
+            assert!(layout.zoom_by_steps(0.25));
+        }
+        assert!((layout.zoom - 1.1).abs() < 1e-5, "{}", layout.zoom);
+        assert!(!layout.zoom_by_steps(0.0));
+        assert!(!layout.zoom_by_steps(f32::NAN));
+        assert!(!layout.zoom_by_steps(f32::INFINITY));
+
+        // Factor scaling rejects invalid inputs and clamps to bounds.
+        assert!(layout.zoom_reset());
+        assert!(!layout.zoom_by_factor(0.0));
+        assert!(!layout.zoom_by_factor(-1.5));
+        assert!(!layout.zoom_by_factor(f32::NAN));
+        assert!(!layout.zoom_by_factor(f32::INFINITY));
+        assert!(layout.zoom_by_factor(1.5));
+        assert!((layout.zoom - 1.5).abs() < 1e-5);
+        assert!(layout.zoom_by_factor(10.0));
+        assert_eq!(layout.zoom, ZOOM_MAX);
+        assert!(!layout.zoom_by_factor(1.2));
+        assert!(layout.zoom_by_factor(0.01));
+        assert_eq!(layout.zoom, ZOOM_MIN);
+        assert!(!layout.zoom_by_factor(0.5));
     }
 
     #[test]

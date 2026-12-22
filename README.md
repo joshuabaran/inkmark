@@ -222,6 +222,9 @@ inkmark                                # browses the current directory and shows
 | — | Export as standalone HTML (`export_html`) |
 | — | Copy as HTML (`copy_html`) |
 | — | Export as PDF (`export_pdf`) |
+| Ctrl+=, Ctrl++, Ctrl+Shift+= | Zoom in (`zoom_in`) |
+| Ctrl+- | Zoom out (`zoom_out`) |
+| Ctrl+0 | Reset zoom to 100% (`zoom_reset`) |
 
 Ctrl+Shift+/ opens this list of Markdown syntax. Each row shows the source in the code font and the same text rendered as in the live pane. Escape closes it, and clicking a row inserts that snippet at the caret.
 
@@ -231,7 +234,8 @@ table, so they can't be rebound; the Ctrl and Alt chords of them can, and
 are listed above. Delete in a pane deletes a character. In the sidebar it
 moves the selected file or folder to the trash, which is the binding in
 the table. Ctrl+click follows a link (a note, `#heading`, footnote, or web
-page) and is not a binding either. In the live pane, Enter continues a
+page). Ctrl+scroll zooms in or out on Linux and Wayland, and touchpad
+pinch also zooms on macOS. These gestures are not key bindings. In the live pane, Enter continues a
 list item or quote and leaves an empty one; Shift+Enter inserts a hard
 line break. In a table, Tab and Shift+Tab move to the next and previous
 cell, and Enter moves to the cell below, adding a row on the last. Outside
@@ -290,7 +294,8 @@ taken is refused. If a file open in a tab is renamed or moved, that tab stays op
 with its unsaved edits. Trashing it keeps the text and marks the tab missing. The sidebar's width, and whether it is showing,
 are remembered under `$XDG_STATE_HOME/inkmark`, with the editor layout:
 which of the code and live panes are open, each pane's minimap, the split
-between them, the outline's width, and whether the outline is showing.
+between them, the outline's width, whether the outline is showing, and the
+zoom level.
 « and » at the edges of the status bar show or hide the sidebar and the
 outline. Drag the lines between the sidebar, the panes, and the outline
 to set those widths. Ctrl+/ or F1 lists the keys in effect.

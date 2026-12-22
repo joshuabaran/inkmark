@@ -1436,7 +1436,10 @@ impl CodeView {
                 | Action::OpenConfig
                 | Action::ExportHtml
                 | Action::CopyHtml
-                | Action::ExportPdf => return false,
+                | Action::ExportPdf
+                | Action::ZoomIn
+                | Action::ZoomOut
+                | Action::ZoomReset => return false,
             }
         }
         if let Some(command) = tables::command(action) {
