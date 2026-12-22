@@ -545,6 +545,19 @@ impl LiveView {
         lines::lock_focus_ctx(ctx, self.id);
     }
 
+    /// Runs an editor or table action programmatically (e.g. from the command palette).
+    /// Returns `false` when a table action does not apply at the current caret.
+    pub fn execute_action(
+        &mut self,
+        doc: &mut Document,
+        parse: &ParseOutput,
+        action: Action,
+    ) -> bool {
+        let mut from_table = false;
+        self.run_editor_action(doc, parse, action, false, &mut from_table)
+            .is_some()
+    }
+
     pub fn has_focus(&self, ctx: &egui::Context) -> bool {
         ctx.memory(|m| m.has_focus(self.id))
     }

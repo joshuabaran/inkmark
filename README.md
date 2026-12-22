@@ -43,9 +43,11 @@ disk are the only source of truth: no accounts, sync or plugins.
   fontconfig (Omarchy's `omarchy font set` included) unless you choose your
   own. The sidebar, status bar, and dialogs use Hack, so the folder and
   unsaved marks render the same on every machine.
-- **Folder sidebar**: browse a directory of notes; open, create, rename
-  and move them (drag and drop works), or move them to the trash. Search
-  the folder, and show or hide the outline.
+- **Folder sidebar, quick switcher, and command palette**: browse a
+  directory of notes; open, create, rename and move them (drag and drop
+  works), or move them to the trash. Search the folder, show or hide the
+  outline, fuzzy-switch files and `#headings` with `Ctrl+Shift+K`, or run
+  any command from the `Ctrl+Shift+P` command palette.
 - **Links you can follow**: Ctrl+click a link to open another note, jump
   to a heading or footnote, or open a web page; Alt+Left goes back.
 
@@ -200,7 +202,7 @@ inkmark                                # browses the current directory and shows
 | Shift+F3 | Find the previous match (`find_previous`) |
 | Ctrl+G | Go to line (`go_to_line`) |
 | Ctrl+D | Select word (`select_word`) |
-| Ctrl+Shift+P | Select paragraph (`select_paragraph`) |
+| Ctrl+Alt+P | Select paragraph (`select_paragraph`) |
 | Ctrl+Shift+Backslash | Jump to the matching fence or brackets (`match_bracket`) |
 | Ctrl+Shift+F | Search the open folder (`search_folder`) |
 | Ctrl+Enter | Open the selected folder-search result in a pinned tab (`pin_search_result`) |
@@ -230,8 +232,20 @@ inkmark                                # browses the current directory and shows
 | Ctrl+=, Ctrl++, Ctrl+Shift+= | Zoom in (`zoom_in`) |
 | Ctrl+- | Zoom out (`zoom_out`) |
 | Ctrl+0 | Reset zoom to 100% (`zoom_reset`) |
+| Ctrl+Shift+P | Open the command palette (`command_palette`) |
+| Ctrl+Shift+K | Quick switcher (files and headings) (`quick_switcher`) |
 
 Ctrl+Shift+/ opens this list of Markdown syntax. Each row shows the source in the code font and the same text rendered as in the live pane. Escape closes it, and clicking a row inserts that snippet at the caret.
+
+Ctrl+Shift+P opens the command palette (`>` mode), listing every available
+command with its current configured shortcut—including unbound actions such
+as **Export as standalone HTML**, **Export as PDF**, and **Copy as HTML**.
+Ctrl+Shift+K opens the quick switcher for fuzzy-switching open tabs and
+files in the open folder (following the sidebar's **All files** visibility
+filter). Inside the palette, prefix the query with `>` for commands, `#`
+for fuzzy `#headings` in the active Markdown document (recording your
+previous position for Alt+Left), or clear the prefix for files. Escape
+closes the palette and returns focus to the active pane.
 
 Arrows, Home, End, Page Up, Page Down, Backspace, Enter and Tab edit as
 usual, and holding Shift extends a selection. Those keys are not in the

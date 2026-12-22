@@ -310,9 +310,13 @@ pub enum Action {
     ZoomOut = 83,
     /// Reset interface zoom to 100%.
     ZoomReset = 84,
+    /// Open the command palette (`>` mode).
+    CommandPalette = 85,
+    /// Open the quick switcher (files and `#headings`).
+    QuickSwitcher = 86,
 }
 
-const COUNT: usize = 85;
+const COUNT: usize = 87;
 
 impl Action {
     pub const ALL: [Action; COUNT] = [
@@ -401,6 +405,8 @@ impl Action {
         Action::ZoomIn,
         Action::ZoomOut,
         Action::ZoomReset,
+        Action::CommandPalette,
+        Action::QuickSwitcher,
     ];
 
     pub const fn index(self) -> usize {
@@ -1677,7 +1683,7 @@ const TABLE: &[Builtin] = &[
         group: Group::Edit,
         scope: Scope::Editor,
         description: "Select paragraph",
-        chords: &[chord(CTRL_SHIFT, Key::P)],
+        chords: &[chord(CTRL_ALT, Key::P)],
     },
     Builtin {
         action: Action::MatchBracket,
@@ -1915,6 +1921,22 @@ const TABLE: &[Builtin] = &[
         description: "Reset zoom to 100%",
         chords: &[chord(CTRL, Key::Num0)],
     },
+    Builtin {
+        action: Action::CommandPalette,
+        id: "command_palette",
+        group: Group::View,
+        scope: Scope::App,
+        description: "Open the command palette",
+        chords: &[chord(CTRL_SHIFT, Key::P)],
+    },
+    Builtin {
+        action: Action::QuickSwitcher,
+        id: "quick_switcher",
+        group: Group::Navigation,
+        scope: Scope::App,
+        description: "Quick switcher (files and headings)",
+        chords: &[chord(CTRL_SHIFT, Key::K)],
+    },
 ];
 
 impl Listed {
@@ -2027,7 +2049,14 @@ mod tests {
             "Ctrl+Alt+Shift+Backspace"
         );
         assert_eq!(map.shortcut_text(Action::SelectWord), "Ctrl+D");
-        assert_eq!(map.shortcut_text(Action::SelectParagraph), "Ctrl+Shift+P");
+        assert_eq!(map.shortcut_text(Action::SelectParagraph), "Ctrl+Alt+P");
+        assert_eq!(map.shortcut_text(Action::CommandPalette), "Ctrl+Shift+P");
+        assert_eq!(map.shortcut_text(Action::QuickSwitcher), "Ctrl+Shift+K");
+        // Ctrl+P is reserved for native Print (M8) and must remain unbound.
+        assert_eq!(map.find(Key::P, Modifiers::COMMAND, Scope::App), None);
+        assert_eq!(map.find_editing(Key::P, Modifiers::COMMAND), None);
+        assert_eq!(map.find(Key::P, Modifiers::COMMAND, Scope::Browser), None);
+        assert_eq!(map.find(Key::P, Modifiers::COMMAND, Scope::Search), None);
         assert_eq!(
             map.shortcut_text(Action::MatchBracket),
             "Ctrl+Shift+Backslash"
@@ -2591,6 +2620,11 @@ mod tests {
         assert!(hit("ctrl++", Action::ZoomIn));
         assert!(hit("ctrl+-", Action::ZoomOut));
         assert!(hit("ctrl+0", Action::ZoomReset));
+        assert!(hit("command_palette", Action::CommandPalette));
+        assert!(hit("ctrl+shift+p", Action::CommandPalette));
+        assert!(hit("quick_switcher", Action::QuickSwitcher));
+        assert!(hit("ctrl+shift+k", Action::QuickSwitcher));
+        assert!(hit("ctrl+alt+p", Action::SelectParagraph));
         assert!(!hit("cheatsheet", Action::ShowKeys));
         assert!(!hit("ctrl+/", Action::ShowSyntax));
         assert!(hit("", Action::Bold));
@@ -2699,7 +2733,7 @@ mod tests {
         // Shift-tolerant Key::Plus must never match other shifted keys.
         assert_eq!(
             map.find(
-                Key::P,
+                Key::Q,
                 Modifiers::COMMAND.plus(Modifiers::SHIFT),
                 Scope::App
             ),

@@ -487,6 +487,19 @@ impl CodeView {
         lines::lock_focus_ctx(ctx, self.id);
     }
 
+    /// Runs an editor or table action programmatically (e.g. from the command palette).
+    /// Returns `false` if the action does not apply in the current state (for example
+    /// a table row/column command outside a table or a Markdown command in plain text).
+    pub fn execute_action(
+        &mut self,
+        doc: &mut Document,
+        parse: Option<&ParseOutput>,
+        action: Action,
+    ) -> bool {
+        let mut from_table = false;
+        self.run_editor_action(doc, parse, action, false, &mut from_table)
+    }
+
     /// Draws and edits `doc`. `parse`, when given, is brought up to date
     /// after this frame's edits and colors the Markdown syntax.
     pub fn show(
@@ -1448,7 +1461,9 @@ impl CodeView {
                 | Action::ExportPdf
                 | Action::ZoomIn
                 | Action::ZoomOut
-                | Action::ZoomReset => return false,
+                | Action::ZoomReset
+                | Action::CommandPalette
+                | Action::QuickSwitcher => return false,
             }
         }
         if let Some(command) = tables::command(action) {

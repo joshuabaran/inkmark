@@ -206,6 +206,10 @@ impl FileBrowser {
         self.tree.root()
     }
 
+    pub fn selected(&self) -> Option<&Path> {
+        self.selected.as_deref()
+    }
+
     /// The sidebar's "All files" toggle. A folder search uses the same filter.
     pub fn show_all(&self) -> bool {
         self.tree.show_all()

@@ -60,6 +60,7 @@ mod links;
 mod measure;
 mod os_theme;
 mod outline;
+mod palette;
 mod recent;
 mod recovery;
 mod save;
@@ -73,6 +74,7 @@ use findbar::FindState;
 use folder_search::{FolderSearch, SearchChoice, SearchOpen};
 use gotoline::GoToLine;
 pub(crate) use layout::Mode;
+use palette::{HeadingItem, OpenTabInfo, Palette, PaletteChoice, PaletteContext, PaletteMode};
 mod sidebar;
 
 const USAGE: &str = "\
@@ -979,10 +981,16 @@ struct App {
     /// stick. This frame the pane's own lock applies, and an arrow must
     /// not move egui's focus away from it.
     keys_arm_lock: bool,
+    /// A pointer click inside the palette modal closed it on the same frame
+    /// the modal still painted, so wait one frame for the modal layer to clear
+    /// before restoring editor focus.
+    keys_defer_focus: bool,
     /// Ctrl+Shift+/. The Markdown syntax cheatsheet.
     show_syntax: bool,
     /// Rows for the cheatsheet. Drawn only while `show_syntax` is set.
     syntax: Cheatsheet,
+    /// Ctrl+Shift+P (commands) and Ctrl+Shift+K (quick switcher for files and `#headings`).
+    palette: Palette,
     /// Asks for a new name for this file or folder.
     rename: Option<RenamePrompt>,
     /// Asks before moving this file or folder to the trash.
@@ -1128,6 +1136,7 @@ impl App {
         let code_minimap = layout.code_minimap;
         let live_minimap = layout.live_minimap;
         let search_ctx = ctx.clone();
+        let palette_ctx = ctx.clone();
         let parse_ctx = ctx.clone();
         let diff_ctx = ctx.clone();
         let initial_doc = Document::default();
@@ -1228,8 +1237,10 @@ impl App {
             keys_return_focus: false,
             keys_focus_filter: false,
             keys_arm_lock: false,
+            keys_defer_focus: false,
             show_syntax: false,
             syntax: Cheatsheet::new(fonts.clone()),
+            palette: Palette::new(move || palette_ctx.request_repaint()),
             rename: None,
             trash_confirm: None,
             trash: Box::new(SystemTrash),
@@ -3789,6 +3800,20 @@ impl App {
             }
             return;
         }
+        if self.palette.is_open() {
+            let (cmd, quick) = ctx.input_mut(|i| {
+                (
+                    self.keys.consume_action(i, Action::CommandPalette),
+                    self.keys.consume_action(i, Action::QuickSwitcher),
+                )
+            });
+            if cmd {
+                self.toggle_palette(PaletteMode::Commands);
+            } else if quick {
+                self.toggle_palette(PaletteMode::Files);
+            }
+            return;
+        }
         // App chords are taken before a pane sees the key. Matching is exact
         // (except an unshifted `Key::Plus` chord, which also accepts Shift on
         // US layouts when no exact `Shift+Plus` chord matches), so a pane
@@ -3919,6 +3944,8 @@ impl App {
                     | Action::SearchFolder
                     | Action::ShowKeys
                     | Action::ShowSyntax
+                    | Action::CommandPalette
+                    | Action::QuickSwitcher
                     | Action::ReopenTab
                     | Action::ZoomIn
                     | Action::ZoomOut
@@ -3936,6 +3963,7 @@ impl App {
             Action::RecentFiles => {
                 self.show_keys = false;
                 self.show_syntax = false;
+                self.palette.close();
                 if self.tabs.is_empty() {
                     // The pane already shows the list. Ctrl+R only clears a
                     // dialog that was covering it.
@@ -4034,6 +4062,8 @@ impl App {
             Action::NewFolder => self.begin_new_folder(),
             Action::ShowKeys => self.toggle_keys(),
             Action::ShowSyntax => self.toggle_syntax(),
+            Action::CommandPalette => self.toggle_palette(PaletteMode::Commands),
+            Action::QuickSwitcher => self.toggle_palette(PaletteMode::Files),
             Action::ZoomIn => {
                 let changed = self.layout.zoom_in();
                 self.apply_zoom(ctx, changed, true);
@@ -4197,9 +4227,35 @@ impl App {
         // made before they draw. `finish_keys_focus` asks after they draw.
     }
 
-    /// The key list or the syntax cheatsheet is up.
+    /// Ctrl+Shift+P opens the command palette (`>`), Ctrl+Shift+K opens the
+    /// quick switcher (files and `#headings`). Pressing the same mode's chord
+    /// closes it; pressing the other mode's chord switches modes in place.
+    fn toggle_palette(&mut self, mode: PaletteMode) {
+        if self.palette.is_open() {
+            if self.palette.mode() == mode {
+                self.close_palette();
+            } else {
+                self.palette.switch_mode(mode);
+            }
+            return;
+        }
+        if self.modal_open() {
+            return;
+        }
+        self.recent_list = None;
+        let root = self.browser.root().to_path_buf();
+        let show_all = self.browser.show_all();
+        self.palette.open(mode, &root, show_all);
+    }
+
+    fn close_palette(&mut self) {
+        self.palette.close();
+        self.show_recent_if_empty();
+    }
+
+    /// The key list, the syntax cheatsheet, or the command palette is up.
     fn overlay_open(&self) -> bool {
-        self.show_keys || self.show_syntax
+        self.show_keys || self.show_syntax || self.palette.is_open()
     }
 
     /// Puts keyboard focus back on the code or live pane that had it.
@@ -4229,6 +4285,9 @@ impl App {
             // begin_pass already saw the unlocked arrow. Drop that focus
             // move so the key edits the pane and the pane keeps the keyboard.
             ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+        if std::mem::take(&mut self.keys_defer_focus) {
+            return;
         }
         let closing = self.keys_return_focus && !self.overlay_open();
         self.keys_return_focus = self.overlay_open();
@@ -5402,6 +5461,315 @@ impl App {
             .is_ok()
         {
             self.show_match(after);
+        }
+    }
+
+    fn palette_ui(&mut self, ctx: &egui::Context) {
+        if !self.palette.is_open() {
+            return;
+        }
+        let root = self.browser.root().to_path_buf();
+        let show_all = self.browser.show_all();
+        let available_actions = self.palette_available_actions();
+        let open_tabs = self.palette_open_tabs();
+        let headings = self.palette_headings();
+        let has_document = !self.tabs.is_empty();
+        let is_markdown = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| !tab.is_plain_text());
+        let caret = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.selection().head)
+            .unwrap_or(0);
+        let pctx = PaletteContext {
+            root: &root,
+            show_all,
+            keys: &self.keys,
+            available_actions: &available_actions,
+            open_tabs: &open_tabs,
+            headings: &headings,
+            has_document,
+            is_markdown,
+            caret,
+        };
+        let step = self.palette.show(ctx, &pctx);
+        match step.choice {
+            PaletteChoice::None => {}
+            PaletteChoice::Closed => {
+                self.show_recent_if_empty();
+                if step.via_click && !self.tabs.is_empty() && !self.modal_open() {
+                    self.keys_defer_focus = true;
+                }
+            }
+            PaletteChoice::RunAction(action) => {
+                self.run_palette_action(ctx, action);
+                if step.via_click
+                    && !self.tabs.is_empty()
+                    && !self.modal_open()
+                    && self.keys_return_focus
+                {
+                    self.keys_defer_focus = true;
+                }
+            }
+            PaletteChoice::OpenFile { path, pin } => {
+                self.open_tab(path, pin);
+                if step.via_click && !self.tabs.is_empty() && !self.modal_open() {
+                    self.keys_defer_focus = true;
+                }
+            }
+            PaletteChoice::ActivateTab { tab_id, pin } => {
+                if let Some(index) = self.index_of_tab(tab_id) {
+                    if pin {
+                        self.tabs[index].preview = false;
+                    }
+                    self.activate(index);
+                }
+                if step.via_click && !self.tabs.is_empty() && !self.modal_open() {
+                    self.keys_defer_focus = true;
+                }
+            }
+            PaletteChoice::JumpHeading(offset) => {
+                if !self.tabs.is_empty() {
+                    let here = self.here();
+                    self.jump_to(offset);
+                    self.remember(here);
+                    if step.via_click {
+                        self.keys_defer_focus = true;
+                    }
+                }
+            }
+        }
+        self.eat_overlay_keys(ctx);
+    }
+
+    fn palette_available_actions(&self) -> Vec<Action> {
+        let has_browser_selection = self.browser.selected().is_some();
+        if self.tabs.is_empty() {
+            return Action::ALL
+                .into_iter()
+                .filter(|&action| {
+                    matches!(
+                        action,
+                        Action::OpenFile
+                            | Action::OpenFolder
+                            | Action::OpenConfig
+                            | Action::NewFile
+                            | Action::NewFolder
+                            | Action::RecentFiles
+                            | Action::ToggleSidebar
+                            | Action::ToggleOutline
+                            | Action::SearchFolder
+                            | Action::ShowKeys
+                            | Action::ShowSyntax
+                            | Action::QuickSwitcher
+                            | Action::ReopenTab
+                            | Action::ZoomIn
+                            | Action::ZoomOut
+                            | Action::ZoomReset
+                    ) || (has_browser_selection
+                        && matches!(action, Action::Rename | Action::MoveToTrash))
+                })
+                .collect();
+        }
+        let tab = self.tab();
+        let plain_text = tab.is_plain_text();
+        let read_only = tab.is_read_only();
+        let has_file_target = tab.doc.path().is_some() || has_browser_selection;
+        let tab_count = self.tabs.len();
+
+        Action::ALL
+            .into_iter()
+            .filter(|&action| {
+                if matches!(action, Action::CommandPalette | Action::PinSearchResult) {
+                    return false;
+                }
+                if matches!(action, Action::Rename | Action::MoveToTrash) && !has_file_target {
+                    return false;
+                }
+                if matches!(
+                    action,
+                    Action::TabNext | Action::TabPrevious | Action::TabLeft | Action::TabRight
+                ) && tab_count < 2
+                {
+                    return false;
+                }
+                let tab_slot = match action {
+                    Action::Tab1 => Some(1),
+                    Action::Tab2 => Some(2),
+                    Action::Tab3 => Some(3),
+                    Action::Tab4 => Some(4),
+                    Action::Tab5 => Some(5),
+                    Action::Tab6 => Some(6),
+                    Action::Tab7 => Some(7),
+                    Action::Tab8 => Some(8),
+                    Action::Tab9 => Some(9),
+                    _ => None,
+                };
+                if tab_slot.is_some_and(|slot| slot > tab_count || tab_count < 2) {
+                    return false;
+                }
+                if plain_text
+                    && (action.scope() == Scope::Table
+                        || action.heading_level().is_some()
+                        || matches!(
+                            action,
+                            Action::CycleMode
+                                | Action::FocusCode
+                                | Action::FocusLive
+                                | Action::ExportHtml
+                                | Action::ExportPdf
+                                | Action::CopyHtml
+                                | Action::Bold
+                                | Action::Italic
+                                | Action::Code
+                                | Action::Strikethrough
+                                | Action::Link
+                                | Action::ToggleTask
+                        ))
+                {
+                    return false;
+                }
+                if read_only
+                    && matches!(
+                        action,
+                        Action::Save
+                            | Action::SaveAs
+                            | Action::Replace
+                            | Action::Undo
+                            | Action::Redo
+                            | Action::DeleteWordLeft
+                            | Action::DeleteWordRight
+                    )
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
+    fn palette_open_tabs(&self) -> Vec<OpenTabInfo> {
+        let mut seen = vec![false; self.tabs.len()];
+        let mut out = Vec::with_capacity(self.tabs.len());
+        for &index in &self.mru {
+            if let Some(tab) = self.tabs.get(index)
+                && !seen[index]
+            {
+                seen[index] = true;
+                out.push(OpenTabInfo {
+                    tab_id: tab.id,
+                    path: tab.doc.path().map(Path::to_path_buf),
+                    title: tab.title(),
+                    dirty: tab.doc.is_dirty(),
+                    active: index == self.active,
+                });
+            }
+        }
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if !seen[index] {
+                out.push(OpenTabInfo {
+                    tab_id: tab.id,
+                    path: tab.doc.path().map(Path::to_path_buf),
+                    title: tab.title(),
+                    dirty: tab.doc.is_dirty(),
+                    active: index == self.active,
+                });
+            }
+        }
+        out
+    }
+
+    fn palette_headings(&mut self) -> Vec<HeadingItem> {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return Vec::new();
+        };
+        let Some(parse) = tab.parse() else {
+            return Vec::new();
+        };
+        self.outline
+            .refresh(tab.id, parse.revision(), &tab.doc, parse.output());
+        self.outline
+            .rows()
+            .iter()
+            .map(|heading| HeadingItem {
+                level: heading.level,
+                text: heading.text.clone(),
+                offset: heading.offset,
+                line: tab.doc.byte_to_line(heading.offset) + 1,
+            })
+            .collect()
+    }
+
+    fn run_palette_action(&mut self, ctx: &egui::Context, action: Action) {
+        match action.scope() {
+            Scope::App => {
+                let sidebar_was_visible = self.sidebar.visible;
+                self.run_app_action(ctx, action);
+                let moved_focus_to_panel = matches!(
+                    action,
+                    Action::Find | Action::Replace | Action::GoToLine | Action::SearchFolder
+                ) || (action == Action::ToggleSidebar
+                    && !sidebar_was_visible
+                    && self.sidebar.visible);
+                if moved_focus_to_panel {
+                    self.keys_return_focus = false;
+                    self.modal_was_open = false;
+                }
+            }
+            Scope::Browser => {
+                let target = self
+                    .tabs
+                    .get(self.active)
+                    .and_then(|tab| tab.doc.path().map(Path::to_path_buf))
+                    .or_else(|| self.browser.selected().map(Path::to_path_buf));
+                if let Some(path) = target {
+                    match action {
+                        Action::Rename => self.begin_rename(path),
+                        Action::MoveToTrash => self.trash_confirm = Some(path),
+                        _ => {}
+                    }
+                }
+            }
+            Scope::Editor | Scope::Table => {
+                if self.tabs.is_empty() {
+                    return;
+                }
+                let use_code = self.tab().is_plain_text()
+                    || self.tab().focus == Pane::Code
+                    || matches!(
+                        action,
+                        Action::SelectWord | Action::SelectParagraph | Action::MatchBracket
+                    );
+                let current_sel = self.selection();
+                let (executed, new_selection) = {
+                    let tab = self.tab_mut();
+                    let Tab {
+                        doc, code, kind, ..
+                    } = tab;
+                    if use_code {
+                        code.mirror_selection(current_sel);
+                        let parse_out = match kind {
+                            TabKind::Markdown { parse, .. } => Some(parse.output()),
+                            TabKind::PlainText { .. } => None,
+                        };
+                        let ok = code.execute_action(doc, parse_out, action);
+                        (ok, code.selection())
+                    } else if let TabKind::Markdown { parse, live } = kind {
+                        let ok = live.execute_action(doc, parse.output(), action);
+                        (ok, live.selection())
+                    } else {
+                        (false, code.selection())
+                    }
+                };
+                if executed {
+                    self.show_match(new_selection);
+                } else if action.scope() == Scope::Table {
+                    self.show_hint("Move the caret into a table first");
+                }
+            }
+            Scope::Search => {}
         }
     }
 
@@ -6882,6 +7250,7 @@ impl App {
         self.recent_ui(&ctx);
         self.keys_ui(&ctx);
         self.syntax_ui(&ctx);
+        self.palette_ui(&ctx);
         self.hold_focus_for_dialogs(&ctx);
 
         let show_banner = self.error.is_some()
@@ -12106,7 +12475,7 @@ mod tests {
 
         run.key(
             egui::Key::P,
-            egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+            egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT),
         );
         let para = run.app.tab().code.selection().range();
         assert_eq!(&text(&run.app)[para.clone()], "one two\n");
@@ -19169,5 +19538,318 @@ mod tests {
         assert_eq!(r.app.sync_autosave_at(t3), None);
         r.app.flush_saves();
         assert_eq!(fs::read_to_string(&path).unwrap(), "base\nv1\nv2\n");
+    }
+
+    fn settle_palette_files(run: &mut Run) {
+        for _ in 0..1000 {
+            run.frame(vec![]);
+            if run.app.palette.files_settled() {
+                run.frame(vec![]);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("palette folder scan did not settle");
+    }
+
+    fn focus_palette_field(run: &mut Run) {
+        let field = egui::Id::unique("palette_query");
+        for _ in 0..6 {
+            if run.ctx.memory(|m| m.has_focus(field)) {
+                return;
+            }
+            run.frame(vec![]);
+        }
+        assert!(
+            run.ctx.memory(|m| m.has_focus(field)),
+            "palette query field did not gain focus"
+        );
+    }
+
+    #[test]
+    fn command_palette_runs_unbound_and_editor_actions_and_restores_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        fs::write(&path, "hello world\n").unwrap();
+        let mut run = Run::new(dir.path(), Some(path.clone()));
+        assert!(run.app.tab().code.has_focus(&run.ctx));
+
+        // Ctrl+P is reserved for native Print (M8) and must not open the palette.
+        run.key(egui::Key::P, egui::Modifiers::COMMAND);
+        assert!(!run.app.palette.is_open());
+
+        // Rebind ExportPdf so we can verify the palette reflects live KeyMap chords.
+        run.app.keys.set(
+            Action::ExportPdf,
+            vec![inkmark_view::keys::Chord::parse("Ctrl+Alt+E").unwrap()],
+        );
+
+        let (dialog_tx, dialog_rx) = mpsc::channel();
+        run.app.dialog_hook = Some(dialog_tx);
+
+        // Ctrl+Shift+P opens command palette in '>' mode.
+        let ctrl_shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        run.key(egui::Key::P, ctrl_shift);
+        assert!(run.app.palette.is_open());
+        assert_eq!(run.app.palette.mode(), PaletteMode::Commands);
+        assert_eq!(run.app.palette.query(), ">");
+        focus_palette_field(&mut run);
+        assert!(!run.app.tab().code.has_focus(&run.ctx));
+
+        // Typing filters commands without editing the underlying document.
+        run.frame(vec![egui::Event::Text("export".into())]);
+        assert_eq!(text(&run.app), "hello world\n");
+        assert_eq!(run.app.palette.selected(), 0);
+        run.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(run.app.palette.selected(), 1);
+        run.key(egui::Key::ArrowUp, egui::Modifiers::NONE);
+        assert_eq!(run.app.palette.selected(), 0);
+
+        run.frame(vec![egui::Event::Text(" pdf".into())]);
+        assert_eq!(text(&run.app), "hello world\n");
+        assert!(run.text_rect("File  Export as PDF").is_some());
+        assert!(run.text_rect("Ctrl+Alt+E").is_some());
+
+        // Enter runs the unbound/rebound ExportPdf action and closes the palette.
+        run.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!run.app.palette.is_open());
+        assert!(matches!(
+            dialog_rx.try_recv(),
+            Ok(DialogKind::ExportPdf { .. })
+        ));
+        // Clear pending dialog so subsequent interactions proceed.
+        run.app.dialog = None;
+        run.frame(vec![]);
+
+        // Select "hello" and run an editor action (Bold) via the command palette.
+        run.app
+            .tab_mut()
+            .code
+            .set_selection(Selection { anchor: 0, head: 5 });
+        run.frame(vec![]);
+        run.key(egui::Key::P, ctrl_shift);
+        focus_palette_field(&mut run);
+        run.frame(vec![egui::Event::Text("toggle bold".into())]);
+        run.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!run.app.palette.is_open());
+        assert_eq!(text(&run.app), "**hello** world\n");
+        assert!(run.app.tab().code.has_focus(&run.ctx));
+
+        // Arrow lock works immediately after closing the palette.
+        let before = run.app.tab().code.selection();
+        run.key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert!(run.app.tab().code.has_focus(&run.ctx));
+        assert_ne!(run.app.tab().code.selection(), before);
+
+        // Escape closes the palette and restores focus to Live pane too.
+        run.app.focus_pane(&run.ctx, Pane::Live);
+        run.frame(vec![]);
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
+        run.key(egui::Key::P, ctrl_shift);
+        focus_palette_field(&mut run);
+        run.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!run.app.palette.is_open());
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
+
+        // Pressing Ctrl+Shift+P while already open in Commands mode toggles closed.
+        run.key(egui::Key::P, ctrl_shift);
+        assert!(run.app.palette.is_open());
+        run.key(egui::Key::P, ctrl_shift);
+        assert!(!run.app.palette.is_open());
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
+
+        // Clicking a command row runs the action and restores focus on the next frame.
+        let outline_before = run.app.layout.outline_visible;
+        run.key(egui::Key::P, ctrl_shift);
+        focus_palette_field(&mut run);
+        run.frame(vec![egui::Event::Text("outline".into())]);
+        run.click_text("View  Show or hide the outline");
+        assert!(!run.app.palette.is_open());
+        assert_ne!(run.app.layout.outline_visible, outline_before);
+        run.frame(vec![]);
+        assert!(run.app.tab().live().unwrap().has_focus(&run.ctx));
+    }
+
+    #[test]
+    fn quick_switcher_fuzzy_matches_files_open_tabs_and_show_all_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let readme = dir.path().join("README.md");
+        let guide = dir.path().join("docs/guide.md");
+        let claude = dir.path().join(".claude/rules.md");
+        let hidden = dir.path().join(".hidden.md");
+        let cfg = dir.path().join("config.toml");
+        let img = dir.path().join("photo.png");
+        fs::create_dir_all(dir.path().join("docs")).unwrap();
+        fs::create_dir_all(dir.path().join(".claude")).unwrap();
+        fs::write(&readme, "# Readme\n").unwrap();
+        fs::write(&guide, "# Guide\n").unwrap();
+        fs::write(&claude, "# Rules\n").unwrap();
+        fs::write(&hidden, "# Secret\n").unwrap();
+        fs::write(&cfg, "[font]\n").unwrap();
+        fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(readme.clone()));
+        let ctrl_shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+
+        // Ctrl+Shift+K opens quick switcher in Files mode.
+        run.key(egui::Key::K, ctrl_shift);
+        assert!(run.app.palette.is_open());
+        assert_eq!(run.app.palette.mode(), PaletteMode::Files);
+        focus_palette_field(&mut run);
+        settle_palette_files(&mut run);
+
+        // Visible Markdown + VISIBLE_DOT_DIRS are listed; hidden/non-Markdown are not.
+        assert!(run.text_rect("guide.md  docs").is_some());
+        assert!(run.text_rect("rules.md  .claude").is_some());
+        assert!(run.text_rect("config.toml").is_none());
+        assert!(run.text_rect(".hidden.md").is_none());
+        assert!(run.text_rect("photo.png").is_none());
+
+        // Fuzzy query opens docs/guide.md in a pinned tab.
+        run.frame(vec![egui::Event::Text("dgui".into())]);
+        assert!(run.text_rect("guide.md  docs").is_some());
+        run.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!run.app.palette.is_open());
+        assert_eq!(run.app.tabs.len(), 2);
+        assert_eq!(run.app.tab().doc.path(), Some(guide.as_path()));
+        assert!(!run.app.tab().preview);
+
+        // Reopening quick switcher puts the previously active open tab first so
+        // pressing Enter switches right back to README.md.
+        run.key(egui::Key::K, ctrl_shift);
+        focus_palette_field(&mut run);
+        settle_palette_files(&mut run);
+        run.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!run.app.palette.is_open());
+        assert_eq!(run.app.tab().doc.path(), Some(readme.as_path()));
+
+        // Toggling sidebar "All files" exposes openable plain-text files (like
+        // config.toml) in the quick switcher while still excluding binaries.
+        run.app.sidebar.visible = true;
+        run.frame(vec![]);
+        run.click_text("All files");
+        assert!(run.app.browser.show_all());
+
+        run.key(egui::Key::K, ctrl_shift);
+        focus_palette_field(&mut run);
+        settle_palette_files(&mut run);
+        run.frame(vec![egui::Event::Text("photo".into())]);
+        assert!(run.text_rect("No matching files").is_some());
+
+        // Clear query and open config.toml.
+        run.key(egui::Key::K, ctrl_shift); // closes
+        run.key(egui::Key::K, ctrl_shift); // reopens empty
+        focus_palette_field(&mut run);
+        settle_palette_files(&mut run);
+        run.frame(vec![egui::Event::Text("config.toml".into())]);
+        run.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!run.app.palette.is_open());
+        assert_eq!(run.app.tab().doc.path(), Some(cfg.as_path()));
+        assert!(run.app.tab().is_plain_text());
+        assert!(!run.app.tab().is_read_only());
+    }
+
+    #[test]
+    fn quick_switcher_hash_headings_jumps_and_records_alt_left_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+        let body = "# Intro\n\nFirst paragraph.\n\n## Setup\n\nSome details.\n\n### Deep Section\n\nBody.\n";
+        fs::write(&path, body).unwrap();
+        let mut run = Run::new(dir.path(), Some(path));
+        // Keep the outline sidebar hidden to verify headings still populate.
+        run.app.layout.outline_visible = false;
+        run.settle();
+        let start_offset = 10;
+        run.app.jump_to(start_offset);
+        run.frame(vec![]);
+        assert_eq!(run.app.selection().head, start_offset);
+
+        let ctrl_shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        run.key(egui::Key::K, ctrl_shift);
+        focus_palette_field(&mut run);
+        run.frame(vec![egui::Event::Text("#deep".into())]);
+        assert_eq!(run.app.palette.mode(), PaletteMode::Headings);
+        assert!(run.text_rect("H3  Deep Section").is_some());
+
+        // Pressing Enter jumps to "### Deep Section" and records history.
+        run.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!run.app.palette.is_open());
+        let expected_offset = body.find("Deep Section").unwrap();
+        assert_eq!(run.app.selection().head, expected_offset);
+        assert!(run.app.tab().code.has_focus(&run.ctx));
+
+        // Alt+Left jumps back to the previous position.
+        run.key(egui::Key::ArrowLeft, egui::Modifiers::ALT);
+        assert_eq!(run.app.selection().head, start_offset);
+
+        // Switching between Commands and Files modes in place via chords.
+        run.key(egui::Key::K, ctrl_shift);
+        assert_eq!(run.app.palette.mode(), PaletteMode::Files);
+        run.key(egui::Key::P, ctrl_shift);
+        assert!(run.app.palette.is_open());
+        assert_eq!(run.app.palette.mode(), PaletteMode::Commands);
+        run.key(egui::Key::K, ctrl_shift);
+        assert!(run.app.palette.is_open());
+        assert_eq!(run.app.palette.mode(), PaletteMode::Files);
+        run.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!run.app.palette.is_open());
+    }
+
+    #[test]
+    fn select_paragraph_uses_ctrl_alt_p_and_palette_hands_focus_to_find_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("para.md");
+        let body = "First para.\n\nSecond paragraph line.\n\nThird para.\n";
+        fs::write(&path, body).unwrap();
+        let mut run = Run::new(dir.path(), Some(path));
+        let second_start = body.find("Second").unwrap();
+        let second_end = second_start + "Second paragraph line.\n".len();
+        run.app.jump_to(second_start + 3);
+        run.frame(vec![]);
+
+        // Ctrl+Alt+P selects the paragraph without opening the command palette.
+        let ctrl_alt = egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT);
+        run.key(egui::Key::P, ctrl_alt);
+        assert!(!run.app.palette.is_open());
+        assert_eq!(run.app.selection().range(), second_start..second_end);
+
+        // Running Find from the command palette opens Find and keeps focus in the Find field.
+        let ctrl_shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        run.key(egui::Key::P, ctrl_shift);
+        focus_palette_field(&mut run);
+        run.frame(vec![egui::Event::Text("find in this".into())]);
+        run.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!run.app.palette.is_open());
+        assert!(run.app.find_open);
+        run.frame(vec![]);
+        assert!(
+            run.app.tab().find.field_focused(&run.ctx),
+            "find bar should keep focus after opening from the command palette"
+        );
+    }
+
+    #[test]
+    fn command_palette_fits_the_e2e_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        fs::write(&path, "# Title\n\nhello\n").unwrap();
+        let mut run = Run::new(dir.path(), Some(path));
+        let ctrl_shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        let mut input = run.input(vec![shortcut(egui::Key::P, ctrl_shift)]);
+        input.screen_rect = Some(egui::Rect::from_min_max(
+            egui::Pos2::ZERO,
+            egui::pos2(480.0, 320.0),
+        ));
+        run.run(input);
+        assert!(run.app.palette.is_open());
+        for _ in 0..3 {
+            let mut input = run.input(vec![]);
+            input.screen_rect = Some(egui::Rect::from_min_max(
+                egui::Pos2::ZERO,
+                egui::pos2(480.0, 320.0),
+            ));
+            run.run(input);
+        }
+        assert!(run.text_rect("> Commands").is_some());
     }
 }
