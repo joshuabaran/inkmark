@@ -91,8 +91,8 @@ See [PLAN.md](PLAN.md) for the design, measurements and roadmap.
 ### From a release
 
 Each [release](https://github.com/joshuabaran/inkmark/releases) has a
-Linux x86_64 build (glibc 2.39 or newer, so current Arch, Fedora, or Ubuntu
-24.04 and later). Download the `.tar.gz` and its `.sha256`, then:
+Linux x86_64 build (glibc 2.35 or newer, so Ubuntu 22.04+, Debian 12+,
+Fedora, or Arch). Download the `.tar.gz` and its `.sha256`, then:
 
 ```sh
 sha256sum -c inkmark-*.tar.gz.sha256
