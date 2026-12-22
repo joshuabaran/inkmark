@@ -155,13 +155,15 @@ impl Document {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, OpenError> {
         let path = path.as_ref();
-        let (bytes, stamp) = file::read_regular_bounded(path, file::MAX_FILE_BYTES)?;
-        let (text, encoding) = file::decode(bytes)?;
+        let (rope, encoding, stamp) = file::read_regular_to_rope(path, file::MAX_FILE_BYTES)?;
         Ok(Self {
+            rope,
+            epoch: 0,
+            log: EditLog::default(),
+            history: History::default(),
             encoding,
             path: Some(path.to_path_buf()),
             disk_stamp: Some(stamp),
-            ..Self::from_text(&text)
         })
     }
 
@@ -447,9 +449,7 @@ impl Document {
     /// Undoes one step and returns the selection to restore.
     pub fn undo(&mut self) -> Option<Selection> {
         let t = self.history.pop_undo()?;
-        let inverses: Vec<Edit> = t.inverses.iter().rev().cloned().collect();
-        self.apply_all(&inverses)
-            .expect("inverse edits are valid by construction");
+        self.apply_history_edits(t.inverses.iter().rev());
         self.encoding = t.encoding_before;
         let selection = t.selection_before;
         self.history.push_undone(t);
@@ -459,16 +459,26 @@ impl Document {
     /// Redoes one step and returns the selection to restore.
     pub fn redo(&mut self) -> Option<Selection> {
         let t: Transaction = self.history.pop_redo()?;
-        self.apply_all(&t.edits)
-            .expect("redo edits are valid by construction");
+        self.apply_history_edits(t.edits.iter());
         self.encoding = t.encoding_after;
         let selection = t.selection_after;
         self.history.push_done(t);
         Some(selection)
     }
 
-    /// Applies edits in order, rolling back on the first invalid one.
-    /// Returns the inverse of each edit, in application order.
+    /// Applies edits from a recorded transaction without cloning them or
+    /// allocating throwaway inverse strings.
+    fn apply_history_edits<'a>(&mut self, edits: impl IntoIterator<Item = &'a Edit>) {
+        for edit in edits {
+            let (start, end, char_start, char_end) = self
+                .validate_edit(edit)
+                .expect("recorded history edits are valid by construction");
+            let change = self.mutate_rope(start, end, char_start, char_end, &edit.insert);
+            self.epoch += 1;
+            self.log.push(self.epoch, change);
+        }
+    }
+
     /// Applies `edits` in order, all or nothing: the text changes first, and
     /// only once every edit has succeeded do the epoch and the edit log
     /// move, so a rolled-back batch leaves no trace views could map through.
@@ -484,8 +494,10 @@ impl Document {
                 }
                 Err(e) => {
                     for inverse in inverses.iter().rev() {
-                        self.apply_text(inverse)
+                        let (start, end, char_start, char_end) = self
+                            .validate_edit(inverse)
                             .expect("rollback of a just-applied edit");
+                        self.mutate_rope(start, end, char_start, char_end, &inverse.insert);
                     }
                     return Err(e);
                 }
@@ -498,8 +510,7 @@ impl Document {
         Ok(inverses)
     }
 
-    /// Changes the text only; returns the inverse edit and the change shape.
-    fn apply_text(&mut self, edit: &Edit) -> Result<(Edit, Change), EditError> {
+    fn validate_edit(&self, edit: &Edit) -> Result<(usize, usize, usize, usize), EditError> {
         let Range { start, end } = edit.range.clone();
         if start > end || end > self.len() {
             return Err(EditError::OutOfBounds {
@@ -507,32 +518,67 @@ impl Document {
                 len: self.len(),
             });
         }
-        for offset in [start, end] {
-            if !self.is_char_boundary(offset) {
-                return Err(EditError::NotCharBoundary { offset });
-            }
-        }
-        let removed = String::from(self.rope.byte_slice(start..end));
-        let lines = LineChange {
-            start: self.rope.byte_to_line(start),
-            removed: removed.matches('\n').count(),
-            inserted: edit.insert.matches('\n').count(),
-        };
         let char_start = self.rope.byte_to_char(start);
+        if self.rope.char_to_byte(char_start) != start {
+            return Err(EditError::NotCharBoundary { offset: start });
+        }
+        let char_end = if start == end {
+            char_start
+        } else {
+            let c = self.rope.byte_to_char(end);
+            if self.rope.char_to_byte(c) != end {
+                return Err(EditError::NotCharBoundary { offset: end });
+            }
+            c
+        };
+        Ok((start, end, char_start, char_end))
+    }
+
+    /// Mutates the rope for a validated range and returns its change shape.
+    fn mutate_rope(
+        &mut self,
+        start: usize,
+        end: usize,
+        char_start: usize,
+        char_end: usize,
+        insert: &str,
+    ) -> Change {
+        let start_line = self.rope.byte_to_line(start);
+        let removed_lines = if start < end {
+            self.rope.byte_to_line(end) - start_line
+        } else {
+            0
+        };
+        let lines = LineChange {
+            start: start_line,
+            removed: removed_lines,
+            inserted: insert.matches('\n').count(),
+        };
         if start < end {
-            self.rope.remove(char_start..self.rope.byte_to_char(end));
+            self.rope.remove(char_start..char_end);
         }
-        if !edit.insert.is_empty() {
-            self.rope.insert(char_start, &edit.insert);
+        if !insert.is_empty() {
+            self.rope.insert(char_start, insert);
         }
-        let new_end = start + edit.insert.len();
-        let change = Change {
+        let new_end = start + insert.len();
+        Change {
             start,
             old_end: end,
             new_end,
             lines,
+        }
+    }
+
+    /// Changes the text only; returns the inverse edit and the change shape.
+    fn apply_text(&mut self, edit: &Edit) -> Result<(Edit, Change), EditError> {
+        let (start, end, char_start, char_end) = self.validate_edit(edit)?;
+        let removed = if start < end {
+            String::from(self.rope.byte_slice(start..end))
+        } else {
+            String::new()
         };
-        Ok((Edit::replace(start..new_end, removed), change))
+        let change = self.mutate_rope(start, end, char_start, char_end, &edit.insert);
+        Ok((Edit::replace(start..change.new_end, removed), change))
     }
 }
 
@@ -1101,5 +1147,139 @@ mod tests {
 
         doc.commit_save(receipt);
         assert_eq!(doc.disk_status().unwrap(), DiskStatus::Modified);
+    }
+
+    #[test]
+    fn document_undo_history_is_bounded_and_preserves_state() {
+        let mut doc = Document::default();
+        let total = crate::history::MAX_UNDO_STEPS + 5;
+        for i in 0..total {
+            let end = doc.len();
+            doc.apply(
+                vec![Edit::insert(end, "a")],
+                caret(end),
+                caret(end + 1),
+                EditKind::Other,
+            )
+            .unwrap();
+            assert_eq!(doc.len(), i + 1);
+        }
+
+        let mut undone = 0;
+        while let Some(sel) = doc.undo() {
+            undone += 1;
+            assert_eq!(sel, caret(total - undone));
+        }
+        assert_eq!(undone, crate::history::MAX_UNDO_STEPS);
+        assert_eq!(doc.len(), 5);
+        assert_eq!(doc.slice(0..doc.len()), "aaaaa");
+        assert!(!doc.can_undo());
+        assert!(doc.is_dirty());
+
+        let mut redone = 0;
+        while let Some(sel) = doc.redo() {
+            redone += 1;
+            assert_eq!(sel, caret(5 + redone));
+        }
+        assert_eq!(redone, crate::history::MAX_UNDO_STEPS);
+        assert_eq!(doc.len(), total);
+    }
+
+    #[test]
+    fn undo_and_redo_record_exact_line_changes_including_lone_cr_and_multibyte() {
+        let mut doc = Document::from_text("α\rβ\nγ\nδ");
+        let before_apply = doc.epoch();
+        let start = "α\r".len();
+        let end = "α\rβ\nγ\n".len();
+        doc.apply(
+            vec![Edit::replace(start..end, "é\r\n🦀")],
+            Selection {
+                anchor: start,
+                head: end,
+            },
+            caret(start + "é\r\n🦀".len()),
+            EditKind::Other,
+        )
+        .unwrap();
+        let apply_change = *doc
+            .log()
+            .changes_since(before_apply)
+            .unwrap()
+            .next()
+            .unwrap();
+        assert_eq!(
+            apply_change.lines,
+            crate::edit::LineChange {
+                start: 0,
+                removed: 2,
+                inserted: 1,
+            }
+        );
+
+        let before_undo = doc.epoch();
+        assert_eq!(
+            doc.undo(),
+            Some(Selection {
+                anchor: start,
+                head: end,
+            })
+        );
+        assert_eq!(doc.slice(0..doc.len()), "α\rβ\nγ\nδ");
+        let undo_change = *doc
+            .log()
+            .changes_since(before_undo)
+            .unwrap()
+            .next()
+            .unwrap();
+        assert_eq!(
+            undo_change.lines,
+            crate::edit::LineChange {
+                start: 0,
+                removed: 1,
+                inserted: 2,
+            }
+        );
+
+        let before_redo = doc.epoch();
+        assert_eq!(doc.redo(), Some(caret(start + "é\r\n🦀".len())));
+        assert_eq!(doc.slice(0..doc.len()), "α\ré\r\n🦀δ");
+        let redo_change = *doc
+            .log()
+            .changes_since(before_redo)
+            .unwrap()
+            .next()
+            .unwrap();
+        assert_eq!(
+            redo_change.lines,
+            crate::edit::LineChange {
+                start: 0,
+                removed: 2,
+                inserted: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn open_large_bom_crlf_file_round_trips_across_read_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large_bom_crlf.md");
+        // Exceed 2x the 64 KiB streaming chunk size, with multibyte UTF-8.
+        let mut raw = Vec::from(b"\xEF\xBB\xBF".as_slice());
+        for i in 0..6_000 {
+            let line = format!("line {i:04} café 🦀\r\n");
+            raw.extend_from_slice(line.as_bytes());
+        }
+        assert!(raw.len() > 128 * 1024);
+        std::fs::write(&path, &raw).unwrap();
+
+        let mut doc = Document::open(&path).unwrap();
+        assert!(doc.encoding().bom);
+        assert_eq!(doc.encoding().line_ending, crate::file::LineEnding::CrLf);
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.line_count(), 6_001);
+        assert!(!doc.slice(0..doc.len()).contains('\r'));
+
+        doc.save().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
     }
 }

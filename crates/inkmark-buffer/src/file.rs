@@ -5,7 +5,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use ropey::Rope;
+use ropey::{Rope, RopeBuilder};
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 
@@ -81,34 +81,311 @@ impl From<io::Error> for OpenError {
     }
 }
 
+fn count_lf(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| b == b'\n').count()
+}
+
+/// Checks `raw` for NUL bytes and counts CRLF vs bare LF line endings,
+/// returning `(crlf, lf, first_crlf_offset)`.
+fn scan_content(raw: &[u8]) -> Result<(usize, usize, Option<usize>), OpenError> {
+    if let Some(offset) = raw.iter().position(|&b| b == 0) {
+        return Err(OpenError::Binary { offset });
+    }
+    let total_lf = count_lf(raw);
+    let mut crlf = 0usize;
+    let mut first_crlf = None;
+    let mut pos = 0usize;
+    while let Some(rel) = raw[pos..].iter().position(|&b| b == b'\r') {
+        let idx = pos + rel;
+        if idx + 1 < raw.len() && raw[idx + 1] == b'\n' {
+            if first_crlf.is_none() {
+                first_crlf = Some(idx);
+            }
+            crlf += 1;
+            pos = idx + 2;
+        } else {
+            pos = idx + 1;
+        }
+    }
+    Ok((crlf, total_lf - crlf, first_crlf))
+}
+
+/// Strips any leading BOM (`start == 3`) and collapses every `\r\n` to `\n` in
+/// place in a single forward pass without allocating a second buffer.
+fn compact_bom_and_crlf(bytes: &mut Vec<u8>, start: usize, first_crlf: Option<usize>) {
+    let len = bytes.len();
+    let Some(first_rel) = first_crlf else {
+        if start > 0 {
+            bytes.copy_within(start.., 0);
+            bytes.truncate(len - start);
+        }
+        return;
+    };
+
+    let (mut write, mut read) = if start == 0 {
+        (first_rel, first_rel + 1)
+    } else {
+        bytes.copy_within(start..start + first_rel, 0);
+        (first_rel, start + first_rel + 1)
+    };
+
+    while read < len {
+        let mut scan = read;
+        let run_end = loop {
+            match bytes[scan..].iter().position(|&b| b == b'\r') {
+                Some(rel) => {
+                    let idx = scan + rel;
+                    if idx + 1 < len && bytes[idx + 1] == b'\n' {
+                        break idx;
+                    }
+                    scan = idx + 1;
+                }
+                None => break len,
+            }
+        };
+        if run_end > read {
+            bytes.copy_within(read..run_end, write);
+            write += run_end - read;
+        }
+        if run_end < len {
+            read = run_end + 1;
+        } else {
+            break;
+        }
+    }
+    bytes.truncate(write);
+}
+
 /// Splits file bytes into LF-normalized text plus the encoding to write back.
 ///
 /// The line ending is the majority style; a mixed file is saved with that
-/// style throughout. Lone `\r` is left as text.
+/// style throughout. Lone `\r` is left as text. Normalization happens in place
+/// inside `bytes` without allocating a second full-file copy.
 pub fn decode(mut bytes: Vec<u8>) -> Result<(String, Encoding), OpenError> {
     let bom = bytes.starts_with(BOM);
-    if bom {
-        bytes.drain(..BOM.len());
+    if !bom {
+        let text = String::from_utf8(bytes).map_err(|e| OpenError::InvalidUtf8 {
+            offset: e.utf8_error().valid_up_to(),
+        })?;
+        let (crlf, lf, first_crlf) = scan_content(text.as_bytes())?;
+        let line_ending = if crlf > lf {
+            LineEnding::CrLf
+        } else {
+            LineEnding::Lf
+        };
+        if crlf == 0 {
+            return Ok((text, Encoding { line_ending, bom }));
+        }
+        let mut bytes = text.into_bytes();
+        compact_bom_and_crlf(&mut bytes, 0, first_crlf);
+        let text = String::from_utf8(bytes).expect("stripping CR before LF preserves valid UTF-8");
+        return Ok((text, Encoding { line_ending, bom }));
     }
-    let text = String::from_utf8(bytes).map_err(|e| OpenError::InvalidUtf8 {
-        offset: e.utf8_error().valid_up_to(),
+
+    let start = BOM.len();
+    let content = std::str::from_utf8(&bytes[start..]).map_err(|e| OpenError::InvalidUtf8 {
+        offset: e.valid_up_to(),
     })?;
-    if let Some(offset) = text.as_bytes().iter().position(|&b| b == 0) {
-        return Err(OpenError::Binary { offset });
-    }
-    let crlf = text.matches("\r\n").count();
-    let lf = text.matches('\n').count() - crlf;
+    let (crlf, lf, first_crlf) = scan_content(content.as_bytes())?;
     let line_ending = if crlf > lf {
         LineEnding::CrLf
     } else {
         LineEnding::Lf
     };
-    let text = if crlf > 0 {
-        text.replace("\r\n", "\n")
-    } else {
-        text
-    };
+    compact_bom_and_crlf(&mut bytes, start, first_crlf);
+    let text = String::from_utf8(bytes)
+        .expect("stripping UTF-8 BOM and CR before LF preserves valid UTF-8");
     Ok((text, Encoding { line_ending, bom }))
+}
+
+fn append_normalized_chunk(
+    builder: &mut RopeBuilder,
+    mut chunk: &str,
+    pending_cr: &mut bool,
+    crlf: &mut usize,
+    lf: &mut usize,
+) {
+    if *pending_cr {
+        *pending_cr = false;
+        if let Some(rest) = chunk.strip_prefix('\n') {
+            *crlf += 1;
+            builder.append("\n");
+            chunk = rest;
+        } else {
+            builder.append("\r");
+        }
+    }
+    if chunk.is_empty() {
+        return;
+    }
+    if let Some(without_cr) = chunk.strip_suffix('\r') {
+        *pending_cr = true;
+        chunk = without_cr;
+    }
+    if chunk.is_empty() {
+        return;
+    }
+
+    let bytes = chunk.as_bytes();
+    let total_lf = count_lf(bytes);
+    let Some(first_cr) = bytes.iter().position(|&b| b == b'\r') else {
+        *lf += total_lf;
+        builder.append(chunk);
+        return;
+    };
+
+    let mut chunk_crlf = 0usize;
+    let mut seg_start = 0usize;
+    let mut scan = first_cr;
+    loop {
+        if scan + 1 < bytes.len() && bytes[scan + 1] == b'\n' {
+            if scan > seg_start {
+                builder.append(&chunk[seg_start..scan]);
+            }
+            chunk_crlf += 1;
+            seg_start = scan + 1;
+            scan += 2;
+        } else {
+            scan += 1;
+        }
+        match bytes[scan..].iter().position(|&b| b == b'\r') {
+            Some(rel) => scan += rel,
+            None => break,
+        }
+    }
+    if seg_start < bytes.len() {
+        builder.append(&chunk[seg_start..]);
+    }
+    *crlf += chunk_crlf;
+    *lf += total_lf - chunk_crlf;
+}
+
+/// Streams `reader` (at most `max_bytes`) into a [`Rope`] in fixed chunks,
+/// avoiding full-file intermediate buffers, BOM memmoves, and CRLF copies.
+fn decode_reader_to_rope(
+    mut reader: impl Read,
+    max_bytes: u64,
+) -> Result<(Rope, Encoding), OpenError> {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut buf = vec![0u8; CHUNK_BYTES];
+    let mut filled = 0usize;
+    let mut total_read = 0u64;
+    let mut checked_bom = false;
+    let mut bom = false;
+    let mut bom_pending = false;
+
+    let mut builder = Some(RopeBuilder::new());
+    let mut content_offset = 0usize;
+    let mut first_nul: Option<usize> = None;
+    let mut crlf = 0usize;
+    let mut lf = 0usize;
+    let mut pending_cr = false;
+    let mut eof = false;
+
+    loop {
+        if !eof {
+            let remaining = max_bytes.saturating_add(1).saturating_sub(total_read);
+            let max_step = usize::try_from(remaining).unwrap_or(usize::MAX);
+            let to_read = (buf.len() - filled).min(max_step);
+            if to_read > 0 {
+                let n = match reader.read(&mut buf[filled..filled + to_read]) {
+                    Ok(0) => {
+                        eof = true;
+                        0
+                    }
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(OpenError::Io(e)),
+                };
+                total_read += n as u64;
+                if total_read > max_bytes {
+                    return Err(OpenError::Io(too_large_error(max_bytes)));
+                }
+                filled += n;
+            }
+        }
+
+        if !checked_bom {
+            if filled < BOM.len() && !eof {
+                continue;
+            }
+            checked_bom = true;
+            bom = buf[..filled].starts_with(BOM);
+            bom_pending = bom;
+        }
+
+        let start = if bom_pending {
+            bom_pending = false;
+            BOM.len()
+        } else {
+            0
+        };
+
+        let slice = &buf[start..filled];
+        if slice.is_empty() {
+            if eof {
+                break;
+            }
+            filled = 0;
+            continue;
+        }
+
+        let (chunk, valid_len) = match std::str::from_utf8(slice) {
+            Ok(s) => (s, s.len()),
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if e.error_len().is_some() || eof {
+                    return Err(OpenError::InvalidUtf8 {
+                        offset: content_offset + valid,
+                    });
+                }
+                let s = std::str::from_utf8(&slice[..valid]).expect("prefix validated above");
+                (s, valid)
+            }
+        };
+
+        if valid_len > 0 {
+            if first_nul.is_none()
+                && let Some(pos) = chunk.as_bytes().iter().position(|&b| b == 0)
+            {
+                first_nul = Some(content_offset + pos);
+                // Drop the builder so a binary file does not keep rope memory
+                // while we finish UTF-8 validation to preserve error precedence.
+                builder = None;
+            }
+            content_offset += valid_len;
+
+            if let Some(b) = builder.as_mut() {
+                append_normalized_chunk(b, chunk, &mut pending_cr, &mut crlf, &mut lf);
+            }
+        }
+
+        let consumed = start + valid_len;
+        let leftover = filled - consumed;
+        if leftover > 0 {
+            buf.copy_within(consumed..filled, 0);
+        }
+        filled = leftover;
+
+        if eof && filled == 0 {
+            break;
+        }
+    }
+
+    if let Some(offset) = first_nul {
+        return Err(OpenError::Binary { offset });
+    }
+
+    let mut builder = builder.expect("builder only cleared when first_nul is Some");
+    if pending_cr {
+        builder.append("\r");
+    }
+    let line_ending = if crlf > lf {
+        LineEnding::CrLf
+    } else {
+        LineEnding::Lf
+    };
+    Ok((builder.finish(), Encoding { line_ending, bom }))
 }
 
 /// Writes `rope` with `encoding` applied.
@@ -166,11 +443,7 @@ impl DiskStamp {
     }
 }
 
-/// Pre-checks `path`, opens it once with `O_NONBLOCK | O_NOCTTY`, re-verifies
-/// on the open fd that it is a regular file within `max_bytes`, clears
-/// `O_NONBLOCK`, reads through a bounded reader, and returns the bytes together
-/// with the `DiskStamp` from that same fd.
-pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, DiskStamp)> {
+fn open_regular_file(path: &Path, max_bytes: u64) -> io::Result<(File, DiskStamp, u64)> {
     use std::os::unix::fs::OpenOptionsExt;
 
     // Pre-check avoids open(2) side effects on device nodes while the post-open
@@ -192,7 +465,16 @@ pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>,
     }
 
     let stamp = DiskStamp::from_metadata(&meta)?;
-    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    Ok((file, stamp, meta.len()))
+}
+
+/// Pre-checks `path`, opens it once with `O_NONBLOCK | O_NOCTTY`, re-verifies
+/// on the open fd that it is a regular file within `max_bytes`, clears
+/// `O_NONBLOCK`, reads through a bounded reader, and returns the bytes together
+/// with the `DiskStamp` from that same fd.
+pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, DiskStamp)> {
+    let (file, stamp, len) = open_regular_file(path, max_bytes)?;
+    let cap = usize::try_from(len.min(max_bytes)).unwrap_or(0);
     let mut bytes = Vec::with_capacity(cap);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
@@ -200,6 +482,18 @@ pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>,
         return Err(too_large_error(max_bytes));
     }
     Ok((bytes, stamp))
+}
+
+/// Opens `path` with the same regular-file and size checks as
+/// [`read_regular_bounded`] and streams its decoded contents directly into a
+/// [`Rope`] without buffering the entire file in memory.
+pub(crate) fn read_regular_to_rope(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(Rope, Encoding, DiskStamp), OpenError> {
+    let (file, stamp, _) = open_regular_file(path, max_bytes)?;
+    let (rope, encoding) = decode_reader_to_rope(file, max_bytes)?;
+    Ok((rope, encoding, stamp))
 }
 
 fn check_regular_metadata(meta: &fs::Metadata, max_bytes: u64) -> io::Result<()> {
@@ -501,6 +795,154 @@ mod tests {
     fn binary_nul_byte_reports_offset() {
         let err = decode(b"\xEF\xBB\xBFok\0rest".to_vec()).unwrap_err();
         assert!(matches!(err, OpenError::Binary { offset: 2 }));
+    }
+
+    #[test]
+    fn decode_normalizes_in_place_without_reallocating() {
+        let cases: &[&[u8]] = &[
+            b"plain lf\nline two\n",
+            b"\xEF\xBB\xBFbom only\nline two\n",
+            b"crlf\r\nline two\r\nline three\r\n",
+            b"\xEF\xBB\xBFbom and crlf\r\n\r\nline three\r\n",
+            b"\xEF\xBB\xBF",
+            b"a\r\r\nb\r",
+        ];
+        for raw in cases {
+            let bytes = raw.to_vec();
+            let orig_ptr = bytes.as_ptr();
+            let orig_cap = bytes.capacity();
+            let (text, encoding) = decode(bytes).unwrap();
+            assert_eq!(text.as_ptr(), orig_ptr, "decode reallocated for {raw:?}");
+            assert_eq!(text.capacity(), orig_cap);
+            let mut out = Vec::new();
+            encode(&Rope::from_str(&text), encoding, &mut out).unwrap();
+            if *raw != b"a\r\r\nb\r" {
+                assert_eq!(out.as_slice(), *raw);
+            } else {
+                assert_eq!(text, "a\r\nb\r");
+            }
+        }
+    }
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        chunk: usize,
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.data.len().min(self.chunk).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn streaming_rope_decoder_matches_decode_across_chunk_sizes() {
+        let big_crlf: Vec<u8> = {
+            let mut v = b"\xEF\xBB\xBF".to_vec();
+            for i in 0..3_000 {
+                v.extend_from_slice(format!("row {i} héllo 🦀\r\n").as_bytes());
+            }
+            v
+        };
+        let valid_cases: &[&[u8]] = &[
+            b"",
+            b"\xEF\xBB\xBF",
+            b"a",
+            b"ab",
+            b"abc",
+            b"\r",
+            b"\r\n",
+            b"\r\n\r\n",
+            b"\xEF\xBB\xBF\r\n",
+            b"\xEF\xBB\xBF\r",
+            b"\xEF\xBB\xBF\xF0\x9F\xA6\x80\r\n",
+            b"a\r\r\nb\r",
+            b"a\r\nb\nc\r\n",
+            b"a\nb\nc\r\n",
+            b"a\rb\n",
+            b"caf\xC3\xA9 \xE6\x97\xA5 \xF0\x9F\xA6\x80\r\nnext\r\n",
+            &big_crlf,
+        ];
+
+        for raw in valid_cases {
+            let (expected_text, expected_enc) = decode(raw.to_vec()).unwrap();
+            let chunk_sizes: &[usize] = if raw.len() > 1024 {
+                &[13, 64, 4096, 65_536]
+            } else {
+                &[1, 2, 3, 4, 7, 16, 65_536]
+            };
+            for &chunk in chunk_sizes {
+                let reader = ChunkedReader { data: raw, chunk };
+                let (rope, enc) = decode_reader_to_rope(reader, raw.len() as u64).unwrap();
+                assert_eq!(rope.to_string(), expected_text, "chunk={chunk} raw={raw:?}");
+                assert_eq!(enc, expected_enc, "chunk={chunk} raw={raw:?}");
+            }
+        }
+
+        let error_cases: &[&[u8]] = &[
+            b"\xEF",
+            b"\xEF\xBB",
+            b"\xFF",
+            b"\xEF\xBB\xBF\xFF",
+            b"\xEF\xBB\xBF\xF0",
+            b"\xEF\xBB\xBFok \xFF",
+            b"a\r\n\xFF",
+            b"\0",
+            b"\xEF\xBB\xBFok\0rest",
+            b"a\r\n\0",
+            // Invalid UTF-8 after a NUL byte must still report InvalidUtf8.
+            b"ok\0still valid\r\n\xFF",
+            b"\xEF\xBB\xBFok\0\r\n\xFF",
+        ];
+        for raw in error_cases {
+            let expected = decode(raw.to_vec()).unwrap_err();
+            for &chunk in &[1usize, 2, 3, 4, 7, 65_536] {
+                let reader = ChunkedReader { data: raw, chunk };
+                let actual = decode_reader_to_rope(reader, raw.len() as u64).unwrap_err();
+                match (&expected, &actual) {
+                    (
+                        OpenError::InvalidUtf8 { offset: a },
+                        OpenError::InvalidUtf8 { offset: b },
+                    )
+                    | (OpenError::Binary { offset: a }, OpenError::Binary { offset: b }) => {
+                        assert_eq!(a, b, "chunk={chunk} raw={raw:?}");
+                    }
+                    _ => panic!(
+                        "mismatch for chunk={chunk} raw={raw:?}: expected {expected:?}, got {actual:?}"
+                    ),
+                }
+            }
+        }
+
+        // Size limit enforcement: exact cap succeeds, cap + 1 returns FileTooLarge.
+        let sample = b"\xEF\xBB\xBFhello\r\n";
+        let (rope, enc) = decode_reader_to_rope(
+            ChunkedReader {
+                data: sample,
+                chunk: 2,
+            },
+            sample.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(rope.to_string(), "hello\n");
+        assert!(enc.bom);
+        assert_eq!(enc.line_ending, LineEnding::CrLf);
+
+        let err = decode_reader_to_rope(
+            ChunkedReader {
+                data: sample,
+                chunk: 2,
+            },
+            (sample.len() - 1) as u64,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            OpenError::Io(e) if e.kind() == io::ErrorKind::FileTooLarge
+        ));
     }
 
     #[test]
