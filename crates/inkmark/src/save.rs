@@ -5,15 +5,20 @@
 //! for an O(1) rope snapshot plus channel handoff.
 
 use std::collections::VecDeque;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use eframe::egui;
 use inkmark_buffer::{DiskStamp, DiskStatus, SaveReceipt, SaveSnapshot, SaveToken};
 
 use crate::same_file;
+
+/// Idle pause after the last edit before opt-in autosave writes a dirty file.
+pub(crate) const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(1500);
 
 /// On-disk conflict guard applied right before writing a [`SaveRequest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,11 +31,19 @@ pub(crate) enum ConflictCheck {
     AfterPriorSave,
     /// Refuse to overwrite if `disk_status(path, stamp)` reports `Modified`.
     ExpectedStamp(DiskStamp),
+    /// Refuse to overwrite if `disk_status(path, stamp)` reports `Modified`
+    /// or `Missing` (used by autosave so external deletions aren't silently
+    /// recreated).
+    ExpectedPresent(DiskStamp),
+    /// Refuse to overwrite if anything already exists at `path` (used by
+    /// autosave for a file path with no on-disk stamp yet).
+    ExpectedAbsent,
 }
 
 pub(crate) enum SaveResult {
     Saved(SaveReceipt),
     DiskChanged,
+    DiskMissing,
     Err(io::Error),
 }
 
@@ -133,7 +146,9 @@ impl SaveQueue {
                         SaveResult::Saved(receipt) => {
                             req.conflict_check = ConflictCheck::ExpectedStamp(receipt.stamp());
                         }
-                        SaveResult::DiskChanged | SaveResult::Err(_) => return,
+                        SaveResult::DiskChanged | SaveResult::DiskMissing | SaveResult::Err(_) => {
+                            return;
+                        }
                     }
                 } else {
                     req.conflict_check = ConflictCheck::None;
@@ -298,7 +313,7 @@ impl SaveQueue {
                     next_same.conflict_check = ConflictCheck::ExpectedStamp(stamp);
                 }
             }
-            SaveResult::DiskChanged | SaveResult::Err(_) => {
+            SaveResult::DiskChanged | SaveResult::DiskMissing | SaveResult::Err(_) => {
                 // Drop queued retries to the same failing/conflicting target
                 // path, keeping any queued Save As to a different path or
                 // another tab.
@@ -411,23 +426,42 @@ impl SaveQueue {
 fn execute_save(job: SaveRequest, #[cfg(test)] custom_writer: Option<&mut WriteFn>) -> SaveOutcome {
     let path = job.snapshot.path().to_path_buf();
     let token = job.snapshot.token();
-    let result = if let ConflictCheck::ExpectedStamp(stamp) = job.conflict_check
-        && matches!(
-            inkmark_buffer::file::disk_status(&path, stamp),
-            Ok(DiskStatus::Modified)
-        ) {
-        SaveResult::DiskChanged
-    } else {
-        #[cfg(test)]
-        let res = match custom_writer {
-            Some(w) => w(job.snapshot),
-            None => job.snapshot.write(),
-        };
-        #[cfg(not(test))]
-        let res = job.snapshot.write();
-        match res {
-            Ok(receipt) => SaveResult::Saved(receipt),
-            Err(e) => SaveResult::Err(e),
+    let precheck = match job.conflict_check {
+        ConflictCheck::None | ConflictCheck::AfterPriorSave => None,
+        ConflictCheck::ExpectedStamp(stamp) => {
+            match inkmark_buffer::file::disk_status(&path, stamp) {
+                Ok(DiskStatus::Modified) => Some(SaveResult::DiskChanged),
+                _ => None,
+            }
+        }
+        ConflictCheck::ExpectedPresent(stamp) => {
+            match inkmark_buffer::file::disk_status(&path, stamp) {
+                Ok(DiskStatus::Modified) => Some(SaveResult::DiskChanged),
+                Ok(DiskStatus::Missing) => Some(SaveResult::DiskMissing),
+                Ok(DiskStatus::Unchanged) => None,
+                Err(e) => Some(SaveResult::Err(e)),
+            }
+        }
+        ConflictCheck::ExpectedAbsent => match fs::symlink_metadata(&path) {
+            Ok(_) => Some(SaveResult::DiskChanged),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => Some(SaveResult::Err(e)),
+        },
+    };
+    let result = match precheck {
+        Some(early) => early,
+        None => {
+            #[cfg(test)]
+            let res = match custom_writer {
+                Some(w) => w(job.snapshot),
+                None => job.snapshot.write(),
+            };
+            #[cfg(not(test))]
+            let res = job.snapshot.write();
+            match res {
+                Ok(receipt) => SaveResult::Saved(receipt),
+                Err(e) => SaveResult::Err(e),
+            }
         }
     };
     SaveOutcome {
@@ -768,5 +802,98 @@ mod tests {
         }
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v0-1-2");
+    }
+
+    #[test]
+    fn expected_present_rejects_external_modification_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "v0").unwrap();
+
+        let mut doc = Document::open(&path).unwrap();
+        let stamp = doc.disk_stamp().unwrap();
+        doc.apply(
+            vec![Edit::insert(2, "-edit")],
+            Selection::caret(2),
+            Selection::caret(7),
+            EditKind::Other,
+        )
+        .unwrap();
+
+        let mut queue = SaveQueue::new(egui::Context::default());
+
+        // External modification: must return DiskChanged and preserve external bytes.
+        std::fs::write(&path, "external").unwrap();
+        queue.enqueue(SaveRequest {
+            tab_id: 1,
+            doc_gen: 0,
+            save_as: false,
+            conflict_check: ConflictCheck::ExpectedPresent(stamp),
+            snapshot: doc.prepare_save().unwrap(),
+        });
+        let outcomes = queue.flush();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(outcomes[0].result, SaveResult::DiskChanged));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+
+        // External deletion: must return DiskMissing without recreating the file.
+        std::fs::remove_file(&path).unwrap();
+        queue.enqueue(SaveRequest {
+            tab_id: 1,
+            doc_gen: 0,
+            save_as: false,
+            conflict_check: ConflictCheck::ExpectedPresent(stamp),
+            snapshot: doc.prepare_save().unwrap(),
+        });
+        let outcomes = queue.flush();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(outcomes[0].result, SaveResult::DiskMissing));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn expected_absent_rejects_existing_file_and_writes_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.md");
+
+        let mut doc = Document::default();
+        doc.set_path(&path);
+        doc.apply(
+            vec![Edit::insert(0, "draft")],
+            Selection::caret(0),
+            Selection::caret(5),
+            EditKind::Other,
+        )
+        .unwrap();
+
+        let mut queue = SaveQueue::new(egui::Context::default());
+
+        // If a file already appeared at `path`, ExpectedAbsent refuses to overwrite it.
+        std::fs::write(&path, "external").unwrap();
+        queue.enqueue(SaveRequest {
+            tab_id: 1,
+            doc_gen: 0,
+            save_as: false,
+            conflict_check: ConflictCheck::ExpectedAbsent,
+            snapshot: doc.prepare_save().unwrap(),
+        });
+        let outcomes = queue.flush();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(outcomes[0].result, SaveResult::DiskChanged));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+
+        // When absent, ExpectedAbsent writes normally.
+        std::fs::remove_file(&path).unwrap();
+        queue.enqueue(SaveRequest {
+            tab_id: 1,
+            doc_gen: 0,
+            save_as: false,
+            conflict_check: ConflictCheck::ExpectedAbsent,
+            snapshot: doc.prepare_save().unwrap(),
+        });
+        let outcomes = queue.flush();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(outcomes[0].result, SaveResult::Saved(_)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "draft");
     }
 }

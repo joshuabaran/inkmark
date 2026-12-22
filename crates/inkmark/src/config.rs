@@ -16,6 +16,7 @@
 //! text_size = 16
 //!
 //! [editor]
+//! autosave = false               # save dirty files 1.5 s after typing stops (off by default)
 //! format_tables_on_leave = false # re-pad an edited table when leaving it in the live pane
 //! reload = "auto"                # "auto" reloads clean tabs on disk change; "ask" shows a banner
 //!
@@ -52,6 +53,7 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# inkmark configuration
 # text_size = 16            # points (6..=72)
 
 # [editor]
+# autosave = false               # save dirty files 1.5 s after typing stops (off by default)
 # format_tables_on_leave = false # re-pad an edited table when leaving it in the live pane
 # reload = "auto"                # "auto" reloads clean tabs on disk change; "ask" shows a banner
 
@@ -131,6 +133,8 @@ pub struct Settings {
     pub text_font: Option<String>,
     pub code_size: Option<f32>,
     pub text_size: Option<f32>,
+    /// Whether dirty file-backed tabs save automatically after typing stops.
+    pub autosave: bool,
     /// Whether leaving an edited table in the live pane re-pads its columns.
     pub format_tables_on_leave: bool,
     /// Whether clean Markdown tabs reload silently on external disk changes or prompt.
@@ -228,6 +232,11 @@ fn apply_editor(settings: &mut Settings, editor: &toml::Value) -> Result<(), Str
     let editor = editor
         .as_table()
         .ok_or("[editor] must be a table".to_owned())?;
+    if let Some(value) = editor.get("autosave") {
+        settings.autosave = value
+            .as_bool()
+            .ok_or("editor.autosave must be a boolean".to_owned())?;
+    }
     if let Some(value) = editor.get("format_tables_on_leave") {
         settings.format_tables_on_leave = value
             .as_bool()
@@ -538,6 +547,30 @@ mod tests {
             parse("[editor]\nformat_tables_on_leave = \"yes\"\n").unwrap_err(),
             "editor.format_tables_on_leave must be a boolean"
         );
+    }
+
+    #[test]
+    fn editor_autosave_setting_parses() {
+        assert!(!Settings::default().autosave);
+        assert!(!parse("").unwrap().autosave);
+
+        let enabled = parse("[editor]\nautosave = true\n").unwrap();
+        assert!(enabled.autosave);
+
+        let disabled = parse("[editor]\nautosave = false\n").unwrap();
+        assert!(!disabled.autosave);
+
+        for bad in [
+            "[editor]\nautosave = \"yes\"\n",
+            "[editor]\nautosave = 1\n",
+            "[editor]\nautosave = []\n",
+        ] {
+            assert_eq!(
+                parse(bad).unwrap_err(),
+                "editor.autosave must be a boolean",
+                "{bad}"
+            );
+        }
     }
 
     #[test]
