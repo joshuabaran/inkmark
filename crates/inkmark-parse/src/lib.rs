@@ -32,8 +32,9 @@ pub struct ParseOutput {
     /// CommonMark. A local reparse replaces the definitions inside its
     /// region and drops a label nothing defines any more. When a label
     /// starts or stops resolving, references to it are restyled in that
-    /// same pass, including in blocks the edit did not touch. A new
-    /// destination does not restyle: reference spans do not carry the URL.
+    /// same pass, including in blocks the edit did not touch, up to the
+    /// local-reparse budget (overflow waits for the background full parse).
+    /// A new destination does not restyle: reference spans do not carry the URL.
     pub link_defs: std::collections::HashMap<String, String>,
     /// Labels of footnote definitions (`[^label]:`), as written.
     pub footnotes: std::collections::BTreeSet<String>,
