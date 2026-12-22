@@ -119,7 +119,7 @@ pub fn quit_after() -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-fn log_path() -> Option<PathBuf> {
+pub(crate) fn log_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("INKMARK_LOG") {
         return Some(PathBuf::from(path));
     }
