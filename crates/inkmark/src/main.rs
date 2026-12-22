@@ -1012,6 +1012,7 @@ impl App {
         // a single line. Five rows is one notch.
         ctx.options_mut(|options| {
             options.input_options.line_scroll_speed = (CODE_SIZE * CODE_LINE).round() * 5.0;
+            options.zoom_with_keyboard = false;
         });
         // One font database and glyph atlas for both panes.
         let fonts = Fonts::shared(ctx);
@@ -1030,6 +1031,9 @@ impl App {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .unwrap_or_default();
         let layout = layout::Layout::load(layout_store);
+        if (layout.zoom - ctx.zoom_factor()).abs() > 1e-5 {
+            ctx.set_zoom_factor(layout.zoom);
+        }
         let mode = layout.mode;
         let code_minimap = layout.code_minimap;
         let live_minimap = layout.live_minimap;
@@ -3303,6 +3307,76 @@ impl App {
         }
     }
 
+    fn apply_zoom(&mut self, ctx: &egui::Context, changed: bool) {
+        if !changed {
+            return;
+        }
+        ctx.set_zoom_factor(self.layout.zoom);
+        self.remember_layout();
+        self.show_hint(format!("Zoom {}%", self.layout.zoom_percent()));
+    }
+
+    fn handle_zoom_gestures(&mut self, ctx: &egui::Context) {
+        let mut line_steps = 0.0_f32;
+        let mut point_delta = 0.0_f32;
+        let mut pinch_factor = 1.0_f32;
+        let mut consumed_wheel = false;
+        ctx.input_mut(|i| {
+            i.events.retain(|event| match event {
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    phase,
+                    modifiers,
+                    ..
+                } if modifiers.command || modifiers.ctrl => {
+                    consumed_wheel = true;
+                    if *phase == egui::TouchPhase::Move {
+                        match unit {
+                            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                line_steps += delta.y;
+                            }
+                            egui::MouseWheelUnit::Point => {
+                                point_delta += delta.y;
+                            }
+                        }
+                    }
+                    false
+                }
+                egui::Event::Zoom(factor) => {
+                    if factor.is_finite() && *factor > 0.0 {
+                        pinch_factor *= *factor;
+                    }
+                    false
+                }
+                _ => true,
+            });
+            if consumed_wheel {
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+            }
+            if (pinch_factor - 1.0).abs() < 1e-6
+                && let Some(factor) = i.multi_touch().map(|t| t.zoom_delta)
+                && factor.is_finite()
+                && factor > 0.0
+            {
+                pinch_factor *= factor;
+            }
+        });
+        let mut changed = false;
+        if line_steps != 0.0 {
+            changed |= self.layout.zoom_by_steps(line_steps);
+        }
+        if point_delta != 0.0 {
+            changed |= self
+                .layout
+                .zoom_by_factor((point_delta * layout::SCROLL_ZOOM_SPEED).exp());
+        }
+        if (pinch_factor - 1.0).abs() > 1e-6 {
+            changed |= self.layout.zoom_by_factor(pinch_factor);
+        }
+        self.apply_zoom(ctx, changed);
+    }
+
     fn run_app_action(&mut self, ctx: &egui::Context, action: Action) {
         // With no document, only opening, the sidebar, and the key list run.
         // A new action is blocked until it is named here, so it cannot call
@@ -3322,6 +3396,9 @@ impl App {
                     | Action::ShowKeys
                     | Action::ShowSyntax
                     | Action::ReopenTab
+                    | Action::ZoomIn
+                    | Action::ZoomOut
+                    | Action::ZoomReset
             )
         {
             return;
@@ -3433,6 +3510,18 @@ impl App {
             Action::NewFolder => self.begin_new_folder(),
             Action::ShowKeys => self.toggle_keys(),
             Action::ShowSyntax => self.toggle_syntax(),
+            Action::ZoomIn => {
+                let changed = self.layout.zoom_in();
+                self.apply_zoom(ctx, changed);
+            }
+            Action::ZoomOut => {
+                let changed = self.layout.zoom_out();
+                self.apply_zoom(ctx, changed);
+            }
+            Action::ZoomReset => {
+                let changed = self.layout.zoom_reset();
+                self.apply_zoom(ctx, changed);
+            }
             Action::Find => self.open_find(ctx, false),
             Action::Replace => {
                 if !self.tab().is_read_only() {
@@ -6142,6 +6231,7 @@ impl App {
         self.os_theme.poll(&ctx);
         self.note_session(&ctx);
         self.handle_shortcuts(&ctx);
+        self.handle_zoom_gestures(&ctx);
         self.poll_dialog(&ctx);
         self.poll_export(&ctx);
         self.check_disk(&ctx);
@@ -10270,7 +10360,7 @@ mod tests {
         assert!(!run.app.layout.outline_visible);
         assert!(run.text_rect("Outline").is_none());
         let stored = fs::read_to_string(dir.path().join("layout")).unwrap();
-        assert!(stored.ends_with("0\n"), "{stored}");
+        assert_eq!(stored.lines().nth(5), Some("0"), "{stored}");
 
         let ctx = egui::Context::default();
         let hidden = App::with_recent(
@@ -15753,5 +15843,308 @@ mod tests {
             run.text_rect("Export").is_none(),
             "Export menu should be hidden on plain-text tab"
         );
+    }
+
+    #[test]
+    fn zoom_shortcuts_scale_clamp_and_reset_zoom_factor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+        fs::write(&path, "# Hello\n\nSome text.\n").unwrap();
+
+        let mut run = Run::new(dir.path(), vec![path]);
+        assert!((run.ctx.zoom_factor() - 1.0).abs() < 1e-5);
+
+        // Ctrl+= zooms in to 110%.
+        run.key(egui::Key::Equals, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.1).abs() < 1e-4);
+        assert_eq!(hint(&run.app), "Zoom 110%");
+
+        // Ctrl++ (unshifted Key::Plus) zooms in to 120%.
+        run.key(egui::Key::Plus, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.2).abs() < 1e-4);
+        assert_eq!(hint(&run.app), "Zoom 120%");
+
+        // US-layout Ctrl+Shift+= arrives as Key::Plus with CTRL | COMMAND | SHIFT.
+        run.key(
+            egui::Key::Plus,
+            egui::Modifiers::COMMAND
+                .plus(egui::Modifiers::CTRL)
+                .plus(egui::Modifiers::SHIFT),
+        );
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.3).abs() < 1e-4);
+
+        // Explicit Ctrl+Shift+= (Key::Equals with Shift) zooms in to 140%.
+        run.key(
+            egui::Key::Equals,
+            egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+        );
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.4).abs() < 1e-4);
+
+        // Ctrl+- zooms out to 130%.
+        run.key(egui::Key::Minus, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.3).abs() < 1e-4);
+        assert_eq!(hint(&run.app), "Zoom 130%");
+
+        // Ctrl+0 resets to 100%.
+        run.key(egui::Key::Num0, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.0).abs() < 1e-4);
+        assert_eq!(hint(&run.app), "Zoom 100%");
+
+        // Repeated zoom-in clamps at 300%.
+        for _ in 0..30 {
+            run.key(egui::Key::Equals, egui::Modifiers::COMMAND);
+        }
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - layout::ZOOM_MAX).abs() < 1e-4);
+
+        // Repeated zoom-out clamps at 50%.
+        for _ in 0..40 {
+            run.key(egui::Key::Minus, egui::Modifiers::COMMAND);
+        }
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - layout::ZOOM_MIN).abs() < 1e-4);
+    }
+
+    #[test]
+    fn zoom_shortcuts_respect_custom_keybindings_and_unbind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+        fs::write(&path, "# Custom zoom keys\n").unwrap();
+        let config = dir.path().join("config.toml");
+        fs::write(
+            &config,
+            "[keys]\ninsert_row_above = []\nzoom_in = \"Ctrl+Alt+Up\"\nzoom_out = []\n",
+        )
+        .unwrap();
+
+        let mut run = Run::new(dir.path(), vec![path]);
+        run.app.apply_settings_from(Some(&config), |_| None);
+        assert!(
+            run.app.settings_error.is_none(),
+            "{:?}",
+            run.app.settings_error
+        );
+
+        // Old Ctrl+= and Ctrl+- must not trigger egui's built-in zoom either.
+        run.key(egui::Key::Equals, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.0).abs() < 1e-5);
+        run.key(egui::Key::Minus, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.0).abs() < 1e-5);
+
+        // Rebound Ctrl+Alt+Up zooms in.
+        run.key(
+            egui::Key::ArrowUp,
+            egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT),
+        );
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ctrl_scroll_and_pinch_zoom_without_scrolling_panes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.md");
+        let text: String = (0..300)
+            .map(|i| format!("line {i} with enough words to fill the document\n"))
+            .collect();
+        fs::write(&path, &text).unwrap();
+
+        let mut run = Run::new(dir.path(), vec![path]);
+        run.app.sidebar.visible = false;
+        run.app.layout.outline_visible = false;
+        run.frame(vec![]);
+
+        // Scroll down first so both panes are away from line 0.
+        let start = inkmark_view::ScrollPos {
+            line: 40,
+            frac: 0.0,
+        };
+        run.app.tab_mut().code.set_scroll_pos(start);
+        {
+            let tab = run.app.tab_mut();
+            let doc = &tab.doc;
+            if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                live.set_scroll_pos(doc, parse.output(), start);
+            }
+        }
+        run.frame(vec![]);
+        let code_before = run.app.tab().code.scroll_pos().line;
+        let live_before = run
+            .app
+            .tab()
+            .live()
+            .unwrap()
+            .scroll_pos(&run.app.tab().doc, run.app.tab().parse().unwrap().output())
+            .line;
+
+        // Ctrl+scroll (Line unit) over code pane zooms in without scrolling.
+        run.frame(vec![
+            egui::Event::PointerMoved(egui::pos2(120.0, 200.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 2.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::COMMAND.plus(egui::Modifiers::CTRL),
+            },
+        ]);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.2).abs() < 1e-4);
+        assert_eq!(run.app.tab().code.scroll_pos().line, code_before);
+        assert_eq!(
+            run.app
+                .tab()
+                .live()
+                .unwrap()
+                .scroll_pos(&run.app.tab().doc, run.app.tab().parse().unwrap().output())
+                .line,
+            live_before
+        );
+
+        // Ctrl+scroll (Point unit) over live pane zooms out without scrolling.
+        let zoom_after_line = run.ctx.zoom_factor();
+        run.frame(vec![
+            egui::Event::PointerMoved(egui::pos2(750.0, 200.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -40.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Trackpad,
+                modifiers: egui::Modifiers::CTRL,
+            },
+        ]);
+        run.frame(vec![]);
+        assert!(run.ctx.zoom_factor() < zoom_after_line);
+        assert_eq!(run.app.tab().code.scroll_pos().line, code_before);
+        assert_eq!(
+            run.app
+                .tab()
+                .live()
+                .unwrap()
+                .scroll_pos(&run.app.tab().doc, run.app.tab().parse().unwrap().output())
+                .line,
+            live_before
+        );
+
+        // Trackpad pinch (Event::Zoom) zooms in without scrolling.
+        let zoom_before_pinch = run.ctx.zoom_factor();
+        run.frame(vec![egui::Event::Zoom(1.25)]);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - zoom_before_pinch * 1.25).abs() < 1e-3);
+        assert_eq!(run.app.tab().code.scroll_pos().line, code_before);
+        assert_eq!(
+            run.app
+                .tab()
+                .live()
+                .unwrap()
+                .scroll_pos(&run.app.tab().doc, run.app.tab().parse().unwrap().output())
+                .line,
+            live_before
+        );
+    }
+
+    #[test]
+    fn zoom_works_with_no_open_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("only.md");
+        fs::write(&path, "# Only\n").unwrap();
+
+        let mut run = Run::new(dir.path(), vec![path]);
+        run.key(egui::Key::W, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!(run.app.tabs.is_empty());
+
+        run.key(egui::Key::Equals, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.1).abs() < 1e-4);
+
+        run.key(egui::Key::Minus, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.0).abs() < 1e-4);
+
+        run.key(egui::Key::Equals, egui::Modifiers::COMMAND);
+        run.key(egui::Key::Num0, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn zoom_persists_in_layout_and_restores_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+        fs::write(&path, "# Persist\n").unwrap();
+
+        {
+            let mut run = Run::new(dir.path(), vec![path.clone()]);
+            run.key(egui::Key::Equals, egui::Modifiers::COMMAND);
+            run.key(egui::Key::Equals, egui::Modifiers::COMMAND);
+            run.key(egui::Key::Equals, egui::Modifiers::COMMAND);
+            run.frame(vec![]);
+            assert!((run.ctx.zoom_factor() - 1.3).abs() < 1e-4);
+        }
+
+        let reopened = Run::new(dir.path(), vec![path]);
+        assert!((reopened.app.layout.zoom - 1.3).abs() < 1e-4);
+        assert!((reopened.ctx.zoom_factor() - 1.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn zoom_preserves_split_scroll_position_and_renders_across_full_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.md");
+        let text: String = (0..250)
+            .map(|i| format!("## Heading {i}\n\nParagraph {i} with **bold** and `code`.\n\n"))
+            .collect();
+        fs::write(&path, &text).unwrap();
+
+        let mut run = Run::new(dir.path(), vec![path]);
+        run.app.mode = Mode::Split;
+        let target = inkmark_view::ScrollPos {
+            line: 120,
+            frac: 0.0,
+        };
+        run.app.tab_mut().code.set_scroll_pos(target);
+        {
+            let tab = run.app.tab_mut();
+            let doc = &tab.doc;
+            if let TabKind::Markdown { parse, live } = &mut tab.kind {
+                live.set_scroll_pos(doc, parse.output(), target);
+            }
+        }
+        run.frame(vec![]);
+
+        // Sweep from 50% up to 300% and back to 100% in split view with minimaps on.
+        for _ in 0..5 {
+            run.key(egui::Key::Minus, egui::Modifiers::COMMAND);
+            run.frame(vec![]);
+        }
+        assert!((run.ctx.zoom_factor() - layout::ZOOM_MIN).abs() < 1e-4);
+        for _ in 0..25 {
+            run.key(egui::Key::Equals, egui::Modifiers::COMMAND);
+            run.frame(vec![]);
+        }
+        assert!((run.ctx.zoom_factor() - layout::ZOOM_MAX).abs() < 1e-4);
+        run.key(egui::Key::Num0, egui::Modifiers::COMMAND);
+        run.frame(vec![]);
+        assert!((run.ctx.zoom_factor() - 1.0).abs() < 1e-4);
+
+        let code_after = run.app.tab().code.scroll_pos().line;
+        let live_after = run
+            .app
+            .tab()
+            .live()
+            .unwrap()
+            .scroll_pos(&run.app.tab().doc, run.app.tab().parse().unwrap().output())
+            .line;
+        assert_eq!(code_after, target.line);
+        assert_eq!(live_after, target.line);
     }
 }

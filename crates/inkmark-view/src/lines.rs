@@ -232,8 +232,9 @@ impl LineIndex {
                         unit: egui::MouseWheelUnit::Line,
                         delta,
                         phase: egui::TouchPhase::Move,
+                        modifiers,
                         ..
-                    } => delta.y,
+                    } if !modifiers.command && !modifiers.ctrl => delta.y,
                     _ => 0.0,
                 })
                 .sum::<f32>();
@@ -250,8 +251,9 @@ impl LineIndex {
                             unit: egui::MouseWheelUnit::Point,
                             delta,
                             phase: egui::TouchPhase::Move,
+                            modifiers,
                             ..
-                        } if delta.length_sq() < 1e-6
+                        } if !modifiers.command && !modifiers.ctrl && delta.length_sq() < 1e-6
                     )
                 })
             });
@@ -498,6 +500,62 @@ mod tests {
         assert!(
             (trackpad_total - (-12.0)).abs() < 0.5,
             "expected ~-12.0 for trackpad delta, got {trackpad_total}"
+        );
+    }
+
+    #[test]
+    fn ctrl_wheel_does_not_scroll_or_poison_normal_scrolling() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| {
+            options.input_options.line_scroll_speed = 100.0;
+        });
+        let mut lines = LineIndex::new();
+        let _ = run_wheel(&ctx, &mut lines, 0.0, vec![]);
+
+        let mut time = 1.0;
+        for modifiers in [
+            egui::Modifiers::COMMAND,
+            egui::Modifiers::CTRL,
+            egui::Modifiers::COMMAND.plus(egui::Modifiers::CTRL),
+        ] {
+            for unit in [egui::MouseWheelUnit::Line, egui::MouseWheelUnit::Point] {
+                let wheel = egui::Event::MouseWheel {
+                    unit,
+                    delta: vec2(0.0, 2.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers,
+                };
+                let got = run_wheel(&ctx, &mut lines, time, vec![wheel]);
+                assert_eq!(
+                    got, 0.0,
+                    "expected 0.0 for ctrl/cmd wheel ({unit:?}, {modifiers:?}), got {got}"
+                );
+                time += 0.016;
+                let trailing = run_wheel(&ctx, &mut lines, time, vec![]);
+                assert_eq!(
+                    trailing, 0.0,
+                    "expected 0.0 trailing delta after ctrl/cmd wheel, got {trailing}"
+                );
+                time += 0.5;
+            }
+        }
+
+        // Normal scrolling still delivers a full notch afterwards.
+        let notch = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut total = run_wheel(&ctx, &mut lines, time, vec![notch]);
+        for step in 1..=20 {
+            total += run_wheel(&ctx, &mut lines, time + step as f64 * 0.016, vec![]);
+        }
+        assert!(
+            (total - (-100.0)).abs() < 1e-3,
+            "expected -100.0 for normal notch after ctrl+wheel, got {total}"
         );
     }
 
