@@ -270,6 +270,164 @@ pub struct Palette {
     pub magenta: Option<Color32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundledTheme {
+    TokyoNight,
+    CatppuccinMocha,
+    CatppuccinLatte,
+    GruvboxDark,
+    Nord,
+    RosePine,
+}
+
+impl BundledTheme {
+    pub const ALL: &'static [Self] = &[
+        Self::TokyoNight,
+        Self::CatppuccinMocha,
+        Self::CatppuccinLatte,
+        Self::GruvboxDark,
+        Self::Nord,
+        Self::RosePine,
+    ];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::TokyoNight => "tokyo-night",
+            Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::CatppuccinLatte => "catppuccin-latte",
+            Self::GruvboxDark => "gruvbox-dark",
+            Self::Nord => "nord",
+            Self::RosePine => "rose-pine",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let mut normalized = String::with_capacity(name.len());
+        let mut prev_sep = false;
+        for ch in name.trim().chars() {
+            if ch.is_ascii_whitespace() || ch == '_' || ch == '-' {
+                if !prev_sep {
+                    normalized.push('-');
+                    prev_sep = true;
+                }
+            } else {
+                normalized.push(ch.to_ascii_lowercase());
+                prev_sep = false;
+            }
+        }
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|theme| theme.slug() == normalized)
+    }
+
+    pub fn palette(self) -> Palette {
+        let rgb = |r, g, b| Some(Color32::from_rgb(r, g, b));
+        match self {
+            Self::TokyoNight => Palette {
+                dark: true,
+                background: rgb(0x1a, 0x1b, 0x26),
+                foreground: rgb(0xa9, 0xb1, 0xd6),
+                bright_foreground: rgb(0xc0, 0xca, 0xf5),
+                accent: rgb(0x7a, 0xa2, 0xf7),
+                selection: rgb(0x29, 0x2e, 0x42),
+                muted: rgb(0x56, 0x5f, 0x89),
+                red: rgb(0xf7, 0x76, 0x8e),
+                green: rgb(0x9e, 0xce, 0x6a),
+                yellow: rgb(0xe0, 0xaf, 0x68),
+                orange: rgb(0xff, 0x9e, 0x64),
+                blue: rgb(0x7a, 0xa2, 0xf7),
+                cyan: rgb(0x7d, 0xcf, 0xff),
+                magenta: rgb(0xbb, 0x9a, 0xf7),
+            },
+            Self::CatppuccinMocha => Palette {
+                dark: true,
+                background: rgb(0x1e, 0x1e, 0x2e),
+                foreground: rgb(0xcd, 0xd6, 0xf4),
+                bright_foreground: rgb(0xcd, 0xd6, 0xf4),
+                accent: rgb(0x89, 0xb4, 0xfa),
+                selection: rgb(0x45, 0x47, 0x5a),
+                muted: rgb(0x6c, 0x70, 0x86),
+                red: rgb(0xf3, 0x8b, 0xa8),
+                green: rgb(0xa6, 0xe3, 0xa1),
+                yellow: rgb(0xf9, 0xe2, 0xaf),
+                orange: rgb(0xfa, 0xb3, 0x87),
+                blue: rgb(0x89, 0xb4, 0xfa),
+                cyan: rgb(0x94, 0xe2, 0xd5),
+                magenta: rgb(0xcb, 0xa6, 0xf7),
+            },
+            Self::CatppuccinLatte => Palette {
+                dark: false,
+                background: rgb(0xef, 0xf1, 0xf5),
+                foreground: rgb(0x4c, 0x4f, 0x69),
+                bright_foreground: rgb(0x4c, 0x4f, 0x69),
+                accent: rgb(0x1e, 0x66, 0xf5),
+                selection: rgb(0xcc, 0xd0, 0xda),
+                muted: rgb(0x9c, 0xa0, 0xb0),
+                red: rgb(0xd2, 0x0f, 0x39),
+                green: rgb(0x40, 0xa0, 0x2b),
+                yellow: rgb(0xdf, 0x8e, 0x1d),
+                orange: rgb(0xfe, 0x64, 0x0b),
+                blue: rgb(0x1e, 0x66, 0xf5),
+                cyan: rgb(0x17, 0x92, 0x99),
+                magenta: rgb(0x88, 0x39, 0xef),
+            },
+            Self::GruvboxDark => Palette {
+                dark: true,
+                background: rgb(0x28, 0x28, 0x28),
+                foreground: rgb(0xeb, 0xdb, 0xb2),
+                bright_foreground: rgb(0xfb, 0xf1, 0xc7),
+                accent: rgb(0x83, 0xa5, 0x98),
+                selection: rgb(0x50, 0x49, 0x45),
+                muted: rgb(0x92, 0x83, 0x74),
+                red: rgb(0xfb, 0x49, 0x34),
+                green: rgb(0xb8, 0xbb, 0x26),
+                yellow: rgb(0xfa, 0xbd, 0x2f),
+                orange: rgb(0xfe, 0x80, 0x19),
+                blue: rgb(0x83, 0xa5, 0x98),
+                cyan: rgb(0x8e, 0xc0, 0x7c),
+                magenta: rgb(0xd3, 0x86, 0x9b),
+            },
+            Self::Nord => Palette {
+                dark: true,
+                background: rgb(0x2e, 0x34, 0x40),
+                foreground: rgb(0xd8, 0xde, 0xe9),
+                bright_foreground: rgb(0xec, 0xef, 0xf4),
+                accent: rgb(0x88, 0xc0, 0xd0),
+                selection: rgb(0x43, 0x4c, 0x5e),
+                muted: rgb(0x61, 0x6e, 0x88),
+                red: rgb(0xbf, 0x61, 0x6a),
+                green: rgb(0xa3, 0xbe, 0x8c),
+                yellow: rgb(0xeb, 0xcb, 0x8b),
+                orange: rgb(0xd0, 0x87, 0x70),
+                blue: rgb(0x81, 0xa1, 0xc1),
+                cyan: rgb(0x88, 0xc0, 0xd0),
+                magenta: rgb(0xb4, 0x8e, 0xad),
+            },
+            Self::RosePine => Palette {
+                dark: true,
+                background: rgb(0x19, 0x17, 0x24),
+                foreground: rgb(0xe0, 0xde, 0xf4),
+                bright_foreground: rgb(0xe0, 0xde, 0xf4),
+                accent: rgb(0xc4, 0xa7, 0xe7),
+                selection: rgb(0x40, 0x3d, 0x52),
+                muted: rgb(0x6e, 0x6a, 0x86),
+                red: rgb(0xeb, 0x6f, 0x92),
+                green: rgb(0x31, 0x74, 0x8f),
+                yellow: rgb(0xf6, 0xc1, 0x77),
+                orange: rgb(0xeb, 0xbc, 0xba),
+                blue: rgb(0x9c, 0xcf, 0xd8),
+                cyan: rgb(0x9c, 0xcf, 0xd8),
+                magenta: rgb(0xc4, 0xa7, 0xe7),
+            },
+        }
+    }
+
+    pub fn theme(self) -> Theme {
+        Theme::from_palette(&self.palette())
+    }
+}
+
 impl Theme {
     /// inkmark's roles in `palette`'s colors. Shades for structure (code
     /// blocks, quote bars, the minimap) are blended from the background and
@@ -534,5 +692,89 @@ mod tests {
         set(&a, Theme::light());
         assert_eq!(*current(&a), Theme::light());
         assert_eq!(*current(&b), Theme::dark());
+    }
+
+    #[test]
+    fn bundled_themes_are_readable_and_cover_dark_and_light() {
+        assert_eq!(BundledTheme::ALL.len(), 6);
+        let mut saw_dark = false;
+        let mut saw_light = false;
+        for &bundled in BundledTheme::ALL {
+            let palette = bundled.palette();
+            assert!(palette.background.is_some(), "{}", bundled.slug());
+            assert!(palette.foreground.is_some(), "{}", bundled.slug());
+            assert!(palette.bright_foreground.is_some(), "{}", bundled.slug());
+            assert!(palette.accent.is_some(), "{}", bundled.slug());
+            assert!(palette.selection.is_some(), "{}", bundled.slug());
+            assert!(palette.muted.is_some(), "{}", bundled.slug());
+            assert!(palette.red.is_some(), "{}", bundled.slug());
+            assert!(palette.green.is_some(), "{}", bundled.slug());
+            assert!(palette.yellow.is_some(), "{}", bundled.slug());
+            assert!(palette.orange.is_some(), "{}", bundled.slug());
+            assert!(palette.blue.is_some(), "{}", bundled.slug());
+            assert!(palette.cyan.is_some(), "{}", bundled.slug());
+            assert!(palette.magenta.is_some(), "{}", bundled.slug());
+
+            let theme = bundled.theme();
+            let failures = check_readable(&theme);
+            assert!(failures.is_empty(), "{}: {failures:#?}", bundled.slug());
+            assert_eq!(theme.dark, palette.dark, "{}", bundled.slug());
+            if palette.dark {
+                saw_dark = true;
+            } else {
+                saw_light = true;
+            }
+        }
+        assert!(saw_dark, "expected at least one dark bundled palette");
+        assert!(saw_light, "expected at least one light bundled palette");
+    }
+
+    #[test]
+    fn bundled_theme_parse_normalizes_case_and_separators() {
+        for &bundled in BundledTheme::ALL {
+            assert_eq!(BundledTheme::parse(bundled.slug()), Some(bundled));
+        }
+        assert_eq!(
+            BundledTheme::parse("Tokyo Night"),
+            Some(BundledTheme::TokyoNight)
+        );
+        assert_eq!(
+            BundledTheme::parse("  TOKYO_NIGHT  "),
+            Some(BundledTheme::TokyoNight)
+        );
+        assert_eq!(
+            BundledTheme::parse("tokyo   night"),
+            Some(BundledTheme::TokyoNight)
+        );
+        assert_eq!(
+            BundledTheme::parse("catppuccin__mocha"),
+            Some(BundledTheme::CatppuccinMocha)
+        );
+        assert_eq!(
+            BundledTheme::parse("Catppuccin - Latte"),
+            Some(BundledTheme::CatppuccinLatte)
+        );
+        assert_eq!(
+            BundledTheme::parse("GRUVBOX DARK"),
+            Some(BundledTheme::GruvboxDark)
+        );
+        assert_eq!(BundledTheme::parse("  Nord\t"), Some(BundledTheme::Nord));
+        assert_eq!(
+            BundledTheme::parse("rose_pine"),
+            Some(BundledTheme::RosePine)
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "auto",
+            "dark",
+            "light",
+            "solarized",
+            "-nord",
+            "nord-",
+        ] {
+            assert_eq!(BundledTheme::parse(invalid), None, "input: {invalid:?}");
+        }
     }
 }
