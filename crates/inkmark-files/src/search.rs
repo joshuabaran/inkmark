@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use crate::list::{is_markdown_name, is_symlink_loop, is_visible_dot_dir};
+use crate::list::{file_kind, is_markdown_name, is_symlink_loop, is_visible_dot_dir};
 use crate::sort::natural_cmp;
 
 /// Maximum directory nesting depth walked from `root` (depth 0).
@@ -50,6 +50,34 @@ pub fn walk_notes(
     walk_notes_bounded(root, show_all, cancel).map(|result| result.notes)
 }
 
+#[derive(Clone, Copy)]
+enum FileFilter {
+    /// Only Markdown files (used by folder search).
+    MarkdownOnly,
+    /// Openable files matching `FileBrowser` visibility rules: Markdown files
+    /// when `show_all` is false, and all openable files (`FileKind::is_openable`,
+    /// excluding known binaries) when `show_all` is true.
+    Openable,
+}
+
+impl FileFilter {
+    fn includes(self, name: &str, dotted: bool, show_all: bool) -> bool {
+        if dotted && !show_all {
+            return false;
+        }
+        match self {
+            Self::MarkdownOnly => is_markdown_name(name),
+            Self::Openable => {
+                if show_all {
+                    file_kind(name).is_openable()
+                } else {
+                    is_markdown_name(name)
+                }
+            }
+        }
+    }
+}
+
 /// Like [`walk_notes`], also reporting whether the walk hit its depth or entry
 /// limits.
 pub fn walk_notes_bounded(
@@ -57,12 +85,40 @@ pub fn walk_notes_bounded(
     show_all: bool,
     cancel: Option<(&AtomicU64, u64)>,
 ) -> io::Result<WalkResult> {
-    walk_notes_with_limits(root, show_all, cancel, MAX_DEPTH, MAX_ENTRIES)
+    walk_with_limits(
+        root,
+        show_all,
+        FileFilter::MarkdownOnly,
+        cancel,
+        MAX_DEPTH,
+        MAX_ENTRIES,
+    )
 }
 
-fn walk_notes_with_limits(
+/// Openable files under `root`, matching the sidebar's visibility rules.
+/// Without `show_all`, lists Markdown files in regular folders and
+/// [`crate::VISIBLE_DOT_DIRS`]. With `show_all`, lists every openable file
+/// (`FileKind::Markdown` and `FileKind::PlainText`, excluding known binaries)
+/// including dot-files and dot-directories.
+pub fn walk_openable_bounded(
     root: &Path,
     show_all: bool,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> io::Result<WalkResult> {
+    walk_with_limits(
+        root,
+        show_all,
+        FileFilter::Openable,
+        cancel,
+        MAX_DEPTH,
+        MAX_ENTRIES,
+    )
+}
+
+fn walk_with_limits(
+    root: &Path,
+    show_all: bool,
+    filter: FileFilter,
     cancel: Option<(&AtomicU64, u64)>,
     max_depth: usize,
     max_entries: usize,
@@ -111,9 +167,8 @@ fn walk_notes_with_limits(
             }
             let Ok(ft) = ent.file_type() else { continue };
             let is_symlink = ft.is_symlink();
-            // Skip non-Markdown regular files (and any regular file sharing a
-            // visible dot-dir name when `!show_all`) before sorting or stat'ing.
-            if ft.is_file() && ((dotted && !show_all) || !is_markdown_name(&name)) {
+            // Skip excluded regular files before sorting or stat'ing.
+            if ft.is_file() && !filter.includes(&name, dotted, show_all) {
                 continue;
             }
             if !ft.is_dir() && !ft.is_file() && !is_symlink {
@@ -150,7 +205,7 @@ fn walk_notes_with_limits(
                 };
                 let dotted = raw.name.starts_with('.');
                 if !meta.is_dir()
-                    && !(meta.is_file() && !(dotted && !show_all) && is_markdown_name(&raw.name))
+                    && !(meta.is_file() && filter.includes(&raw.name, dotted, show_all))
                 {
                     continue;
                 }
@@ -285,16 +340,40 @@ mod tests {
         fs::write(dir.path().join("a/b/two.md"), "2\n").unwrap();
         fs::write(deep.join("three.md"), "3\n").unwrap();
 
-        let full = walk_notes_with_limits(dir.path(), false, None, MAX_DEPTH, MAX_ENTRIES).unwrap();
+        let full = walk_with_limits(
+            dir.path(),
+            false,
+            FileFilter::MarkdownOnly,
+            None,
+            MAX_DEPTH,
+            MAX_ENTRIES,
+        )
+        .unwrap();
         assert!(!full.truncated);
         assert_eq!(full.notes.len(), 4);
 
-        let shallow = walk_notes_with_limits(dir.path(), false, None, 1, MAX_ENTRIES).unwrap();
+        let shallow = walk_with_limits(
+            dir.path(),
+            false,
+            FileFilter::MarkdownOnly,
+            None,
+            1,
+            MAX_ENTRIES,
+        )
+        .unwrap();
         assert!(shallow.truncated);
         let rels: Vec<&str> = shallow.notes.iter().map(|n| n.relative.as_str()).collect();
         assert_eq!(rels, vec!["a/one.md", "top.md"]);
 
-        let capped = walk_notes_with_limits(dir.path(), false, None, MAX_DEPTH, 2).unwrap();
+        let capped = walk_with_limits(
+            dir.path(),
+            false,
+            FileFilter::MarkdownOnly,
+            None,
+            MAX_DEPTH,
+            2,
+        )
+        .unwrap();
         assert!(capped.truncated);
         assert!(capped.notes.len() < full.notes.len());
     }

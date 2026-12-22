@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
-use inkmark_files::walk_notes;
+use inkmark_files::{walk_notes, walk_openable_bounded};
 
 fn write(path: &Path, text: &str) {
     if let Some(parent) = path.parent() {
@@ -111,4 +111,38 @@ fn symlinks_escaping_root_are_skipped_and_internal_dedup_is_deterministic() {
     let notes = walk_notes(root.path(), false, None).unwrap();
     let relative: Vec<_> = notes.iter().map(|note| note.relative.as_str()).collect();
     assert_eq!(relative, vec!["sub/note.md"]);
+}
+
+#[test]
+fn walk_openable_matches_sidebar_visibility_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("README.md"), "# Hi\n");
+    write(&dir.path().join(".claude/rules.md"), "# Rules\n");
+    write(&dir.path().join(".claude/settings.json"), "{}\n");
+    write(&dir.path().join(".git/HEAD"), "ref: refs/heads/master\n");
+    write(&dir.path().join("config.toml"), "[font]\n");
+    write(&dir.path().join("src/main.rs"), "fn main() {}\n");
+    write(&dir.path().join("photo.png"), "png\n");
+    write(&dir.path().join(".hidden.md"), "secret\n");
+
+    // Without show_all: only Markdown in visible dirs + VISIBLE_DOT_DIRS.
+    let md_only = walk_openable_bounded(dir.path(), false, None).unwrap();
+    let rels: Vec<_> = md_only.notes.iter().map(|n| n.relative.as_str()).collect();
+    assert_eq!(rels, vec![".claude/rules.md", "README.md"]);
+
+    // With show_all: Markdown + editable + read-only text/source, excluding binaries.
+    let all = walk_openable_bounded(dir.path(), true, None).unwrap();
+    let rels: Vec<_> = all.notes.iter().map(|n| n.relative.as_str()).collect();
+    assert_eq!(
+        rels,
+        vec![
+            ".claude/rules.md",
+            ".claude/settings.json",
+            ".git/HEAD",
+            ".hidden.md",
+            "config.toml",
+            "README.md",
+            "src/main.rs",
+        ]
+    );
 }
