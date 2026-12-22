@@ -1,7 +1,14 @@
 //! inkmark's settings file, `$XDG_CONFIG_HOME/inkmark/config.toml`, and the
-//! system fonts it falls back to. It sets fonts, editor options, and key bindings:
+//! system fonts it falls back to. It sets theme, fonts, editor options, and
+//! key bindings:
 //!
 //! ```toml
+//! [theme]
+//! name = "auto"             # "auto", "dark", "light", or a bundled palette:
+//!                           # "tokyo-night", "catppuccin-mocha", "catppuccin-latte",
+//!                           # "gruvbox-dark", "nord", "rose-pine"
+//! # path = "/path/to/colors.toml"
+//!
 //! [font]
 //! code = "JetBrains Mono"   # code pane and code spans; default: fontconfig's monospace
 //! text = "Inter"            # live pane; default: fontconfig's sans-serif
@@ -18,18 +25,25 @@
 //!
 //! On Omarchy, `omarchy font set` changes fontconfig's monospace font, so
 //! the code pane follows it unless `code` is set here. A problem in `[keys]`
-//! is reported and that entry keeps its default; it does not reject the
-//! rest of the file.
+//! or an unknown `[theme]` name is reported and keeps its default; it does
+//! not reject the rest of the file.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use inkmark_view::keys::KeyMap;
+use inkmark_view::theme::BundledTheme;
 
 /// Commented starter `config.toml` written by `Ctrl+,` when no config file exists yet.
 pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# inkmark configuration
 # Save this file (Ctrl+S) to apply changes immediately.
+
+# [theme]
+# name = "auto"                  # "auto" (Omarchy or desktop light/dark), "dark", "light",
+#                                # or a bundled palette: "tokyo-night", "catppuccin-mocha",
+#                                # "catppuccin-latte", "gruvbox-dark", "nord", "rose-pine"
+# path = "/path/to/colors.toml"  # custom Omarchy-format palette file (overrides name)
 
 # [font]
 # code = "JetBrains Mono"   # code pane and code spans; default: fontconfig's monospace
@@ -92,6 +106,16 @@ pub fn ensure_config_file(path: &Path) -> std::io::Result<()> {
 /// Sizes are clamped to this range, in points.
 const SIZES: std::ops::RangeInclusive<f32> = 6.0..=72.0;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ThemePreference {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+    Bundled(BundledTheme),
+    File(PathBuf),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReloadMode {
     #[default]
@@ -101,6 +125,8 @@ pub enum ReloadMode {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
+    pub theme: ThemePreference,
+    pub theme_problems: Vec<String>,
     pub code_font: Option<String>,
     pub text_font: Option<String>,
     pub code_size: Option<f32>,
@@ -117,12 +143,16 @@ pub struct Settings {
 }
 
 /// Parses config.toml. Unknown keys are ignored, so older inkmarks read
-/// newer files; a wrong type in `[font]` or `[editor]` is an error naming the
-/// key. A problem in `[keys]` is recorded on [`Settings::key_problems`] and
-/// that entry keeps its default.
+/// newer files; a wrong type in `[theme]`, `[font]`, or `[editor]` is an
+/// error naming the key. An unknown `[theme] name` or a problem in `[keys]`
+/// is recorded on [`Settings::theme_problems`] / [`Settings::key_problems`]
+/// and keeps its default.
 pub fn parse(text: &str) -> Result<Settings, String> {
     let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let mut settings = Settings::default();
+    if let Some(theme) = table.get("theme") {
+        apply_theme(&mut settings, theme)?;
+    }
     if let Some(font) = table.get("font") {
         apply_font(&mut settings, font)?;
     }
@@ -133,6 +163,65 @@ pub fn parse(text: &str) -> Result<Settings, String> {
         apply_keys(&mut settings, keys);
     }
     Ok(settings)
+}
+
+fn apply_theme(settings: &mut Settings, theme: &toml::Value) -> Result<(), String> {
+    let theme = theme
+        .as_table()
+        .ok_or("[theme] must be a table".to_owned())?;
+    let name = match theme.get("name") {
+        None => None,
+        Some(toml::Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+        Some(_) => return Err("theme.name must be a theme name".to_owned()),
+    };
+    let path = match theme.get("path") {
+        None => None,
+        Some(toml::Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+        Some(_) => return Err("theme.path must be a file path".to_owned()),
+    };
+    if let Some(path) = path {
+        settings.theme = ThemePreference::File(PathBuf::from(path));
+        return Ok(());
+    }
+    if let Some(name) = name {
+        settings.theme = if name.eq_ignore_ascii_case("auto") {
+            ThemePreference::Auto
+        } else if name.eq_ignore_ascii_case("dark") {
+            ThemePreference::Dark
+        } else if name.eq_ignore_ascii_case("light") {
+            ThemePreference::Light
+        } else if let Some(bundled) = BundledTheme::parse(name) {
+            ThemePreference::Bundled(bundled)
+        } else {
+            let bundled = BundledTheme::ALL
+                .iter()
+                .map(|t| t.slug())
+                .collect::<Vec<_>>()
+                .join(", ");
+            settings.theme_problems.push(format!(
+                "Unknown theme {name:?}; available themes: auto, dark, light, {bundled} (falling back to auto)"
+            ));
+            ThemePreference::Auto
+        };
+    }
+    Ok(())
+}
+
+pub fn resolve_theme_path(path: &Path, config_file: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~") {
+        return match home {
+            Some(home) if rest.as_os_str().is_empty() => home.to_path_buf(),
+            Some(home) => home.join(rest),
+            None => path.to_path_buf(),
+        };
+    }
+    if path.is_relative()
+        && let Some(parent) = config_file.and_then(Path::parent)
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.join(path);
+    }
+    path.to_path_buf()
 }
 
 fn apply_editor(settings: &mut Settings, editor: &toml::Value) -> Result<(), String> {
@@ -479,7 +568,156 @@ mod tests {
     fn default_config_template_parses_to_defaults() {
         let settings = parse(DEFAULT_CONFIG_TEMPLATE).unwrap();
         assert_eq!(settings, Settings::default());
+        assert!(settings.theme_problems.is_empty());
         assert!(settings.key_problems.is_empty());
+    }
+
+    #[test]
+    fn theme_settings_parse_names_and_paths() {
+        let unset = parse("").unwrap();
+        assert_eq!(unset.theme, ThemePreference::Auto);
+        assert!(unset.theme_problems.is_empty());
+
+        for (raw, expected) in [
+            ("auto", ThemePreference::Auto),
+            ("  AUTO  ", ThemePreference::Auto),
+            ("dark", ThemePreference::Dark),
+            ("Dark", ThemePreference::Dark),
+            ("light", ThemePreference::Light),
+            ("LIGHT", ThemePreference::Light),
+            (
+                "tokyo-night",
+                ThemePreference::Bundled(BundledTheme::TokyoNight),
+            ),
+            (
+                "Tokyo Night",
+                ThemePreference::Bundled(BundledTheme::TokyoNight),
+            ),
+            (
+                "tokyo_night",
+                ThemePreference::Bundled(BundledTheme::TokyoNight),
+            ),
+            (
+                "catppuccin-mocha",
+                ThemePreference::Bundled(BundledTheme::CatppuccinMocha),
+            ),
+            (
+                "Catppuccin Latte",
+                ThemePreference::Bundled(BundledTheme::CatppuccinLatte),
+            ),
+            (
+                "gruvbox_dark",
+                ThemePreference::Bundled(BundledTheme::GruvboxDark),
+            ),
+            ("nord", ThemePreference::Bundled(BundledTheme::Nord)),
+            (
+                "Rose Pine",
+                ThemePreference::Bundled(BundledTheme::RosePine),
+            ),
+        ] {
+            let s = parse(&format!("[theme]\nname = {raw:?}\n")).unwrap();
+            assert_eq!(s.theme, expected, "raw={raw:?}");
+            assert!(
+                s.theme_problems.is_empty(),
+                "raw={raw:?}: {:?}",
+                s.theme_problems
+            );
+        }
+
+        let by_path = parse("[theme]\npath = \"  ~/themes/my.toml  \"\n").unwrap();
+        assert_eq!(
+            by_path.theme,
+            ThemePreference::File(PathBuf::from("~/themes/my.toml"))
+        );
+        assert!(by_path.theme_problems.is_empty());
+
+        let both = parse("[theme]\nname = \"nope\"\npath = \"/tmp/colors.toml\"\n").unwrap();
+        assert_eq!(
+            both.theme,
+            ThemePreference::File(PathBuf::from("/tmp/colors.toml"))
+        );
+        assert!(both.theme_problems.is_empty(), "{:?}", both.theme_problems);
+    }
+
+    #[test]
+    fn unknown_theme_name_warns_and_keeps_other_settings() {
+        use inkmark_view::keys::Action;
+
+        let settings = parse(
+            "[theme]\nname = \"solarized\"\n\n[font]\ncode_size = 15\n\n[editor]\nreload = \"ask\"\n\n[keys]\nbold = \"Ctrl+L\"\n",
+        )
+        .unwrap();
+        assert_eq!(settings.theme, ThemePreference::Auto);
+        assert_eq!(settings.theme_problems.len(), 1);
+        let warning = &settings.theme_problems[0];
+        assert!(warning.contains("solarized"), "{warning}");
+        assert!(warning.contains("tokyo-night"), "{warning}");
+        assert!(warning.contains("rose-pine"), "{warning}");
+        assert!(warning.contains("auto"), "{warning}");
+        assert_eq!(settings.code_size, Some(15.0));
+        assert_eq!(settings.reload, ReloadMode::Ask);
+        assert_eq!(settings.keys.shortcut_text(Action::Bold), "Ctrl+L");
+        assert!(settings.key_problems.is_empty());
+    }
+
+    #[test]
+    fn invalid_theme_types_fail_parse_naming_the_key() {
+        assert_eq!(parse("theme = 1\n").unwrap_err(), "[theme] must be a table");
+        for bad in [
+            "[theme]\nname = 123\n",
+            "[theme]\nname = \"\"\n",
+            "[theme]\nname = \"   \"\n",
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert!(err.contains("theme.name"), "{bad}: {err}");
+        }
+        for bad in [
+            "[theme]\npath = true\n",
+            "[theme]\npath = \"\"\n",
+            "[theme]\npath = \"   \"\n",
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert!(err.contains("theme.path"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn resolve_theme_path_expands_tilde_and_relative_paths() {
+        let cfg = Path::new("/home/alice/.config/inkmark/config.toml");
+        let home = Path::new("/home/alice");
+
+        assert_eq!(
+            resolve_theme_path(Path::new("/etc/inkmark/colors.toml"), Some(cfg), Some(home)),
+            PathBuf::from("/etc/inkmark/colors.toml")
+        );
+        assert_eq!(
+            resolve_theme_path(Path::new("~/themes/colors.toml"), Some(cfg), Some(home)),
+            PathBuf::from("/home/alice/themes/colors.toml")
+        );
+        assert_eq!(
+            resolve_theme_path(Path::new("~"), Some(cfg), Some(home)),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(
+            resolve_theme_path(Path::new("~/themes/colors.toml"), Some(cfg), None),
+            PathBuf::from("~/themes/colors.toml")
+        );
+        assert_eq!(
+            resolve_theme_path(Path::new("themes/colors.toml"), Some(cfg), Some(home)),
+            PathBuf::from("/home/alice/.config/inkmark/themes/colors.toml")
+        );
+        assert_eq!(
+            resolve_theme_path(Path::new("themes/colors.toml"), None, Some(home)),
+            PathBuf::from("themes/colors.toml")
+        );
+        assert_eq!(
+            resolve_theme_path(
+                Path::new("themes/colors.toml"),
+                Some(Path::new("config.toml")),
+                Some(home),
+            ),
+            PathBuf::from("themes/colors.toml")
+        );
     }
 
     #[test]

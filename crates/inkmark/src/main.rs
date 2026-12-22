@@ -986,9 +986,8 @@ impl App {
 
     fn new(ctx: &egui::Context, launch: Launch, explicit_args: bool) -> Self {
         let mut app = Self::with_launch(ctx, launch, explicit_args, recent::Recent::load());
-        app.os_theme = os_theme::OsTheme::follow(ctx);
         app.font_files = vec![config::config_path(), config::fontconfig_path()];
-        app.apply_settings();
+        app.apply_settings_startup();
         app
     }
 
@@ -1143,7 +1142,7 @@ impl App {
             rename: None,
             trash_confirm: None,
             trash: Box::new(SystemTrash),
-            os_theme: os_theme::OsTheme::fixed(),
+            os_theme: os_theme::OsTheme::unwatched(),
             fonts: fonts.clone(),
             font_files: Vec::new(),
             font_stamps: Vec::new(),
@@ -2559,10 +2558,29 @@ impl App {
         self.apply_settings_from(path.as_deref(), config::system_font);
     }
 
+    fn apply_settings_startup(&mut self) {
+        self.font_stamps = config::stamps(&self.font_files);
+        let path = self.font_files.first().cloned().flatten();
+        self.apply_settings_with_theme_init(
+            path.as_deref(),
+            config::system_font,
+            Some((os_theme::EnvTheme::from_env(), os_theme::omarchy_colors())),
+        );
+    }
+
     fn apply_settings_from(
         &mut self,
         config_file: Option<&Path>,
         system_font: impl Fn(&str) -> Option<String>,
+    ) {
+        self.apply_settings_with_theme_init(config_file, system_font, None);
+    }
+
+    fn apply_settings_with_theme_init(
+        &mut self,
+        config_file: Option<&Path>,
+        system_font: impl Fn(&str) -> Option<String>,
+        follow_init: Option<(Option<os_theme::EnvTheme>, Option<PathBuf>)>,
     ) {
         let mut problems = Vec::new();
         // No file: defaults. A file that can't be read or parsed (perhaps
@@ -2573,18 +2591,36 @@ impl App {
             Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Some(Err(e)) => Err(e.to_string()),
         };
-        match read {
+        let resolved_theme_pref = match read {
             Ok(settings) => {
                 self.settings = settings.unwrap_or_default();
-                // A bad chord is reported and that action keeps its default.
-                // The rest of the file, fonts included, still applies.
+                problems.extend(self.settings.theme_problems.iter().cloned());
                 problems.extend(self.settings.key_problems.iter().cloned());
                 self.keys = self.settings.keys.clone();
                 self.install_keys();
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                Some(match self.settings.theme.clone() {
+                    config::ThemePreference::File(path) => config::ThemePreference::File(
+                        config::resolve_theme_path(&path, config_file, home.as_deref()),
+                    ),
+                    other => other,
+                })
             }
-            Err(e) => problems.push(format!(
-                "Couldn't read config.toml: {e} (keeping the previous settings)"
-            )),
+            Err(e) => {
+                problems.push(format!(
+                    "Couldn't read config.toml: {e} (keeping the previous settings)"
+                ));
+                None
+            }
+        };
+        if let Some((env_override, omarchy)) = follow_init {
+            let pref = resolved_theme_pref.unwrap_or(config::ThemePreference::Auto);
+            let (os_theme, warnings) =
+                os_theme::OsTheme::follow(&self.ctx, env_override, pref, omarchy);
+            self.os_theme = os_theme;
+            problems.extend(warnings);
+        } else if let Some(theme_pref) = resolved_theme_pref {
+            problems.extend(self.os_theme.set_preference(&self.ctx, theme_pref));
         }
         let settings = self.settings.clone();
         // A font named in the config that isn't installed falls back to the
@@ -16305,5 +16341,228 @@ mod tests {
         assert!(run.app.zoom_save_due.is_none());
         let after_close = layout::Layout::load(Some(layout_path));
         assert!((after_close.zoom - 1.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn theme_config_reloads_on_save_and_disk_poll() {
+        use inkmark_view::theme::{self, BundledTheme, Theme};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("xdg").join("inkmark").join("config.toml");
+        let custom_palette = dir.path().join("xdg").join("inkmark").join("custom.toml");
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &custom_palette,
+            "mode = \"dark\"\nbackground = \"#123456\"\nforeground = \"#e0e6ed\"\n",
+        )
+        .unwrap();
+
+        let mut run = Run::new(dir.path(), None);
+        run.app.font_files = vec![Some(cfg.clone())];
+        assert_eq!(*theme::current(&run.ctx), Theme::dark());
+
+        let cmd = egui::Modifiers::COMMAND;
+        run.key(egui::Key::Comma, cmd);
+        run.frame(vec![]);
+        let write_config_tab = |run: &mut Run, body: &str| {
+            let len = run.app.tab().doc.len();
+            run.app
+                .tab_mut()
+                .doc
+                .apply(
+                    vec![inkmark_buffer::Edit::replace(0..len, body)],
+                    Selection::caret(0),
+                    Selection::caret(body.len()),
+                    inkmark_buffer::EditKind::Other,
+                )
+                .unwrap();
+            run.key(egui::Key::S, cmd);
+            run.frame(vec![]);
+        };
+
+        write_config_tab(&mut run, "[theme]\nname = \"tokyo-night\"\n");
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(*theme::current(&run.ctx), BundledTheme::TokyoNight.theme());
+
+        write_config_tab(&mut run, "[theme]\npath = \"custom.toml\"\n");
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(
+            theme::current(&run.ctx).background,
+            egui::Color32::from_hex("#123456").unwrap()
+        );
+
+        write_config_tab(&mut run, "[theme]\nname = \"light\"\n");
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(*theme::current(&run.ctx), Theme::light());
+
+        write_config_tab(&mut run, "[theme]\nname = \"dark\"\n");
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(*theme::current(&run.ctx), Theme::dark());
+
+        fs::write(&cfg, "[theme]\nname = \"catppuccin-latte\"\n").unwrap();
+        run.app.font_stamps = vec![Some(std::time::SystemTime::UNIX_EPOCH)];
+        run.check_disk_now();
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(
+            *theme::current(&run.ctx),
+            BundledTheme::CatppuccinLatte.theme()
+        );
+
+        fs::write(&cfg, "[theme]\nname = \"auto\"\n").unwrap();
+        run.app.font_stamps = vec![Some(std::time::SystemTime::UNIX_EPOCH)];
+        run.check_disk_now();
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(*theme::current(&run.ctx), Theme::dark());
+
+        fs::write(&cfg, "[theme]\nname = \"nord\"\n").unwrap();
+        run.app.font_stamps = vec![Some(std::time::SystemTime::UNIX_EPOCH)];
+        run.check_disk_now();
+        assert_eq!(*theme::current(&run.ctx), BundledTheme::Nord.theme());
+
+        fs::remove_file(&cfg).unwrap();
+        run.app.font_stamps = vec![Some(std::time::SystemTime::UNIX_EPOCH)];
+        run.check_disk_now();
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(*theme::current(&run.ctx), Theme::dark());
+    }
+
+    #[test]
+    fn theme_config_errors_warn_fallback_keep_other_settings_and_clear_on_fix() {
+        use inkmark_view::theme::{self, BundledTheme, Theme};
+
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        fs::write(&note, "# Hello\n").unwrap();
+        let cfg = dir.path().join("config.toml");
+
+        let mut run = Run::new(dir.path(), Some(note));
+
+        fs::write(&cfg, "[theme]\nname = \"nord\"\n").unwrap();
+        run.app.apply_settings_from(Some(&cfg), |_| None);
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(*theme::current(&run.ctx), BundledTheme::Nord.theme());
+
+        fs::write(
+            &cfg,
+            "[theme]\nname = \"nonexistent\"\n\n[font]\ntext_size = 22\n\n[editor]\nreload = \"ask\"\n",
+        )
+        .unwrap();
+        run.app.apply_settings_from(Some(&cfg), |_| None);
+        assert_eq!(*theme::current(&run.ctx), Theme::dark());
+        assert_eq!(run.app.tab().live().unwrap().font_size, 22.0);
+        assert_eq!(run.app.settings.reload, config::ReloadMode::Ask);
+        assert!(
+            run.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("nonexistent")),
+            "{:?}",
+            run.app.error
+        );
+
+        fs::write(
+            &cfg,
+            "[theme]\nname = \"gruvbox-dark\"\n[font]\ntext_size = 22\n",
+        )
+        .unwrap();
+        run.app.apply_settings_from(Some(&cfg), |_| None);
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(*theme::current(&run.ctx), BundledTheme::GruvboxDark.theme());
+
+        fs::write(&cfg, "[theme]\npath = \"missing-palette.toml\"\n").unwrap();
+        run.app.apply_settings_from(Some(&cfg), |_| None);
+        assert_eq!(*theme::current(&run.ctx), Theme::dark());
+        assert!(
+            run.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Couldn't load theme")),
+            "{:?}",
+            run.app.error
+        );
+
+        let bad_palette = dir.path().join("bad-palette.toml");
+        fs::write(&bad_palette, "accent = \"not-a-hex\"\n").unwrap();
+        fs::write(&cfg, "[theme]\npath = \"bad-palette.toml\"\n").unwrap();
+        run.app.apply_settings_from(Some(&cfg), |_| None);
+        assert_eq!(*theme::current(&run.ctx), Theme::dark());
+        assert!(
+            run.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Couldn't load theme")),
+            "{:?}",
+            run.app.error
+        );
+
+        fs::write(
+            &cfg,
+            "[theme]\nname = \"rose-pine\"\n[font]\ntext_size = 20\n",
+        )
+        .unwrap();
+        run.app.apply_settings_from(Some(&cfg), |_| None);
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(*theme::current(&run.ctx), BundledTheme::RosePine.theme());
+        assert_eq!(run.app.tab().live().unwrap().font_size, 20.0);
+
+        fs::write(&cfg, "[theme\nname = \"light\"\n").unwrap();
+        run.app.apply_settings_from(Some(&cfg), |_| None);
+        assert!(
+            run.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("keeping the previous")),
+            "{:?}",
+            run.app.error
+        );
+        assert_eq!(*theme::current(&run.ctx), BundledTheme::RosePine.theme());
+        assert_eq!(run.app.tab().live().unwrap().font_size, 20.0);
+    }
+
+    #[test]
+    fn startup_theme_applies_config_directly_and_surfaces_bad_env_in_banner() {
+        use inkmark_view::theme::{self, BundledTheme};
+
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        fs::write(&note, "# Hello\n").unwrap();
+        let cfg = dir.path().join("config.toml");
+        let omarchy = dir.path().join("omarchy/current/theme/colors.toml");
+        fs::create_dir_all(omarchy.parent().unwrap()).unwrap();
+        fs::write(
+            &omarchy,
+            "mode = \"light\"\nbackground = \"#fafafa\"\nforeground = \"#101010\"\n",
+        )
+        .unwrap();
+        fs::write(&cfg, "[theme]\nname = \"tokyo-night\"\n").unwrap();
+
+        let mut run = Run::new(dir.path(), Some(note.clone()));
+        run.app.apply_settings_with_theme_init(
+            Some(&cfg),
+            |_| None,
+            Some((None, Some(omarchy.clone()))),
+        );
+        assert!(run.app.error.is_none(), "{:?}", run.app.error);
+        assert_eq!(*theme::current(&run.ctx), BundledTheme::TokyoNight.theme());
+
+        // A bad INKMARK_THEME value surfaces in the settings error banner and
+        // falls through to config.toml.
+        let mut run = Run::new(dir.path(), Some(note));
+        let bad_env = os_theme::EnvTheme::parse(std::ffi::OsStr::new("solarized"));
+        run.app.apply_settings_with_theme_init(
+            Some(&cfg),
+            |_| None,
+            Some((bad_env, Some(omarchy))),
+        );
+        assert_eq!(*theme::current(&run.ctx), BundledTheme::TokyoNight.theme());
+        assert!(
+            run.app
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("INKMARK_THEME") && e.contains("solarized")),
+            "{:?}",
+            run.app.error
+        );
+        assert_eq!(run.app.error, run.app.settings_error);
     }
 }

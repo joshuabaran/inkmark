@@ -35,11 +35,14 @@ disk are the only source of truth: no accounts, sync or plugins.
   fragment to the clipboard with **Copy as HTML**.
 - **Per-pane minimaps**, images (PNG, JPEG, GIF, WebP, BMP, SVG), recent files.
 - **Your desktop's look**: on [Omarchy](https://omarchy.org) it uses the
-  current theme's colors and follows `omarchy theme set` live; elsewhere it
-  picks dark or light to match the desktop. The document uses fontconfig
-  (Omarchy's `omarchy font set` included) unless you choose your own.
-  The sidebar, status bar, and dialogs use Hack, so the folder and unsaved
-  marks render the same on every machine.
+  current theme's colors and follows `omarchy theme set` live. Elsewhere it
+  picks dark or light to match the desktop, or you can set `[theme]` in
+  `config.toml` to `dark`, `light`, one of six bundled palettes
+  (`tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`,
+  `nord`, `rose-pine`), or a custom `colors.toml` file. The document uses
+  fontconfig (Omarchy's `omarchy font set` included) unless you choose your
+  own. The sidebar, status bar, and dialogs use Hack, so the folder and
+  unsaved marks render the same on every machine.
 - **Folder sidebar**: browse a directory of notes; open, create, rename
   and move them (drag and drop works), or move them to the trash. Search
   the folder, and show or hide the outline.
@@ -75,8 +78,9 @@ disk are the only source of truth: no accounts, sync or plugins.
 
 Aetheria, Forest Green, Blackgold, Space Monkey, Blackturq, and
 Solarizedosaka are Omarchy themes. inkmark follows whichever one is
-active. With no Omarchy palette it uses its own dark or light theme,
-shown last.
+active when `[theme]` is left on `auto`. Without Omarchy it uses its own
+dark or light theme, shown last, or any bundled or custom palette chosen
+under `[theme]` in `config.toml`.
 
 See [PLAN.md](PLAN.md) for the design, measurements and roadmap.
 
@@ -309,6 +313,12 @@ creates it with a commented template, and saving applies your changes
 immediately:
 
 ```toml
+[theme]
+name = "auto"                  # "auto", "dark", "light", or a bundled palette:
+                               # "tokyo-night", "catppuccin-mocha", "catppuccin-latte",
+                               # "gruvbox-dark", "nord", "rose-pine"
+# path = "/path/to/colors.toml" # custom Omarchy-format palette file (overrides name)
+
 [font]
 code = "JetBrains Mono"   # code pane and code spans; default: the system monospace font
 text = "Inter"            # live pane; default: the system sans-serif font
@@ -333,9 +343,16 @@ its default; the rest of the file still applies. Super, Ctrl+Alt+Delete,
 and Alt+Tab (with or without Shift or Ctrl) belong to the desktop: binding
 one is kept, and the error banner says the desktop will take it.
 
-Colors come from the desktop: Omarchy's current theme if there is one,
-otherwise inkmark's own dark or light theme. `INKMARK_THEME=path/to/colors.toml`
-uses an Omarchy-style palette file instead.
+Theme precedence is `INKMARK_THEME`, then `[theme]` in `config.toml`,
+then Omarchy's current theme, then the desktop's light or dark setting.
+Saving `config.toml` applies `[theme]` changes immediately without
+restarting. Under `[theme]`, `name` accepts `"auto"`, `"dark"`, `"light"`,
+or any of the six bundled palettes (`"tokyo-night"`, `"catppuccin-mocha"`,
+`"catppuccin-latte"`, `"gruvbox-dark"`, `"nord"`, `"rose-pine"`).
+Setting `path` loads a custom Omarchy-style `colors.toml` file (expanding
+`~/` and resolving relative paths from `config.toml`'s directory) and
+overrides `name`. Setting `INKMARK_THEME` accepts a `colors.toml` path,
+`dark`, `light`, or any bundled theme name.
 
 Ctrl+click follows a link in either pane. Links to other Markdown files
 open in a tab beside this one, resolved relative to the open file. Links to non-binary UTF-8 text and source files (up to 64 MiB) open in a
