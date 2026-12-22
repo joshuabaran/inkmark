@@ -272,7 +272,8 @@ parent folder, ↗ to open a folder, ↻ to re-read the folders that are
 expanded, + for a new note, ⊞ for a new folder, and ∗ to search. Each one
 has a tooltip. **All files** stays words. Without it, the sidebar shows Markdown files
 (`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdc`), regular folders, and agent
-config folders (`.claude`, `.cursor`, `.github`), while hiding other
+config folders (`.agent`, `.agents`, `.claude`, `.codex`, `.cursor`,
+`.gemini`, `.github`, `.grok`, `.opencode`, `.windsurf`), while hiding other
 dot-entries such as `.git`. Checking it lists all dot-files, dot-folders,
 and non-Markdown files. Structured text and config files
 (`.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, `.mdx`) open in an editable

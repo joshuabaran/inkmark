@@ -15,7 +15,7 @@ use egui::{
     Align2, EventFilter, FontId, Id, Key, Modifiers, Rect, Response, RichText, ScrollArea, Sense,
     Ui, pos2, vec2,
 };
-use inkmark_files::{Entry, Kind, Pending, Row, Tree, Watch, list_dir};
+use inkmark_files::{Entry, Kind, Pending, Row, Tree, Watch, is_visible_dot_dir, list_dir};
 
 use crate::keys::{self, Action};
 use crate::theme::{self, Theme};
@@ -363,16 +363,17 @@ impl FileBrowser {
 
     /// The folder was just created here: re-read its parent. When the sidebar
     /// will list it, expand the way to it and select it once the row is
-    /// listed. A name the current filter hides (a dot folder while All files
-    /// is off) is left unselected, so the next new file stays in the folder
-    /// that was already selected.
+    /// listed. A name the current filter hides (a hidden dot folder while All
+    /// files is off) is left unselected, so the next new file stays in the
+    /// folder that was already selected.
     pub fn note_dir_created(&mut self, path: &Path) {
         if let Some(parent) = path.parent() {
             self.refresh_dir(parent);
         }
-        let listed = path
-            .file_name()
-            .is_some_and(|name| self.tree.show_all() || !name.to_string_lossy().starts_with('.'));
+        let listed = path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            self.tree.show_all() || !name.starts_with('.') || is_visible_dot_dir(&name)
+        });
         if !listed {
             return;
         }

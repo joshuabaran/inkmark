@@ -12,7 +12,18 @@ use crate::sort::natural_cmp;
 pub const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mdc"];
 
 /// Dot-directories shown even when "show all" is off (agent config folders).
-pub const VISIBLE_DOT_DIRS: &[&str] = &[".claude", ".cursor", ".github"];
+pub const VISIBLE_DOT_DIRS: &[&str] = &[
+    ".agent",
+    ".agents",
+    ".claude",
+    ".codex",
+    ".cursor",
+    ".gemini",
+    ".github",
+    ".grok",
+    ".opencode",
+    ".windsurf",
+];
 
 /// Plain-text and data extensions that open in an editable single-pane tab when
 /// "show all" is enabled (or via Open / CLI / `Ctrl+,`).

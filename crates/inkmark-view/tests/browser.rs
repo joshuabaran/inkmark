@@ -634,6 +634,27 @@ fn a_hidden_new_folder_stays_unselected() {
 }
 
 #[test]
+fn a_visible_agent_dot_folder_is_revealed_and_selected_on_create() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.md"), "a\n").unwrap();
+    let mut h = Harness::new(dir.path());
+    h.wait_until(|browser| browser.row_names() == ["a.md"]);
+    assert!(!h.browser.show_all());
+
+    let codex = dir.path().join(".codex");
+    fs::create_dir(&codex).unwrap();
+    h.browser.note_dir_created(&codex);
+    h.wait_until(|browser| browser.row_names() == [".codex", "a.md"]);
+    assert_eq!(h.browser.new_file_dir(), codex);
+
+    let hidden = dir.path().join(".drafts");
+    fs::create_dir(&hidden).unwrap();
+    h.browser.note_dir_created(&hidden);
+    h.frame(vec![]);
+    assert_eq!(h.browser.new_file_dir(), codex);
+}
+
+#[test]
 fn the_open_file_shows_the_unsaved_mark() {
     let dir = tempfile::tempdir().unwrap();
     let note = dir.path().join("note.md");
