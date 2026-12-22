@@ -59,7 +59,7 @@ mod session;
 mod session_tabs;
 mod tabs;
 
-use save::{SaveOutcome, SaveQueue, SaveRequest};
+use save::{ConflictCheck, SaveOutcome, SaveQueue, SaveRequest, SaveResult};
 
 use findbar::FindState;
 use folder_search::{FolderSearch, SearchChoice, SearchOpen};
@@ -527,13 +527,49 @@ enum Confirm {
     CloseTab(u64),
 }
 
-/// What a successful save should do afterwards.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AfterSave {
+/// Pending close actions waiting on in-flight saves.
+///
+/// Multiple tabs can defer closing concurrently, and a window close can wait
+/// alongside them. An error or abort on one tab cancels that tab's deferred
+/// close and any pending window close (so the window never closes with
+/// unsaved work), while leaving unrelated tabs' deferred closes intact.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AfterSave {
     /// Close the window once every tab is saved.
-    Window,
-    /// Close this tab once its save lands.
-    Tab(u64),
+    window: bool,
+    /// Tabs to close once their own pending saves finish cleanly.
+    tabs: Vec<u64>,
+}
+
+impl AfterSave {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        !self.window && self.tabs.is_empty()
+    }
+
+    fn defer_window(&mut self) {
+        self.window = true;
+    }
+
+    fn defer_tab(&mut self, id: u64) {
+        if !self.tabs.contains(&id) {
+            self.tabs.push(id);
+        }
+    }
+
+    fn cancel_tab(&mut self, id: u64) {
+        self.tabs.retain(|&pending| pending != id);
+    }
+
+    fn cancel_tab_and_window(&mut self, id: u64) {
+        self.cancel_tab(id);
+        self.window = false;
+    }
+
+    fn clear(&mut self) {
+        self.window = false;
+        self.tabs.clear();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -848,7 +884,7 @@ struct App {
     export_task: Option<Receiver<Result<String, String>>>,
     saves: SaveQueue,
     confirm: Option<Confirm>,
-    after_save: Option<AfterSave>,
+    after_save: AfterSave,
     close_allowed: bool,
     /// Whether the window had keyboard focus last frame.
     focused: Option<bool>,
@@ -1125,7 +1161,7 @@ impl App {
             export_task: None,
             saves: SaveQueue::new(ctx.clone()),
             confirm: None,
-            after_save: None,
+            after_save: AfterSave::default(),
             close_allowed: false,
             focused: None,
             last_beat: Instant::now(),
@@ -1396,10 +1432,8 @@ impl App {
     /// (`notes/a.md` and `notes/sub/../a.md`) as the same tab.
     fn tab_index(&self, path: &Path) -> Option<usize> {
         self.tabs.iter().position(|tab| {
-            tab.doc
-                .path()
-                .or_else(|| self.saves.pending_path(tab.id))
-                .is_some_and(|open| same_file(open, path))
+            tab.doc.path().is_some_and(|open| same_file(open, path))
+                || self.saves.is_saving_path(tab.id, path)
         })
     }
 
@@ -1542,7 +1576,7 @@ impl App {
         }
         let id = self.tabs[index].id;
         if self.saves.is_saving(id) {
-            self.after_save = Some(AfterSave::Tab(id));
+            self.after_save.defer_tab(id);
             return;
         }
         self.remove_tab(index);
@@ -1562,6 +1596,7 @@ impl App {
         self.note_closed(index);
         let shown = self.tabs.get(self.active).map(|tab| tab.id);
         let id = self.tabs[index].id;
+        self.after_save.cancel_tab(id);
         self.forget_tab_images(id);
         self.tabs.remove(index);
         self.mru.retain(|slot| *slot != index);
@@ -1576,7 +1611,7 @@ impl App {
             self.mru.clear();
             self.doc_epoch = 0;
             self.confirm = None;
-            self.after_save = None;
+            self.after_save.tabs.clear();
             self.find_open = false;
             self.goto.close();
             self.recent_list = None;
@@ -2110,56 +2145,77 @@ impl App {
     }
 
     fn save(&mut self) {
-        if self.tabs.is_empty() || self.tab().is_read_only() {
-            self.after_save = None;
+        if self.tabs.is_empty() {
+            self.after_save.clear();
             return;
         }
         let tab_id = self.tab().id;
+        if self.tab().is_read_only() {
+            self.after_save.cancel_tab_and_window(tab_id);
+            return;
+        }
+        let doc_gen = self.tab().doc_gen;
         let path = self
-            .tab()
-            .doc
-            .path()
-            .map(Path::to_path_buf)
-            .or_else(|| self.saves.pending_path(tab_id).map(Path::to_path_buf));
+            .saves
+            .pending_path_for_gen(tab_id, doc_gen)
+            .or_else(|| self.tab().doc.path())
+            .map(Path::to_path_buf);
         let Some(path) = path else {
             if !self.spawn_dialog(DialogKind::SaveAs(tab_id)) {
-                self.after_save = None;
+                self.after_save.cancel_tab_and_window(tab_id);
                 self.show_hint("Close the open file dialog first");
             }
             return;
         };
-        // Never overwrite someone else's changes without asking. Skip the stat
-        // check only when our own save to this same file is already in flight
-        // (its rename can change the inode/ctime before its receipt lands).
-        if !self.saves.is_saving_path(tab_id, &path)
-            && self
-                .tab()
-                .doc
-                .path()
-                .is_some_and(|open| same_file(open, &path))
-            && matches!(self.tab().doc.disk_status(), Ok(DiskStatus::Modified))
+        // Never overwrite someone else's changes without asking. When our own
+        // save to this same file is already in flight, defer the stamp check
+        // until that save finishes and check against its receipt stamp before
+        // writing this follow-up.
+        let conflict_check = if self.saves.is_saving_path(tab_id, &path) {
+            ConflictCheck::AfterPriorSave
+        } else if self
+            .tab()
+            .doc
+            .path()
+            .is_some_and(|open| same_file(open, &path))
         {
-            self.tab_mut().banner = Some(Banner::DiskChanged);
-            self.tab_mut().disk = Some(Banner::DiskChanged);
-            self.after_save = None;
-            return;
-        }
-        let doc_gen = self.tab().doc_gen;
+            match self.tab().doc.disk_status() {
+                Ok(DiskStatus::Modified) => {
+                    self.tab_mut().banner = Some(Banner::DiskChanged);
+                    self.tab_mut().disk = Some(Banner::DiskChanged);
+                    self.after_save.cancel_tab_and_window(tab_id);
+                    return;
+                }
+                Ok(DiskStatus::Unchanged) => self
+                    .tab()
+                    .doc
+                    .disk_stamp()
+                    .map_or(ConflictCheck::None, ConflictCheck::ExpectedStamp),
+                Ok(DiskStatus::Missing) | Err(_) => ConflictCheck::None,
+            }
+        } else {
+            ConflictCheck::None
+        };
         let snapshot = self.tab_mut().doc.prepare_save_as(path);
         self.saves.enqueue(SaveRequest {
             tab_id,
             doc_gen,
             save_as: false,
+            conflict_check,
             snapshot,
         });
     }
 
     fn save_as(&mut self, path: PathBuf) {
-        if self.tabs.is_empty() || self.tab().is_read_only() {
-            self.after_save = None;
+        if self.tabs.is_empty() {
+            self.after_save.clear();
             return;
         }
         let tab_id = self.tab().id;
+        if self.tab().is_read_only() {
+            self.after_save.cancel_tab_and_window(tab_id);
+            return;
+        }
         // Saving as the open file is a save: don't overwrite changes made
         // by another program without asking.
         let same_open = self
@@ -2167,15 +2223,28 @@ impl App {
             .doc
             .path()
             .is_some_and(|open| same_file(open, &path));
-        if same_open
-            && !self.saves.is_saving_path(tab_id, &path)
-            && matches!(self.tab().doc.disk_status(), Ok(DiskStatus::Modified))
-        {
-            self.tab_mut().banner = Some(Banner::DiskChanged);
-            self.tab_mut().disk = Some(Banner::DiskChanged);
-            self.after_save = None;
-            return;
-        }
+        let conflict_check = if same_open {
+            if self.saves.is_saving_path(tab_id, &path) {
+                ConflictCheck::AfterPriorSave
+            } else {
+                match self.tab().doc.disk_status() {
+                    Ok(DiskStatus::Modified) => {
+                        self.tab_mut().banner = Some(Banner::DiskChanged);
+                        self.tab_mut().disk = Some(Banner::DiskChanged);
+                        self.after_save.cancel_tab_and_window(tab_id);
+                        return;
+                    }
+                    Ok(DiskStatus::Unchanged) => self
+                        .tab()
+                        .doc
+                        .disk_stamp()
+                        .map_or(ConflictCheck::None, ConflictCheck::ExpectedStamp),
+                    Ok(DiskStatus::Missing) | Err(_) => ConflictCheck::None,
+                }
+            }
+        } else {
+            ConflictCheck::None
+        };
         if self.path_open_elsewhere(&path) {
             self.error = Some(format!(
                 "{} is already open in another tab.",
@@ -2183,7 +2252,7 @@ impl App {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string())
             ));
-            self.after_save = None;
+            self.after_save.cancel_tab_and_window(tab_id);
             return;
         }
         let doc_gen = self.tab().doc_gen;
@@ -2192,6 +2261,7 @@ impl App {
             tab_id,
             doc_gen,
             save_as: true,
+            conflict_check,
             snapshot,
         });
     }
@@ -2201,13 +2271,11 @@ impl App {
     fn path_open_elsewhere(&self, path: &Path) -> bool {
         let except = self.tabs.get(self.active).map(|tab| tab.id);
         self.tabs.iter().any(|tab| {
-            Some(tab.id) != except
-                && (tab.doc.path().is_some_and(|open| same_file(open, path))
-                    || self
-                        .saves
-                        .pending_path(tab.id)
-                        .is_some_and(|pending| same_file(pending, path)))
-        })
+            Some(tab.id) != except && tab.doc.path().is_some_and(|open| same_file(open, path))
+        }) || self
+            .saves
+            .pending_targets()
+            .any(|(tab_id, pending)| Some(tab_id) != except && same_file(pending, path))
     }
 
     fn poll_saves(&mut self) {
@@ -2231,7 +2299,7 @@ impl App {
             .index_of_tab(outcome.tab_id)
             .filter(|&i| self.tabs[i].doc_gen == outcome.doc_gen);
         match outcome.result {
-            Ok(receipt) => {
+            SaveResult::Saved(receipt) => {
                 let mut saved_config = false;
                 if let Some(index) = index {
                     let tab = &mut self.tabs[index];
@@ -2269,52 +2337,59 @@ impl App {
                 }
                 self.advance_after_save(outcome.tab_id);
             }
-            Err(e) => {
+            SaveResult::DiskChanged => {
+                if let Some(index) = index {
+                    self.tabs[index].disk = Some(Banner::DiskChanged);
+                    if index == self.active && self.tabs[index].recovery.is_none() {
+                        self.tabs[index].banner = Some(Banner::DiskChanged);
+                    }
+                }
+                self.after_save.cancel_tab_and_window(outcome.tab_id);
+            }
+            SaveResult::Err(e) => {
                 self.error = Some(if outcome.save_as {
                     format!("Couldn't save {}: {e}", outcome.path.display())
                 } else {
                     format!("Couldn't save: {e}")
                 });
-                self.after_save = None;
+                // Clear only this tab's deferred close and any window-close
+                // wait (a window close must not drop unsaved work); unrelated
+                // tabs' deferred closes keep waiting on their own saves.
+                self.after_save.cancel_tab_and_window(outcome.tab_id);
             }
         }
     }
 
     fn advance_after_save(&mut self, finished_tab_id: u64) {
-        match self.after_save {
-            None => {}
-            Some(AfterSave::Tab(id)) => {
-                if self.saves.is_saving(id) {
-                    return;
-                }
-                self.after_save = None;
-                if let Some(index) = self.index_of_tab(id)
-                    && !self.tabs[index].doc.is_dirty()
-                {
-                    self.remove_tab(index);
-                }
+        if self.after_save.tabs.contains(&finished_tab_id) && !self.saves.is_saving(finished_tab_id)
+        {
+            self.after_save.cancel_tab(finished_tab_id);
+            if let Some(index) = self.index_of_tab(finished_tab_id)
+                && !self.tabs[index].doc.is_dirty()
+            {
+                self.remove_tab(index);
             }
-            Some(AfterSave::Window) => {
-                if self.saves.has_pending() {
-                    return;
+        }
+        if self.after_save.window {
+            if self.saves.has_pending() {
+                return;
+            }
+            if let Some(index) = self.index_of_tab(finished_tab_id)
+                && self.tabs[index].doc.is_dirty()
+            {
+                self.after_save.window = false;
+                return;
+            }
+            if let Some(index) = self.first_unsaved_tab() {
+                if index != self.active {
+                    self.activate(index);
                 }
-                if let Some(index) = self.index_of_tab(finished_tab_id)
-                    && self.tabs[index].doc.is_dirty()
-                {
-                    self.after_save = None;
-                    return;
-                }
-                if let Some(index) = self.first_unsaved_tab() {
-                    if index != self.active {
-                        self.activate(index);
-                    }
-                    self.save();
-                } else if self.first_dirty_tab().is_some() {
-                    self.after_save = None;
-                } else {
-                    self.after_save = None;
-                    self.close_allowed = true;
-                }
+                self.save();
+            } else if self.first_dirty_tab().is_some() {
+                self.after_save.window = false;
+            } else {
+                self.after_save.window = false;
+                self.close_allowed = true;
             }
         }
     }
@@ -2413,13 +2488,17 @@ impl App {
                 self.sidebar.save();
                 self.browser.request_focus();
             }
-            Ok(DialogResult::Open(None) | DialogResult::SaveAs(_, None)) => {
-                self.after_save = None;
+            Ok(DialogResult::Open(None)) => {
+                self.after_save.window = false;
+            }
+            Ok(DialogResult::SaveAs(id, None)) => {
+                self.after_save.cancel_tab_and_window(id);
             }
             Ok(DialogResult::MoveTo(path, Some(dir))) => self.move_entry(path, dir),
             Ok(DialogResult::Folder(None) | DialogResult::MoveTo(_, None)) => {}
             Err(TryRecvError::Disconnected) => {
-                self.after_save = None;
+                self.after_save.window = false;
+                self.after_save.tabs.retain(|&id| self.saves.is_saving(id));
                 self.error = Some("The file dialog failed. Is xdg-desktop-portal running?".into());
             }
         }
@@ -2430,7 +2509,7 @@ impl App {
     /// tab writes nothing.
     fn finish_save_as(&mut self, id: u64, path: PathBuf) {
         let Some(index) = self.index_of_tab(id) else {
-            self.after_save = None;
+            self.after_save.cancel_tab_and_window(id);
             return;
         };
         if index != self.active {
@@ -2467,13 +2546,13 @@ impl App {
     }
 
     fn export_path_conflicts_with_open_tab(&self, path: &Path) -> bool {
-        self.tabs.iter().any(|t| {
-            t.doc.path().is_some_and(|p| same_disk_file(path, p))
-                || self
-                    .saves
-                    .pending_path(t.id)
-                    .is_some_and(|p| same_disk_file(path, p))
-        })
+        self.tabs
+            .iter()
+            .any(|t| t.doc.path().is_some_and(|p| same_disk_file(path, p)))
+            || self
+                .saves
+                .pending_targets()
+                .any(|(_, p)| same_disk_file(path, p))
     }
 
     fn finish_export_html(&mut self, id: u64, path: PathBuf) {
@@ -3265,6 +3344,10 @@ impl App {
     }
 
     fn restore_active_recovery(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.flush_saves();
         if self.tabs.is_empty() {
             return;
         }
@@ -4100,7 +4183,7 @@ impl App {
                 }
             } else if pending_saves {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.after_save = Some(AfterSave::Window);
+                self.after_save.defer_window();
             }
         }
         if self.close_allowed {
@@ -4677,7 +4760,7 @@ impl App {
                 if index != self.active {
                     self.activate(index);
                 }
-                self.after_save = Some(AfterSave::Window);
+                self.after_save.defer_window();
                 self.save();
             }
             ("save", Confirm::CloseTab(id)) => {
@@ -4687,18 +4770,18 @@ impl App {
                 if index != self.active {
                     self.activate(index);
                 }
-                self.after_save = Some(AfterSave::Tab(id));
+                self.after_save.defer_tab(id);
                 self.save();
             }
             ("save", Confirm::CloseAll) => {
-                self.after_save = Some(AfterSave::Window);
+                self.after_save.defer_window();
                 if let Some(index) = self.first_unsaved_tab() {
                     if index != self.active {
                         self.activate(index);
                     }
                     self.save();
                 } else if !self.saves.has_pending() {
-                    self.after_save = None;
+                    self.after_save.window = false;
                     self.close_allowed = true;
                 }
             }
@@ -4724,7 +4807,12 @@ impl App {
                     self.remove_tab(index);
                 }
             }
-            ("cancel", _) => self.after_save = None,
+            ("cancel", Confirm::Close(_) | Confirm::CloseAll) => {
+                self.after_save.window = false;
+            }
+            ("cancel", Confirm::CloseTab(id)) => {
+                self.after_save.cancel_tab(id);
+            }
             _ => {}
         }
     }
@@ -9871,7 +9959,7 @@ mod tests {
         assert!(r.sent(&ViewportCommand::CancelClose));
         r.click_text("Cancel");
         assert!(r.app.confirm.is_none());
-        assert!(r.app.after_save.is_none());
+        assert!(r.app.after_save.is_empty());
         assert!(!r.sent(&ViewportCommand::Close));
         assert_eq!(tab_text(&r.app, 0), "a\nunsaved");
         r.app.save();
@@ -9927,7 +10015,7 @@ mod tests {
         r.frame(vec![]);
         r.click_text("Cancel");
         assert!(r.app.confirm.is_none());
-        assert!(r.app.after_save.is_none());
+        assert!(r.app.after_save.is_empty());
         assert!(!r.sent(&ViewportCommand::Close));
         assert_eq!(tab_text(&r.app, 0), "a\nA");
         assert_eq!(tab_text(&r.app, 1), "b\nB");
@@ -12077,7 +12165,7 @@ mod tests {
         run.click_text("Cancel");
         assert!(run.app.confirm.is_none());
         assert_eq!(run.app.tabs.len(), 2);
-        assert!(run.app.after_save.is_none());
+        assert!(run.app.after_save.is_empty());
 
         run.click_text_button("a.md", egui::PointerButton::Middle);
         assert_eq!(run.app.tabs.len(), 1);
@@ -12210,7 +12298,7 @@ mod tests {
         assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
         assert_eq!(r.app.tab().doc.path(), Some(b.as_path()));
         assert_eq!(text(&r.app), "b\nB");
-        assert!(r.app.after_save.is_none());
+        assert!(r.app.after_save.is_empty());
         assert!(!r.sent(&ViewportCommand::Close));
         r.app.save();
         r.frame(vec![]);
@@ -12236,7 +12324,7 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&a).unwrap(), "a\n");
         assert_eq!(text(&app), "b\nB");
-        assert!(app.after_save.is_none());
+        assert!(app.after_save.is_empty());
         // The tab's own path is still a normal save.
         app.save_as(b.clone());
         app.flush_saves();
@@ -12522,7 +12610,7 @@ mod tests {
             .unwrap();
         app.poll_dialog(&ctx);
         assert!(!gone.exists());
-        assert!(app.after_save.is_none());
+        assert!(app.after_save.is_empty());
         assert_eq!(fs::read_to_string(&a).unwrap(), "a\n");
     }
 
@@ -13192,7 +13280,7 @@ mod tests {
 
         let (hook, kinds) = mpsc::channel();
         app.dialog_hook = Some(hook);
-        app.after_save = Some(AfterSave::Window);
+        app.after_save.defer_window();
 
         // Saving the first untitled tab through poll_dialog must clear self.dialog
         // before finish_save_as runs, so SaveAs for the second untitled tab is spawned.
@@ -13206,30 +13294,30 @@ mod tests {
         assert_eq!(fs::read_to_string(&first_path).unwrap(), "first\n");
         assert_eq!(kinds.try_recv().unwrap(), DialogKind::SaveAs(second_id));
         assert!(app.dialog.is_none());
-        assert!(matches!(app.after_save, Some(AfterSave::Window)));
+        assert!(app.after_save.window);
 
         // An empty channel keeps the dialog and after_save intact.
         let (tx2, rx2) = mpsc::channel::<DialogResult>();
         app.dialog = Some(rx2);
         app.poll_dialog(&ctx);
         assert!(app.dialog.is_some());
-        assert!(matches!(app.after_save, Some(AfterSave::Window)));
+        assert!(app.after_save.window);
 
         // A disconnected dialog channel clears both dialog and after_save.
         drop(tx2);
         app.poll_dialog(&ctx);
         assert!(app.dialog.is_none());
-        assert!(app.after_save.is_none());
+        assert!(app.after_save.is_empty());
         assert!(app.error.is_some());
 
         // Attempting Save on an untitled tab while another dialog is open must
         // clear after_save and surface a hint rather than leaving close armed.
         let (_tx3, rx3) = mpsc::channel::<DialogResult>();
         app.dialog = Some(rx3);
-        app.after_save = Some(AfterSave::Window);
+        app.after_save.defer_window();
         app.hint = None;
         app.save();
-        assert!(app.after_save.is_none());
+        assert!(app.after_save.is_empty());
         assert!(app.hint.is_some());
         assert!(kinds.try_recv().is_err());
     }
@@ -13769,9 +13857,9 @@ mod tests {
         assert_eq!(text(&run.app), original);
         assert!(!run.app.tab().doc.is_dirty());
 
-        run.app.after_save = Some(AfterSave::Window);
+        run.app.after_save.defer_window();
         run.app.save();
-        assert!(run.app.after_save.is_none());
+        assert!(run.app.after_save.is_empty());
         assert_eq!(fs::read_to_string(&cfg).unwrap(), original);
         assert!(!run.app.tab().doc.is_dirty());
 
@@ -17007,7 +17095,7 @@ mod tests {
             release_tx.send(()).unwrap();
             r.wait_saves();
             assert!(!r.sent(&ViewportCommand::Close));
-            assert!(r.app.after_save.is_none());
+            assert!(r.app.after_save.is_empty());
             assert!(r.app.tab().doc.is_dirty());
             assert!(
                 r.app
@@ -17066,13 +17154,13 @@ mod tests {
         });
 
         type_into(&mut r.app, "edited");
-        r.app.after_save = Some(AfterSave::Window);
+        r.app.after_save.defer_window();
         r.app.save_as(dest.clone());
         r.wait_saves();
 
         assert_eq!(r.app.tab().doc.path(), Some(orig.as_path()));
         assert!(r.app.tab().doc.is_dirty());
-        assert!(r.app.after_save.is_none());
+        assert!(r.app.after_save.is_empty());
         assert!(
             r.app
                 .error
@@ -17111,5 +17199,366 @@ mod tests {
         app.reload();
         assert_eq!(text(&app), "old\nnew\n");
         assert!(!app.tab().doc.is_dirty());
+    }
+
+    #[test]
+    fn multi_target_pending_paths_are_visible_to_conflict_and_tab_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("b.md");
+        let c = dir.path().join("c.md");
+        let u1 = dir.path().join("u1.md");
+        let u2 = dir.path().join("u2.md");
+        fs::write(&a, "a\n").unwrap();
+        fs::write(&c, "c\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(a.clone()));
+        r.app.request_open(c.clone());
+        r.app.push_tab(Document::default()); // tab 2: untitled
+        r.app.activate(0);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut first = true;
+        r.app.saves.set_writer(move |snap| {
+            if first {
+                first = false;
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            snap.write()
+        });
+
+        // Tab 0 (path = a.md): start Save -> a.md (in flight), then queue Save As -> b.md.
+        type_into(&mut r.app, "A1");
+        r.app.save();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        r.app.save_as(b.clone());
+
+        // Tab 2 (untitled): queue Save As -> u1.md, then queue Save As -> u2.md.
+        r.app.activate(2);
+        type_into(&mut r.app, "U1");
+        r.app.save_as(u1.clone());
+        r.app.save_as(u2.clone());
+
+        // tab_index must find non-latest pending targets AND Save As targets for tabs
+        // that already have a doc.path().
+        assert_eq!(r.app.tab_index(&a), Some(0));
+        assert_eq!(r.app.tab_index(&b), Some(0));
+        assert_eq!(r.app.tab_index(&u1), Some(2));
+        assert_eq!(r.app.tab_index(&u2), Some(2));
+
+        // Export conflict check must catch every pending target, not just the latest.
+        assert!(r.app.export_path_conflicts_with_open_tab(&a));
+        assert!(r.app.export_path_conflicts_with_open_tab(&b));
+        assert!(r.app.export_path_conflicts_with_open_tab(&u1));
+        assert!(r.app.export_path_conflicts_with_open_tab(&u2));
+
+        // Another tab (tab 1: c.md) must be blocked from Save As to ANY pending target
+        // (including non-latest u1.md and in-flight/queued a.md, b.md).
+        r.app.activate(1);
+        for target in [&a, &b, &u1, &u2] {
+            r.app.error = None;
+            r.app.save_as(target.clone());
+            assert!(
+                r.app
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("already open")),
+                "expected conflict for {}: {:?}",
+                target.display(),
+                r.app.error
+            );
+        }
+
+        release_tx.send(()).unwrap();
+        r.wait_saves();
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a\nA1");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "a\nA1");
+        assert_eq!(fs::read_to_string(&u1).unwrap(), "U1");
+        assert_eq!(fs::read_to_string(&u2).unwrap(), "U1");
+    }
+
+    #[test]
+    fn in_flight_save_upgraded_by_same_token_save_as_records_recent_and_wording() {
+        // Success path: `save_as` side effect adds to recent even when deduped against in-flight save.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let a = dir.path().join("a.md");
+            fs::write(&a, "a\n").unwrap();
+            let mut r = Run::new(dir.path(), Some(a.clone()));
+            r.app.recent = recent::Recent::from_store(None);
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            r.app.saves.set_writer(move |snap| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                snap.write()
+            });
+
+            type_into(&mut r.app, "1");
+            r.app.save();
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            // Same token, same path, now via Save As.
+            r.app.save_as(a.clone());
+
+            release_tx.send(()).unwrap();
+            r.wait_saves();
+            assert!(
+                r.app.recent.entries().iter().any(|p| same_file(p, &a)),
+                "expected {} in recent: {:?}",
+                a.display(),
+                r.app.recent.entries()
+            );
+        }
+
+        // Error path: uses Save As wording containing the path.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let a = dir.path().join("a.md");
+            fs::write(&a, "a\n").unwrap();
+            let mut r = Run::new(dir.path(), Some(a.clone()));
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            r.app.saves.set_writer(move |_snap| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "read-only",
+                ))
+            });
+
+            type_into(&mut r.app, "1");
+            r.app.save();
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            r.app.save_as(a.clone());
+
+            release_tx.send(()).unwrap();
+            r.wait_saves();
+            assert!(
+                r.app
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("a.md") && e.contains("read-only")),
+                "{:?}",
+                r.app.error
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_deferred_tab_closes_all_close_when_their_saves_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("b.md");
+        let c = dir.path().join("c.md");
+        fs::write(&a, "a\n").unwrap();
+        fs::write(&b, "b\n").unwrap();
+        fs::write(&c, "c\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(a.clone()));
+        r.app.request_open(b.clone());
+        r.app.request_open(c.clone());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut first = true;
+        r.app.saves.set_writer(move |snap| {
+            if first {
+                first = false;
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            snap.write()
+        });
+
+        r.app.activate(0);
+        type_into(&mut r.app, "A");
+        r.app.save();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        r.app.activate(1);
+        type_into(&mut r.app, "B");
+        r.app.save();
+
+        // Defer closing BOTH saving tabs before either save finishes.
+        r.app.close_tab(0);
+        r.app.close_tab(1);
+        assert!(r.app.confirm.is_none());
+        assert_eq!(r.app.tabs.len(), 3);
+        assert_eq!(r.app.after_save.tabs.len(), 2);
+
+        release_tx.send(()).unwrap();
+        r.wait_saves();
+        assert_eq!(r.app.tabs.len(), 1);
+        assert_eq!(r.app.tab().doc.path(), Some(c.as_path()));
+        assert!(r.app.after_save.is_empty());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a\nA");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b\nB");
+    }
+
+    #[test]
+    fn unrelated_save_error_preserves_other_tab_deferred_close_and_cancels_window_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("b.md");
+        let c = dir.path().join("c.md");
+        fs::write(&a, "a\n").unwrap();
+        fs::write(&b, "b\n").unwrap();
+        fs::write(&c, "c\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(a.clone()));
+        r.app.request_open(b.clone());
+        r.app.request_open(c.clone());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let fail_path = b.clone();
+        r.app.saves.set_writer(move |snap| {
+            if same_file(snap.path(), &fail_path) {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "b failed",
+                ));
+            }
+            snap.write()
+        });
+
+        // Start failing save on tab 1 (b.md), then queue succeeding save on tab 0 (a.md).
+        r.app.activate(1);
+        type_into(&mut r.app, "B");
+        r.app.save();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        r.app.activate(0);
+        type_into(&mut r.app, "A");
+        r.app.save();
+
+        // Defer closing tab 0 (a.md) AND request window close.
+        r.app.close_tab(0);
+        r.close_window();
+        assert!(r.app.after_save.window);
+        assert_eq!(r.app.after_save.tabs, vec![r.app.tabs[0].id]);
+
+        release_tx.send(()).unwrap();
+        r.wait_saves();
+
+        // Window close was cancelled because b.md failed, and b.md stays open & dirty.
+        assert!(!r.sent(&ViewportCommand::Close));
+        assert!(!r.app.after_save.window);
+        assert!(r.app.after_save.is_empty());
+
+        // Tab 0 (a.md) still closed once its own save succeeded.
+        assert_eq!(r.app.tabs.len(), 2);
+        assert!(r.app.tabs.iter().all(|t| t.doc.path() != Some(a.as_path())));
+        assert!(
+            r.app
+                .tabs
+                .iter()
+                .any(|t| t.doc.path() == Some(b.as_path()) && t.doc.is_dirty())
+        );
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a\nA");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b\n");
+    }
+
+    #[test]
+    fn external_write_during_in_flight_save_blocks_follow_up_save_with_banner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "v0\n").unwrap();
+
+        let mut r = Run::new(dir.path(), Some(path.clone()));
+        let (renamed_tx, renamed_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut first = true;
+        r.app.saves.set_writer(move |snap| {
+            let receipt = snap.write()?;
+            if first {
+                first = false;
+                let _ = renamed_tx.send(());
+                let _ = release_rx.recv();
+            }
+            Ok(receipt)
+        });
+
+        // Save #1 lands on disk, then pauses before returning its receipt to UI.
+        type_into(&mut r.app, "v1\n");
+        r.app.save();
+        renamed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "v0\nv1\n");
+
+        // An external writer modifies the file before save #1's receipt is applied.
+        fs::write(&path, "external\n").unwrap();
+
+        // User edits further and enqueues save #2 while save #1 is still in flight.
+        type_into(&mut r.app, "v2\n");
+        r.app.after_save.defer_tab(r.app.tab().id);
+        r.app.save();
+
+        // Release save #1 and wait for queue drain: save #2 must NOT overwrite
+        // the external bytes and must surface Banner::DiskChanged instead.
+        release_tx.send(()).unwrap();
+        r.wait_saves();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external\n");
+        assert!(matches!(r.app.tab().banner, Some(Banner::DiskChanged)));
+        assert!(matches!(r.app.tab().disk, Some(Banner::DiskChanged)));
+        assert_eq!(text(&r.app), "v0\nv1\nv2\n");
+        assert!(r.app.tab().doc.is_dirty());
+        assert!(r.app.after_save.is_empty());
+        assert_eq!(r.app.tabs.len(), 1);
+    }
+
+    #[test]
+    fn restore_active_recovery_flushes_in_flight_save_before_restoring() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recovery");
+        let path = dir.path().join("note.md");
+        fs::write(&path, "base\n").unwrap();
+
+        let mut app = app(dir.path(), Some(path.clone()));
+        app.recovery_dir = Some(rec_dir.clone());
+        let swap_path = recovery::write_file_swap_bytes(&rec_dir, &path, b"recovered text\n")
+            .unwrap()
+            .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        app.saves.set_writer(move |snap| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            snap.write()
+        });
+
+        // Start an in-flight save while a recovery entry is attached to the tab.
+        type_into(&mut app, "typed\n");
+        app.save();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Type one more edit so the in-flight save does not clear dirty/recovery on commit.
+        type_into(&mut app, "more\n");
+        app.tab_mut().recovery = Some(PendingRecovery::File {
+            swap_path: swap_path.clone(),
+            missing_on_disk: false,
+        });
+        app.tab_mut().recovery_path = Some(swap_path);
+        app.tab_mut().banner = Some(Banner::Recovery);
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = release_tx.send(());
+        });
+
+        app.restore_active_recovery();
+        // In-flight save was flushed before recovery restored, so no pending save remains
+        // to race with or overwrite the post-restore document state.
+        assert!(!app.saves.has_pending());
+        assert_eq!(text(&app), "recovered text\n");
+        assert!(app.tab().doc.is_dirty());
+        assert!(app.tab().recovery.is_none());
     }
 }

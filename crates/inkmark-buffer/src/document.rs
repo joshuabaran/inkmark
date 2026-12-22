@@ -95,6 +95,10 @@ impl SaveReceipt {
         &self.path
     }
 
+    pub fn stamp(&self) -> DiskStamp {
+        self.stamp
+    }
+
     pub fn token(&self) -> SaveToken {
         self.token
     }
@@ -314,6 +318,11 @@ impl Document {
     /// Whether this document has a recorded on-disk stamp from opening or saving.
     pub fn has_disk_stamp(&self) -> bool {
         self.disk_stamp.is_some()
+    }
+
+    /// The last on-disk stamp recorded when this document was opened or saved.
+    pub fn disk_stamp(&self) -> Option<DiskStamp> {
+        self.disk_stamp
     }
 
     pub fn encoding(&self) -> Encoding {
