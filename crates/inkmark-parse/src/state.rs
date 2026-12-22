@@ -23,10 +23,12 @@ const LOCAL_REPARSE_LIMIT: usize = 64 * 1024;
 /// thousands of tiny referencing blocks cannot trigger thousands of
 /// synchronous parser calls within `LOCAL_REPARSE_LIMIT`.
 const RESTYLE_MIN_BLOCK_COST: usize = 128;
-/// Cumulative byte/visit budget for scanning top-level blocks outside the
-/// edited region in `restyle_references`. Keeps huge documents bounded even
-/// when few or no blocks match; blocks beyond wait for the background parse.
+/// Per-region byte/visit budget for scanning top-level blocks outside an
+/// edited region in `restyle_references`.
 const RESTYLE_SCAN_LIMIT: usize = LOCAL_REPARSE_LIMIT * 8;
+/// Cumulative scan budget across all `restyle_references` calls in a single
+/// `catch_up`, bounding multi-region bursts while reserving >= 32 KiB per region.
+const RESTYLE_TOTAL_SCAN_LIMIT: usize = RESTYLE_SCAN_LIMIT * 4;
 /// Scan budget charged per block tree entry visited during `restyle_references`,
 /// bounding traversal across huge nested containers (e.g. massive tables).
 const RESTYLE_BLOCK_VISIT_COST: usize = 32;
@@ -35,15 +37,19 @@ const MAX_CATCH_UP_EDITS: usize = 64;
 
 struct RestyleBudget {
     reparse_bytes: usize,
-    scan_bytes: usize,
+    total_scan_bytes: usize,
 }
 
 impl RestyleBudget {
     fn new() -> Self {
         Self {
             reparse_bytes: LOCAL_REPARSE_LIMIT,
-            scan_bytes: RESTYLE_SCAN_LIMIT,
+            total_scan_bytes: RESTYLE_TOTAL_SCAN_LIMIT,
         }
+    }
+
+    fn region_scan_limit(&self, remaining_regions: usize) -> usize {
+        RESTYLE_SCAN_LIMIT.min(self.total_scan_bytes / remaining_regions.max(1))
     }
 }
 
@@ -104,8 +110,9 @@ impl ParseOutput {
         }
         // Local reparses don't change lengths, so order doesn't matter.
         let mut restyle_budget = RestyleBudget::new();
-        for r in merged {
-            self.reparse_local(parser, doc, r, &mut restyle_budget);
+        let region_count = merged.len();
+        for (i, r) in merged.into_iter().enumerate() {
+            self.reparse_local(parser, doc, r, &mut restyle_budget, region_count - i);
         }
         true
     }
@@ -117,6 +124,7 @@ impl ParseOutput {
         doc: &Document,
         dirty: Range<usize>,
         restyle_budget: &mut RestyleBudget,
+        remaining_regions: usize,
     ) {
         let mut region = match self.blocks.top_level_span(dirty.clone(), 1) {
             Some(r) => r.start.min(dirty.start)..r.end.max(dirty.end),
@@ -162,7 +170,14 @@ impl ParseOutput {
             self.splice_parsed(parser, doc, region.clone(), true, &mut footnote_index);
         // The region above already has the new styles. References in other
         // blocks still wear the style from the last full parse.
-        self.restyle_references(parser, doc, &region, &changed, restyle_budget);
+        self.restyle_references(
+            parser,
+            doc,
+            &region,
+            &changed,
+            restyle_budget,
+            remaining_regions,
+        );
     }
 
     /// Parses `region` with stand-in definitions for labels defined outside
@@ -358,9 +373,9 @@ impl ParseOutput {
     /// definition just changed, so their references gain or lose link and
     /// footnote style without waiting for the full parse.
     ///
-    /// Cumulative synchronous work is bounded by `budget` (`LOCAL_REPARSE_LIMIT`
-    /// reparsed bytes with a per-block floor, plus a bounded outward scan around
-    /// `region`). Any blocks beyond the budget wait for the background full parse.
+    /// Cumulative reparses stay within `budget.reparse_bytes`; outward scanning
+    /// is bounded per region and cumulatively across `catch_up`. Any blocks
+    /// beyond the budget wait for the background full parse.
     fn restyle_references(
         &mut self,
         parser: &dyn MarkdownParser,
@@ -368,17 +383,21 @@ impl ParseOutput {
         region: &Range<usize>,
         changed: &[DefinitionLabel],
         budget: &mut RestyleBudget,
+        remaining_regions: usize,
     ) {
-        if changed.is_empty() || budget.reparse_bytes == 0 || budget.scan_bytes == 0 {
+        if changed.is_empty() || budget.reparse_bytes < RESTYLE_MIN_BLOCK_COST {
+            return;
+        }
+        let initial_scan = budget.region_scan_limit(remaining_regions);
+        let mut scan_bytes = initial_scan;
+        if scan_bytes < RESTYLE_BLOCK_VISIT_COST {
             return;
         }
         let targets = ChangedLabels::new(changed);
         let mut blocks: Vec<Range<usize>> = Vec::new();
         let mut planned_reparse = 0usize;
 
-        // Walk outward from `region` on both sides, interleaving raw blocks so
-        // nearby references (most likely on screen) are restyled first and a
-        // huge container on one side cannot starve the other.
+        // Interleave outward walks so nearby blocks restyle first and neither side starves.
         {
             let mut before = self.blocks.iter_back_from(region.start);
             let mut after = self.blocks.iter_from(region.end);
@@ -411,11 +430,10 @@ impl ParseOutput {
                     }
                 };
 
-                if budget.scan_bytes < RESTYLE_BLOCK_VISIT_COST {
-                    budget.scan_bytes = 0;
+                if scan_bytes < RESTYLE_BLOCK_VISIT_COST {
                     break;
                 }
-                budget.scan_bytes -= RESTYLE_BLOCK_VISIT_COST;
+                scan_bytes -= RESTYLE_BLOCK_VISIT_COST;
 
                 if next.depth != 0 {
                     continue;
@@ -429,11 +447,10 @@ impl ParseOutput {
                 if !outside || range.is_empty() || range.len() > LOCAL_REPARSE_LIMIT {
                     continue;
                 }
-                if range.len() > budget.scan_bytes {
-                    budget.scan_bytes = 0;
-                    break;
+                if range.len() > scan_bytes {
+                    continue;
                 }
-                budget.scan_bytes -= range.len();
+                scan_bytes -= range.len();
 
                 if !mentions(&doc.slice(range.clone()), &targets) {
                     continue;
@@ -446,10 +463,13 @@ impl ParseOutput {
                 blocks.push(range);
             }
         }
+        budget.total_scan_bytes -= initial_scan - scan_bytes;
 
         let mut footnote_index = None;
         for range in blocks {
             let min_cost = range.len().max(RESTYLE_MIN_BLOCK_COST);
+            // Execution charges actual `parsed_bytes` (with prefix and stand-ins),
+            // which may exceed planned `min_cost`; skipped blocks settle in the background.
             if min_cost > budget.reparse_bytes {
                 break;
             }
@@ -1756,5 +1776,213 @@ mod tests {
         .unwrap();
         assert!(out.catch_up(&GfmParser, &doc, since));
         assert_eq!(out, GfmParser.parse(&String::from(doc.rope())));
+    }
+
+    #[test]
+    fn restyle_references_oversized_scan_candidate_does_not_abort_opposite_side() {
+        use std::fmt::Write as _;
+
+        // Consume ~500 KiB symmetrically on both sides of the middle edit so
+        // ~22 KiB of scan budget remains when the outward walk reaches a ~40 KiB
+        // candidate on the `before` side (<= LOCAL_REPARSE_LIMIT, > remaining
+        // scan_bytes). Skipping that candidate must not zero scan_bytes or abort
+        // the opposite (`after`) side's small matching block.
+        let oversized_pad = "word ".repeat(8_000); // ~40 KiB
+        let filler = "plain ".repeat(1_666); // ~10 KiB
+        let pairs = 25usize;
+
+        let mut src = String::new();
+        let big_before_ref_at = "Big ".len();
+        let _ = writeln!(src, "Big [ref] {oversized_pad}\n");
+        for _ in 0..pairs {
+            let _ = writeln!(src, "{filler}\n");
+        }
+        src.push_str("Before neighbor.\n\n");
+        let edit_at = src.len();
+        src.push_str("Middle anchor.\n\nAfter neighbor.\n\n");
+        for _ in 0..pairs {
+            let _ = writeln!(src, "{filler}\n");
+        }
+        let small_after_ref_at = src.len() + "Small ".len();
+        src.push_str("Small [ref] after.\n");
+
+        let mut doc = Document::from_text(&src);
+        let counter = CountingParser::new();
+        let mut state = ParseState::new(counter.clone(), &doc, || {});
+        settle_state(&mut state, &doc);
+
+        let insert = "[ref]: https://example.com\n\n";
+        doc.apply(
+            vec![Edit::insert(edit_at, insert)],
+            Selection::caret(edit_at),
+            Selection::caret(edit_at + insert.len()),
+            EditKind::Other,
+        )
+        .unwrap();
+
+        let big_before_ref = big_before_ref_at..big_before_ref_at + "[ref]".len();
+        let small_after_ref =
+            small_after_ref_at + insert.len()..small_after_ref_at + insert.len() + "[ref]".len();
+
+        counter.reset_local();
+        state.update(&doc);
+        state.output().map.validate(doc.len()).unwrap();
+        assert!(!state.is_settled());
+
+        // 1 call for the edited middle region + 1 call for the small `after` block.
+        assert_eq!(counter.local_calls(), 2);
+        assert!(has_style_in(
+            state.output(),
+            small_after_ref.clone(),
+            crate::Style::LINK
+        ));
+        assert!(!has_style_in(
+            state.output(),
+            big_before_ref.clone(),
+            crate::Style::LINK
+        ));
+
+        settle_state(&mut state, &doc);
+        assert_eq!(state.output(), &GfmParser.parse(&String::from(doc.rope())));
+        assert!(has_style_in(
+            state.output(),
+            small_after_ref,
+            crate::Style::LINK
+        ));
+        assert!(has_style_in(
+            state.output(),
+            big_before_ref,
+            crate::Style::LINK
+        ));
+    }
+
+    #[test]
+    fn restyle_references_second_catch_up_region_scans_after_first_exhausts_scan() {
+        use std::fmt::Write as _;
+
+        // Two non-overlapping definition edits in a single `catch_up`: the first
+        // region is surrounded by > RESTYLE_SCAN_LIMIT of non-matching prose and
+        // exhausts its scan budget; the second region still scans its own
+        // neighborhood and restyles its nearby reference immediately.
+        let mut src = String::from("Top anchor.\n\nTop spacer.\n\n");
+        let chunk = "Plain prose without any brackets at all in this sentence. ".repeat(16);
+        while src.len() < RESTYLE_SCAN_LIMIT + 128 * 1024 {
+            let _ = writeln!(src, "{chunk}\n");
+        }
+        let far_a_at = src.len() + "Far ".len();
+        src.push_str("Far [a] reference.\n\n");
+        let nearby_b_at = src.len() + "Nearby ".len();
+        src.push_str(
+            "Nearby [b] reference.\n\nBottom spacer one.\n\nBottom spacer two.\n\nBottom anchor.\n",
+        );
+
+        let mut doc = Document::from_text(&src);
+        let counter = CountingParser::new();
+        let mut state = ParseState::new(counter.clone(), &doc, || {});
+        settle_state(&mut state, &doc);
+
+        let insert_a = "[a]: https://a.example\n\n";
+        doc.apply(
+            vec![Edit::insert(0, insert_a)],
+            Selection::caret(0),
+            Selection::caret(insert_a.len()),
+            EditKind::Other,
+        )
+        .unwrap();
+        let end = doc.len();
+        doc.apply(
+            vec![Edit::insert(end, "\n[b]: https://b.example\n")],
+            Selection::caret(end),
+            Selection::caret(end),
+            EditKind::Other,
+        )
+        .unwrap();
+
+        let far_a = far_a_at + insert_a.len()..far_a_at + insert_a.len() + "[a]".len();
+        let nearby_b = nearby_b_at + insert_a.len()..nearby_b_at + insert_a.len() + "[b]".len();
+
+        counter.reset_local();
+        state.update(&doc);
+        state.output().map.validate(doc.len()).unwrap();
+        assert!(!state.is_settled());
+
+        // 2 edited regions + 1 nearby `[b]` restyle; `[a]` stayed beyond region 1's scan limit.
+        assert_eq!(counter.local_calls(), 3);
+        assert!(has_style_in(
+            state.output(),
+            nearby_b.clone(),
+            crate::Style::LINK
+        ));
+        assert!(!has_style_in(
+            state.output(),
+            far_a.clone(),
+            crate::Style::LINK
+        ));
+
+        settle_state(&mut state, &doc);
+        assert_eq!(state.output(), &GfmParser.parse(&String::from(doc.rope())));
+        assert!(has_style_in(state.output(), nearby_b, crate::Style::LINK));
+        assert!(has_style_in(state.output(), far_a, crate::Style::LINK));
+    }
+
+    #[test]
+    fn restyle_references_shares_reparse_budget_across_catch_up_regions() {
+        use std::fmt::Write as _;
+
+        // Two non-overlapping definition edits in one `catch_up`, each surrounded
+        // by > LOCAL_REPARSE_LIMIT of matching blocks. Cumulative reparsed bytes
+        // stay bounded by the shared `reparse_bytes` budget, and deferred blocks
+        // settle on the background full parse.
+        let pad = "word ".repeat(190); // ~950 bytes
+        let mut src = String::from("Top anchor.\n\nTop spacer.\n\n");
+        for i in 0..100 {
+            let _ = writeln!(src, "Alpha {i:03} [a] {pad}\n");
+        }
+        src.push_str("Middle divider.\n\n");
+        for i in 0..100 {
+            let _ = writeln!(src, "Beta {i:03} [b] {pad}\n");
+        }
+        src.push_str("Bottom spacer.\n\nBottom anchor.\n");
+
+        let mut doc = Document::from_text(&src);
+        let counter = CountingParser::new();
+        let mut state = ParseState::new(counter.clone(), &doc, || {});
+        settle_state(&mut state, &doc);
+
+        let insert_a = "[a]: https://a.example\n\n";
+        doc.apply(
+            vec![Edit::insert(0, insert_a)],
+            Selection::caret(0),
+            Selection::caret(insert_a.len()),
+            EditKind::Other,
+        )
+        .unwrap();
+        let end = doc.len();
+        doc.apply(
+            vec![Edit::insert(end, "\n[b]: https://b.example\n")],
+            Selection::caret(end),
+            Selection::caret(end),
+            EditKind::Other,
+        )
+        .unwrap();
+
+        counter.reset_local();
+        state.update(&doc);
+        state.output().map.validate(doc.len()).unwrap();
+        assert!(!state.is_settled());
+
+        assert!(
+            counter.local_calls() > 2 && counter.local_calls() < 100,
+            "expected bounded local calls across both regions, got {}",
+            counter.local_calls()
+        );
+        assert!(
+            counter.local_bytes() < LOCAL_REPARSE_LIMIT + 8 * 1024,
+            "expected shared reparse_bytes cap near LOCAL_REPARSE_LIMIT ({LOCAL_REPARSE_LIMIT}), got {}",
+            counter.local_bytes()
+        );
+
+        settle_state(&mut state, &doc);
+        assert_eq!(state.output(), &GfmParser.parse(&String::from(doc.rope())));
     }
 }
