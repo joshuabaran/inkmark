@@ -401,16 +401,36 @@ fn the_root_follows_a_file_a_folder_a_missing_path_or_no_argument() {
 #[test]
 fn mdc_and_agent_dot_folders_are_visible_without_show_all() {
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir_all(dir.path().join(".claude")).unwrap();
+    let expected_dirs = [
+        ".agent",
+        ".agents",
+        ".claude",
+        ".codex",
+        ".cursor",
+        ".gemini",
+        ".github",
+        ".grok",
+        ".opencode",
+        ".windsurf",
+    ];
+    for name in expected_dirs {
+        fs::create_dir_all(dir.path().join(name)).unwrap();
+    }
     fs::create_dir_all(dir.path().join(".cursor/rules")).unwrap();
-    fs::create_dir_all(dir.path().join(".github")).unwrap();
     fs::create_dir_all(dir.path().join(".git")).unwrap();
     fs::create_dir_all(dir.path().join(".hidden")).unwrap();
 
+    touch(&dir.path().join(".agent/rules.md"));
+    touch(&dir.path().join(".agents/skills.md"));
     touch(&dir.path().join(".claude/rules.md"));
     touch(&dir.path().join(".claude/.secret.md"));
+    touch(&dir.path().join(".codex/instructions.md"));
     touch(&dir.path().join(".cursor/rules/style.mdc"));
+    touch(&dir.path().join(".gemini/context.md"));
     touch(&dir.path().join(".github/copilot-instructions.md"));
+    touch(&dir.path().join(".grok/prompt.md"));
+    touch(&dir.path().join(".opencode/agent.md"));
+    touch(&dir.path().join(".windsurf/rules.md"));
     touch(&dir.path().join(".git/HEAD"));
     touch(&dir.path().join(".git/notes.md"));
     touch(&dir.path().join(".hidden/x.md"));
@@ -424,9 +444,16 @@ fn mdc_and_agent_dot_folders_are_visible_without_show_all() {
     assert_eq!(
         visible,
         vec![
+            ".agent".to_string(),
+            ".agents".to_string(),
             ".claude".to_string(),
+            ".codex".to_string(),
             ".cursor".to_string(),
+            ".gemini".to_string(),
             ".github".to_string(),
+            ".grok".to_string(),
+            ".opencode".to_string(),
+            ".windsurf".to_string(),
             "guide.mdc".to_string(),
         ]
     );
@@ -439,15 +466,24 @@ fn mdc_and_agent_dot_folders_are_visible_without_show_all() {
     assert_eq!(
         walked,
         vec![
+            ".agent/rules.md".to_string(),
+            ".agents/skills.md".to_string(),
             ".claude/rules.md".to_string(),
+            ".codex/instructions.md".to_string(),
             ".cursor/rules/style.mdc".to_string(),
+            ".gemini/context.md".to_string(),
             ".github/copilot-instructions.md".to_string(),
+            ".grok/prompt.md".to_string(),
+            ".opencode/agent.md".to_string(),
+            ".windsurf/rules.md".to_string(),
             "guide.mdc".to_string(),
         ]
     );
 
     let file_case = tempfile::tempdir().unwrap();
-    touch(&file_case.path().join(".claude"));
+    for name in expected_dirs {
+        touch(&file_case.path().join(name));
+    }
     touch(&file_case.path().join("note.md"));
     let listed: Vec<_> = list_dir(file_case.path(), false, None)
         .unwrap()
@@ -461,6 +497,27 @@ fn mdc_and_agent_dot_folders_are_visible_without_show_all() {
         .map(|note| note.relative)
         .collect();
     assert_eq!(walked_file_case, vec!["note.md".to_string()]);
+    let listed_all: Vec<_> = list_dir(file_case.path(), true, None)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(
+        listed_all,
+        vec![
+            ".agent".to_string(),
+            ".agents".to_string(),
+            ".claude".to_string(),
+            ".codex".to_string(),
+            ".cursor".to_string(),
+            ".gemini".to_string(),
+            ".github".to_string(),
+            ".grok".to_string(),
+            ".opencode".to_string(),
+            ".windsurf".to_string(),
+            "note.md".to_string(),
+        ]
+    );
 
     let outside = tempfile::tempdir().unwrap();
     touch(&outside.path().join("secret.md"));
@@ -473,6 +530,7 @@ fn mdc_and_agent_dot_folders_are_visible_without_show_all() {
     symlink("agent-config", link_case.path().join(".claude")).unwrap();
     symlink("missing", link_case.path().join(".cursor")).unwrap();
     symlink(outside.path(), link_case.path().join(".github")).unwrap();
+    symlink("agent-config/prompt.mdc", link_case.path().join(".codex")).unwrap();
     let listed_links: Vec<_> = list_dir(link_case.path(), false, None)
         .unwrap()
         .into_iter()

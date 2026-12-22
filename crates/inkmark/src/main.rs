@@ -16035,26 +16035,50 @@ mod tests {
     fn sidebar_shows_agent_dot_folders_and_hides_git_without_show_all() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("repo");
-        fs::create_dir_all(workspace.join(".claude")).unwrap();
+        for name in [
+            ".agent",
+            ".agents",
+            ".claude",
+            ".codex",
+            ".cursor",
+            ".gemini",
+            ".github",
+            ".grok",
+            ".opencode",
+            ".windsurf",
+        ] {
+            fs::create_dir_all(workspace.join(name)).unwrap();
+        }
         fs::create_dir_all(workspace.join(".cursor/rules")).unwrap();
-        fs::create_dir_all(workspace.join(".github")).unwrap();
         fs::create_dir_all(workspace.join(".git")).unwrap();
+        fs::write(workspace.join(".agent/rules.md"), "# Agent\n").unwrap();
+        fs::write(workspace.join(".agents/skills.md"), "# Agents\n").unwrap();
         fs::write(workspace.join(".claude/rules.md"), "# Claude\n").unwrap();
+        fs::write(workspace.join(".codex/instructions.md"), "# Codex\n").unwrap();
         fs::write(workspace.join(".cursor/rules/style.mdc"), "# Cursor\n").unwrap();
+        fs::write(workspace.join(".gemini/context.md"), "# Gemini\n").unwrap();
         fs::write(
             workspace.join(".github/copilot-instructions.md"),
             "# GitHub\n",
         )
         .unwrap();
+        fs::write(workspace.join(".grok/prompt.md"), "# Grok\n").unwrap();
+        fs::write(workspace.join(".opencode/agent.md"), "# OpenCode\n").unwrap();
+        fs::write(workspace.join(".windsurf/rules.md"), "# Windsurf\n").unwrap();
         fs::write(workspace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
 
         let mut run = Run::new(dir.path(), Some(workspace));
         run.app.sidebar.visible = true;
         run.frame(vec![]);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let timeout = if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(5)
+        };
+        let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             run.frame(vec![]);
-            if run.app.browser.row_count() == 3 {
+            if run.app.browser.row_count() == 10 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -16064,9 +16088,16 @@ mod tests {
         assert_eq!(
             run.app.browser.row_names(),
             vec![
+                ".agent".to_string(),
+                ".agents".to_string(),
                 ".claude".to_string(),
+                ".codex".to_string(),
                 ".cursor".to_string(),
+                ".gemini".to_string(),
                 ".github".to_string(),
+                ".grok".to_string(),
+                ".opencode".to_string(),
+                ".windsurf".to_string(),
             ]
         );
     }
