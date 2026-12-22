@@ -1540,6 +1540,14 @@ mod tests {
         );
     }
 
+    fn large_diff_time_limit() -> Duration {
+        if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(2)
+        }
+    }
+
     #[test]
     fn large_structured_delete_every_other_preserves_survivors() {
         let mut old = String::new();
@@ -1553,10 +1561,11 @@ mod tests {
         }
         let start = Instant::now();
         let c = diff_str(&old, &new);
+        let elapsed = start.elapsed();
+        let limit = large_diff_time_limit();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "large structured diff took {:?}",
-            start.elapsed()
+            elapsed < limit,
+            "large structured diff took {elapsed:?} (limit {limit:?})"
         );
         let modified_count = c
             .as_slice()
@@ -1594,10 +1603,11 @@ mod tests {
         }
         let start = Instant::now();
         let c = diff_str(&old, &new);
+        let elapsed = start.elapsed();
+        let limit = large_diff_time_limit();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "duplicated-halves diff took {:?}",
-            start.elapsed()
+            elapsed < limit,
+            "duplicated-halves diff took {elapsed:?} (limit {limit:?})"
         );
         let modified_count = c
             .as_slice()
@@ -1640,10 +1650,11 @@ mod tests {
         }
         let start = Instant::now();
         let c = diff_str(&old, &new);
+        let elapsed = start.elapsed();
+        let limit = large_diff_time_limit();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "pathological diff took {:?}",
-            start.elapsed()
+            elapsed < limit,
+            "pathological diff took {elapsed:?} (limit {limit:?})"
         );
         assert_eq!(c.len(), 25_000);
         assert_eq!(c.mark(0), modified());
