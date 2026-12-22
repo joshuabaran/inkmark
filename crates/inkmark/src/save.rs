@@ -5,15 +5,23 @@
 //! for an O(1) rope snapshot plus channel handoff.
 
 use std::collections::VecDeque;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use eframe::egui;
 use inkmark_buffer::{DiskStamp, DiskStatus, Rope, SaveReceipt, SaveSnapshot, SaveToken};
 
 use crate::same_file;
+
+/// Idle pause after the last edit before opt-in autosave writes a dirty file.
+pub(crate) const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+/// Fallback repaint delay when an overdue autosave waits on an in-flight save.
+pub(crate) const AUTOSAVE_BUSY_RETRY: Duration = Duration::from_millis(100);
 
 /// On-disk conflict guard applied right before writing a [`SaveRequest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,17 +34,47 @@ pub(crate) enum ConflictCheck {
     AfterPriorSave,
     /// Refuse to overwrite if `disk_status(path, stamp)` reports `Modified`.
     ExpectedStamp(DiskStamp),
+    /// Refuse to overwrite if `disk_status(path, stamp)` reports `Modified`
+    /// or `Missing` (used by autosave so external deletions aren't silently
+    /// recreated).
+    ExpectedPresent(DiskStamp),
+    /// Refuse to overwrite if anything already exists at `path` (used by
+    /// autosave for a file path with no on-disk stamp yet).
+    ExpectedAbsent,
+}
+
+impl ConflictCheck {
+    /// Keeps the stricter check when coalescing a newer request (`other`) onto
+    /// an already-queued request (`self`) for the same target path.
+    ///
+    /// `AfterPriorSave` on `self` stays `AfterPriorSave` because an in-flight
+    /// save to this path will supply the fresh receipt stamp; `AfterPriorSave`
+    /// on `other` only means `other` was waiting on `self`, so `self`'s check
+    /// still applies.
+    fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::AfterPriorSave, _) => Self::AfterPriorSave,
+            (existing, Self::AfterPriorSave) => existing,
+            (Self::None, rhs) => rhs,
+            (lhs, Self::None) => lhs,
+            (Self::ExpectedStamp(_), Self::ExpectedPresent(stamp)) => Self::ExpectedPresent(stamp),
+            (Self::ExpectedStamp(_), Self::ExpectedAbsent) => Self::ExpectedAbsent,
+            (lhs, _) => lhs,
+        }
+    }
 }
 
 pub(crate) enum SaveResult {
     Saved { receipt: SaveReceipt, rope: Rope },
     DiskChanged,
+    DiskMissing,
     Err(io::Error),
 }
 
 pub(crate) struct SaveRequest {
     pub(crate) tab_id: u64,
     pub(crate) doc_gen: u64,
+    pub(crate) epoch: u64,
     pub(crate) save_as: bool,
     pub(crate) conflict_check: ConflictCheck,
     pub(crate) snapshot: SaveSnapshot,
@@ -45,6 +83,7 @@ pub(crate) struct SaveRequest {
 pub(crate) struct SaveOutcome {
     pub(crate) tab_id: u64,
     pub(crate) doc_gen: u64,
+    pub(crate) epoch: u64,
     pub(crate) save_as: bool,
     pub(crate) path: PathBuf,
     pub(crate) token: SaveToken,
@@ -54,6 +93,7 @@ pub(crate) struct SaveOutcome {
 struct InFlight {
     tab_id: u64,
     doc_gen: u64,
+    epoch: u64,
     save_as: bool,
     path: PathBuf,
     token: SaveToken,
@@ -133,7 +173,9 @@ impl SaveQueue {
                         SaveResult::Saved { receipt, .. } => {
                             req.conflict_check = ConflictCheck::ExpectedStamp(receipt.stamp());
                         }
-                        SaveResult::DiskChanged | SaveResult::Err(_) => return,
+                        SaveResult::DiskChanged | SaveResult::DiskMissing | SaveResult::Err(_) => {
+                            return;
+                        }
                     }
                 } else {
                     req.conflict_check = ConflictCheck::None;
@@ -152,7 +194,9 @@ impl SaveQueue {
         {
             if last.doc_gen == req.doc_gen && same_file(last.snapshot.path(), req.snapshot.path()) {
                 last.snapshot = req.snapshot;
+                last.epoch = req.epoch;
                 last.save_as |= req.save_as;
+                last.conflict_check = last.conflict_check.stricter(req.conflict_check);
                 return;
             }
         } else if let Some(active) = &mut self.in_flight
@@ -298,7 +342,7 @@ impl SaveQueue {
                     next_same.conflict_check = ConflictCheck::ExpectedStamp(stamp);
                 }
             }
-            SaveResult::DiskChanged | SaveResult::Err(_) => {
+            SaveResult::DiskChanged | SaveResult::DiskMissing | SaveResult::Err(_) => {
                 // Drop queued retries to the same failing/conflicting target
                 // path, keeping any queued Save As to a different path or
                 // another tab.
@@ -335,6 +379,7 @@ impl SaveQueue {
         let meta = InFlight {
             tab_id: req.tab_id,
             doc_gen: req.doc_gen,
+            epoch: req.epoch,
             save_as: req.save_as,
             path: req.snapshot.path().to_path_buf(),
             token: req.snapshot.token(),
@@ -411,29 +456,49 @@ impl SaveQueue {
 fn execute_save(job: SaveRequest, #[cfg(test)] custom_writer: Option<&mut WriteFn>) -> SaveOutcome {
     let path = job.snapshot.path().to_path_buf();
     let token = job.snapshot.token();
-    let result = if let ConflictCheck::ExpectedStamp(stamp) = job.conflict_check
-        && matches!(
-            inkmark_buffer::file::disk_status(&path, stamp),
-            Ok(DiskStatus::Modified)
-        ) {
-        SaveResult::DiskChanged
-    } else {
-        let rope = job.snapshot.rope().clone();
-        #[cfg(test)]
-        let res = match custom_writer {
-            Some(w) => w(job.snapshot),
-            None => job.snapshot.write(),
-        };
-        #[cfg(not(test))]
-        let res = job.snapshot.write();
-        match res {
-            Ok(receipt) => SaveResult::Saved { receipt, rope },
-            Err(e) => SaveResult::Err(e),
+    let precheck = match job.conflict_check {
+        ConflictCheck::None | ConflictCheck::AfterPriorSave => None,
+        ConflictCheck::ExpectedStamp(stamp) => {
+            match inkmark_buffer::file::disk_status(&path, stamp) {
+                Ok(DiskStatus::Modified) => Some(SaveResult::DiskChanged),
+                _ => None,
+            }
+        }
+        ConflictCheck::ExpectedPresent(stamp) => {
+            match inkmark_buffer::file::disk_status(&path, stamp) {
+                Ok(DiskStatus::Modified) => Some(SaveResult::DiskChanged),
+                Ok(DiskStatus::Missing) => Some(SaveResult::DiskMissing),
+                Ok(DiskStatus::Unchanged) => None,
+                Err(e) => Some(SaveResult::Err(e)),
+            }
+        }
+        ConflictCheck::ExpectedAbsent => match fs::symlink_metadata(&path) {
+            Ok(_) => Some(SaveResult::DiskChanged),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => Some(SaveResult::Err(e)),
+        },
+    };
+    let result = match precheck {
+        Some(early) => early,
+        None => {
+            let rope = job.snapshot.rope().clone();
+            #[cfg(test)]
+            let res = match custom_writer {
+                Some(w) => w(job.snapshot),
+                None => job.snapshot.write(),
+            };
+            #[cfg(not(test))]
+            let res = job.snapshot.write();
+            match res {
+                Ok(receipt) => SaveResult::Saved { receipt, rope },
+                Err(e) => SaveResult::Err(e),
+            }
         }
     };
     SaveOutcome {
         tab_id: job.tab_id,
         doc_gen: job.doc_gen,
+        epoch: job.epoch,
         save_as: job.save_as,
         path,
         token,
@@ -445,6 +510,7 @@ fn disconnected_outcome(meta: InFlight) -> SaveOutcome {
     SaveOutcome {
         tab_id: meta.tab_id,
         doc_gen: meta.doc_gen,
+        epoch: meta.epoch,
         save_as: meta.save_as,
         path: meta.path,
         token: meta.token,
@@ -502,6 +568,7 @@ mod tests {
         queue.enqueue(SaveRequest {
             tab_id: 1,
             doc_gen: 0,
+            epoch: doc.epoch(),
             save_as: false,
             conflict_check: ConflictCheck::None,
             snapshot: snap1,
@@ -520,6 +587,7 @@ mod tests {
         queue.enqueue(SaveRequest {
             tab_id: 1,
             doc_gen: 0,
+            epoch: doc.epoch(),
             save_as: false,
             conflict_check: ConflictCheck::AfterPriorSave,
             snapshot: snap2,
@@ -538,6 +606,7 @@ mod tests {
         queue.enqueue(SaveRequest {
             tab_id: 1,
             doc_gen: 0,
+            epoch: doc.epoch(),
             save_as: false,
             conflict_check: ConflictCheck::AfterPriorSave,
             snapshot: snap3,
@@ -595,6 +664,7 @@ mod tests {
         queue.enqueue(SaveRequest {
             tab_id: 1,
             doc_gen: 0,
+            epoch: doc.epoch(),
             save_as: false,
             conflict_check: ConflictCheck::None,
             snapshot: snap1,
@@ -609,6 +679,7 @@ mod tests {
         queue.enqueue(SaveRequest {
             tab_id: 1,
             doc_gen: 0,
+            epoch: doc.epoch(),
             save_as: true,
             conflict_check: ConflictCheck::AfterPriorSave,
             snapshot: snap2,
@@ -652,6 +723,7 @@ mod tests {
         queue.enqueue(SaveRequest {
             tab_id: 1,
             doc_gen: 0,
+            epoch: doc_a.epoch(),
             save_as: false,
             conflict_check: ConflictCheck::None,
             snapshot: doc_a.prepare_save().unwrap(),
@@ -673,6 +745,7 @@ mod tests {
         queue.enqueue(SaveRequest {
             tab_id: 1,
             doc_gen: 0,
+            epoch: doc_a.epoch(),
             save_as: false,
             conflict_check: ConflictCheck::AfterPriorSave,
             snapshot: doc_a.prepare_save().unwrap(),
@@ -690,6 +763,7 @@ mod tests {
         queue.enqueue(SaveRequest {
             tab_id: 2,
             doc_gen: 0,
+            epoch: doc_b.epoch(),
             save_as: false,
             conflict_check: ConflictCheck::None,
             snapshot: doc_b.prepare_save().unwrap(),
@@ -738,6 +812,7 @@ mod tests {
             queue.enqueue(SaveRequest {
                 tab_id: 1,
                 doc_gen: 0,
+                epoch: doc.epoch(),
                 save_as: false,
                 conflict_check: ConflictCheck::None,
                 snapshot: doc.prepare_save().unwrap(),
@@ -756,6 +831,7 @@ mod tests {
             queue.enqueue(SaveRequest {
                 tab_id: 1,
                 doc_gen: 0,
+                epoch: doc.epoch(),
                 save_as: false,
                 conflict_check: ConflictCheck::AfterPriorSave,
                 snapshot: doc.prepare_save().unwrap(),
@@ -769,5 +845,224 @@ mod tests {
         }
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v0-1-2");
+    }
+
+    #[test]
+    fn expected_present_rejects_external_modification_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "v0").unwrap();
+
+        let mut doc = Document::open(&path).unwrap();
+        let stamp = doc.disk_stamp().unwrap();
+        doc.apply(
+            vec![Edit::insert(2, "-edit")],
+            Selection::caret(2),
+            Selection::caret(7),
+            EditKind::Other,
+        )
+        .unwrap();
+
+        let mut queue = SaveQueue::new(egui::Context::default());
+
+        // External modification: must return DiskChanged and preserve external bytes.
+        std::fs::write(&path, "external").unwrap();
+        queue.enqueue(SaveRequest {
+            tab_id: 1,
+            doc_gen: 0,
+            epoch: doc.epoch(),
+            save_as: false,
+            conflict_check: ConflictCheck::ExpectedPresent(stamp),
+            snapshot: doc.prepare_save().unwrap(),
+        });
+        let outcomes = queue.flush();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(outcomes[0].result, SaveResult::DiskChanged));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+
+        // External deletion: must return DiskMissing without recreating the file.
+        std::fs::remove_file(&path).unwrap();
+        queue.enqueue(SaveRequest {
+            tab_id: 1,
+            doc_gen: 0,
+            epoch: doc.epoch(),
+            save_as: false,
+            conflict_check: ConflictCheck::ExpectedPresent(stamp),
+            snapshot: doc.prepare_save().unwrap(),
+        });
+        let outcomes = queue.flush();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(outcomes[0].result, SaveResult::DiskMissing));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn expected_absent_rejects_existing_file_and_writes_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.md");
+
+        let mut doc = Document::default();
+        doc.set_path(&path);
+        doc.apply(
+            vec![Edit::insert(0, "draft")],
+            Selection::caret(0),
+            Selection::caret(5),
+            EditKind::Other,
+        )
+        .unwrap();
+
+        let mut queue = SaveQueue::new(egui::Context::default());
+
+        // If a file already appeared at `path`, ExpectedAbsent refuses to overwrite it.
+        std::fs::write(&path, "external").unwrap();
+        queue.enqueue(SaveRequest {
+            tab_id: 1,
+            doc_gen: 0,
+            epoch: doc.epoch(),
+            save_as: false,
+            conflict_check: ConflictCheck::ExpectedAbsent,
+            snapshot: doc.prepare_save().unwrap(),
+        });
+        let outcomes = queue.flush();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(outcomes[0].result, SaveResult::DiskChanged));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+
+        // When absent, ExpectedAbsent writes normally.
+        std::fs::remove_file(&path).unwrap();
+        queue.enqueue(SaveRequest {
+            tab_id: 1,
+            doc_gen: 0,
+            epoch: doc.epoch(),
+            save_as: false,
+            conflict_check: ConflictCheck::ExpectedAbsent,
+            snapshot: doc.prepare_save().unwrap(),
+        });
+        let outcomes = queue.flush();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(outcomes[0].result, SaveResult::Saved { .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "draft");
+    }
+
+    #[test]
+    fn coalescing_keeps_stricter_conflict_check_and_updates_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker_path = dir.path().join("blocker.md");
+        let target_path = dir.path().join("target.md");
+        std::fs::write(&blocker_path, "blk0").unwrap();
+        std::fs::write(&target_path, "tgt0").unwrap();
+
+        let mut blocker = Document::open(&blocker_path).unwrap();
+        let mut target = Document::open(&target_path).unwrap();
+        let stamp = target.disk_stamp().unwrap();
+
+        // Unit-check strictness lattice, including AfterPriorSave preservation.
+        assert_eq!(
+            ConflictCheck::None.stricter(ConflictCheck::ExpectedStamp(stamp)),
+            ConflictCheck::ExpectedStamp(stamp)
+        );
+        assert_eq!(
+            ConflictCheck::ExpectedStamp(stamp).stricter(ConflictCheck::ExpectedPresent(stamp)),
+            ConflictCheck::ExpectedPresent(stamp)
+        );
+        assert_eq!(
+            ConflictCheck::ExpectedPresent(stamp).stricter(ConflictCheck::ExpectedStamp(stamp)),
+            ConflictCheck::ExpectedPresent(stamp)
+        );
+        assert_eq!(
+            ConflictCheck::ExpectedPresent(stamp).stricter(ConflictCheck::None),
+            ConflictCheck::ExpectedPresent(stamp)
+        );
+        assert_eq!(
+            ConflictCheck::ExpectedAbsent.stricter(ConflictCheck::None),
+            ConflictCheck::ExpectedAbsent
+        );
+        assert_eq!(
+            ConflictCheck::AfterPriorSave.stricter(ConflictCheck::ExpectedPresent(stamp)),
+            ConflictCheck::AfterPriorSave
+        );
+        assert_eq!(
+            ConflictCheck::ExpectedStamp(stamp).stricter(ConflictCheck::AfterPriorSave),
+            ConflictCheck::ExpectedStamp(stamp)
+        );
+
+        // End-to-end: block worker on tab 1, enqueue tab 2 with ExpectedStamp,
+        // coalesce a newer edit with ExpectedPresent, then delete target.md.
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let mut queue = SaveQueue::new(egui::Context::default());
+        let mut first = true;
+        queue.set_writer(move |snap| {
+            if first {
+                first = false;
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            snap.write()
+        });
+
+        blocker
+            .apply(
+                vec![Edit::insert(4, "-1")],
+                Selection::caret(4),
+                Selection::caret(6),
+                EditKind::Other,
+            )
+            .unwrap();
+        queue.enqueue(SaveRequest {
+            tab_id: 1,
+            doc_gen: 0,
+            epoch: blocker.epoch(),
+            save_as: false,
+            conflict_check: ConflictCheck::None,
+            snapshot: blocker.prepare_save().unwrap(),
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        target
+            .apply(
+                vec![Edit::insert(4, "-1")],
+                Selection::caret(4),
+                Selection::caret(6),
+                EditKind::Other,
+            )
+            .unwrap();
+        queue.enqueue(SaveRequest {
+            tab_id: 2,
+            doc_gen: 0,
+            epoch: target.epoch(),
+            save_as: false,
+            conflict_check: ConflictCheck::ExpectedStamp(stamp),
+            snapshot: target.prepare_save().unwrap(),
+        });
+
+        target
+            .apply(
+                vec![Edit::insert(6, "-2")],
+                Selection::caret(6),
+                Selection::caret(8),
+                EditKind::Other,
+            )
+            .unwrap();
+        let expected_epoch = target.epoch();
+        queue.enqueue(SaveRequest {
+            tab_id: 2,
+            doc_gen: 0,
+            epoch: expected_epoch,
+            save_as: false,
+            conflict_check: ConflictCheck::ExpectedPresent(stamp),
+            snapshot: target.prepare_save().unwrap(),
+        });
+
+        std::fs::remove_file(&target_path).unwrap();
+        release_tx.send(()).unwrap();
+        let outcomes = queue.flush();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[1].tab_id, 2);
+        assert_eq!(outcomes[1].epoch, expected_epoch);
+        assert!(matches!(outcomes[1].result, SaveResult::DiskMissing));
+        assert!(!target_path.exists());
     }
 }
