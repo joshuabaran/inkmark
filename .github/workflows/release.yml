@@ -12,6 +12,13 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# Container jobs default to `sh -e {0}` (dash in ubuntu:22.04), which lacks
+# bash arrays and `pipefail`. Explicitly use bash everywhere so every step runs
+# under `bash --noprofile --norc -eo pipefail {0}`.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     name: Build and test (glibc 2.35)
@@ -80,13 +87,14 @@ jobs:
         run: |
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
+          shopt -s nullglob
           tarball=(dist/inkmark-*.tar.gz)
           if [ "${#tarball[@]}" -ne 1 ] || [ ! -f "${tarball[0]}" ]; then
             echo "::error::Expected exactly one release tarball in dist/, found ${#tarball[@]}"
             exit 1
           fi
           tar -xzf "${tarball[0]}" -C "$tmp" --wildcards '*/inkmark'
-          bin=$(find "$tmp" -maxdepth 2 -name inkmark -type f | head -n 1)
+          bin=$(find "$tmp" -maxdepth 2 -name inkmark -type f -print -quit)
           if [ -z "$bin" ]; then
             echo "::error::Could not find inkmark binary inside ${tarball[0]}"
             exit 1
