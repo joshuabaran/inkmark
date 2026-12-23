@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "eframe",
  "inkmark-bench",
@@ -1986,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark-bench"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "image",
  "serde_json",
@@ -1994,7 +1994,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark-buffer"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "criterion",
  "inkmark-bench",
@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark-export"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "cosmic-text",
  "flate2",
@@ -2023,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark-files"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "notify",
  "rustix 1.1.6",
@@ -2033,14 +2033,14 @@ dependencies = [
 
 [[package]]
 name = "inkmark-minimap"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "inkmark-parse"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "criterion",
  "inkmark-bench",
@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark-text"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "cosmic-text",
  "criterion",
@@ -2067,7 +2067,7 @@ dependencies = [
 
 [[package]]
 name = "inkmark-view"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "egui",
  "flate2",
